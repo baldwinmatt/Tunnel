@@ -1,0 +1,17 @@
+# Glossary
+
+**Tunnel**: A named, authenticated path from the public internet to one Origin on the Owner's machine. Exists while the CLI is serving it.
+
+**Origin**: The local resource a Tunnel exposes, such as a web server on a localhost port.
+
+**Owner**: The person who runs the CLI and serves Origins. v1 has exactly one.
+
+**Visitor**: An authenticated person who reaches a Tunnel from a browser or phone. Must be on the allow-list.
+
+**Allow-list**: The set of identities permitted to authenticate at all.
+
+**Relay**: The cloud-side component that accepts traffic for a Tunnel and forwards it to the Owner's machine.
+
+**Edge**: The public entry point where Visitors are authenticated, before any traffic reaches a Tunnel.
+
+**CLI**: The program the Owner runs to serve an Origin as a Tunnel.
