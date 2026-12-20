@@ -15,3 +15,9 @@
 **Edge**: The public entry point where Visitors are authenticated, before any traffic reaches a Tunnel.
 
 **CLI**: The program the Owner runs to serve an Origin as a Tunnel.
+
+**Name**: The subdomain a Tunnel is served under. Claimed by the Owner on first use and held until released.
+
+**Tunnel visitor list**: The Visitors permitted to reach one particular Tunnel. Empty means only the Owner.
+
+**Session**: A Visitor's proof of having signed in, valid for a fixed 12 hours. Removing someone from the Allow-list takes effect when their Session ends.
