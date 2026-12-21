@@ -20,4 +20,8 @@
 
 **Tunnel visitor list**: The Visitors permitted to reach one particular Tunnel. Empty means only the Owner.
 
-**Session**: A Visitor's proof of having signed in, valid for a fixed 12 hours. Removing someone from the Allow-list takes effect when their Session ends.
+**Session**: A Visitor's proof of having signed in to one Tunnel, valid only on that Tunnel's host for up to 12 hours from sign-in. Removing someone from the Allow-list takes effect when their Session ends.
+
+**Tunnel domain**: The dedicated domain beneath which every Name and the sign-in page live. A Session is never shared between hosts within it.
+
+**Grant**: A one-time, short-lived pass issued at sign-in that lets a Visitor start a Session on one specific Tunnel.
