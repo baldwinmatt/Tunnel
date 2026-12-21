@@ -1,0 +1,107 @@
+use std::sync::{Arc, Mutex};
+
+use tokio::time::Instant;
+use tunnel_cli::registry::{PresenceError, Registry, LEASE};
+
+/// The presence part of a Tunnel item, with the same conditions the DynamoDB
+/// implementation writes.
+#[derive(Clone, Debug, Default)]
+pub struct Item {
+    pub generation: Option<String>,
+    pub ready: bool,
+    pub lease_until: Option<Instant>,
+    pub exists: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Write {
+    Claim {
+        generation: String,
+        previous: Option<String>,
+    },
+    Renew {
+        generation: String,
+        at: Instant,
+    },
+}
+
+#[derive(Clone, Default)]
+pub struct StubRegistry {
+    pub item: Arc<Mutex<Item>>,
+    pub writes: Arc<Mutex<Vec<Write>>>,
+}
+
+impl StubRegistry {
+    pub fn generation(&self) -> Option<String> {
+        self.item.lock().unwrap().generation.clone()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.item.lock().unwrap().ready
+    }
+
+    pub fn renews(&self) -> Vec<(String, Instant)> {
+        self.writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|write| match write {
+                Write::Renew { generation, at } => Some((generation.clone(), *at)),
+                Write::Claim { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Another CLI takes the name over.
+    pub fn take_over(&self, generation: &str) {
+        let mut item = self.item.lock().unwrap();
+        item.generation = Some(generation.to_owned());
+        item.lease_until = Some(Instant::now() + LEASE);
+    }
+
+    pub fn release(&self) {
+        *self.item.lock().unwrap() = Item::default();
+    }
+}
+
+impl Registry for StubRegistry {
+    async fn claim(
+        &self,
+        _name: &str,
+        generation: &str,
+        previous: Option<&str>,
+    ) -> Result<(), PresenceError> {
+        let mut item = self.item.lock().unwrap();
+        let lease_live = item.lease_until.is_some_and(|until| until > Instant::now());
+        let held_by_previous = previous.is_some() && item.generation.as_deref() == previous;
+        if item.generation.is_some() && lease_live && !held_by_previous {
+            return Err(PresenceError::NameInUse);
+        }
+        item.exists = true;
+        item.generation = Some(generation.to_owned());
+        item.ready = false;
+        item.lease_until = Some(Instant::now() + LEASE);
+        self.writes.lock().unwrap().push(Write::Claim {
+            generation: generation.to_owned(),
+            previous: previous.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    async fn renew(&self, _name: &str, generation: &str) -> Result<(), PresenceError> {
+        let mut item = self.item.lock().unwrap();
+        if !item.exists {
+            return Err(PresenceError::Released);
+        }
+        if item.generation.as_deref() != Some(generation) {
+            return Err(PresenceError::Displaced);
+        }
+        item.ready = true;
+        item.lease_until = Some(Instant::now() + LEASE);
+        self.writes.lock().unwrap().push(Write::Renew {
+            generation: generation.to_owned(),
+            at: Instant::now(),
+        });
+        Ok(())
+    }
+}
