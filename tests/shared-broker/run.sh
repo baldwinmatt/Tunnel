@@ -95,6 +95,8 @@ start_peer() {
 }
 
 run_pair node-bridge node rust
+# The Rust peer sends `done` only after the Node peer's, so it must flush it before exiting.
+SHARED_BROKER_DONE_LAST=1 run_pair rust-done-last node rust
 run_pair rust-bridge rust node
 # A peer that subscribes late must still get a reply to the other's early `ready`.
 bridge_delay_ms=700 run_pair late-node-bridge node rust

@@ -273,6 +273,8 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
     let mut pubacks = 0;
     let published = std::cell::Cell::new(0usize);
     let mut sent_done = false;
+    // Forces the peer's `done` to arrive first, the order that exposes an exit before flush.
+    let done_last = std::env::var_os("SHARED_BROKER_DONE_LAST").is_some();
     let mut sent_end = false;
     let mut sent_ready = false;
     let mut last_ready = Duration::ZERO;
@@ -399,11 +401,12 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
                         && live_complete
                         && pubacks >= published.get()
                         && sent_end;
-                    if finished && !sent_done {
+                    if finished && !sent_done && (!done_last || peer_done) {
                         sent_done = true;
                         publish(&client, topics.control("done", role_name(role)), vec![])?;
                     }
-                    if sent_done && peer_done {
+                    // Exiting earlier can drop `done` still in the client's queue, leaving the peer waiting.
+                    if sent_done && peer_done && pubacks >= published.get() {
                         return Ok(());
                     }
                 }
