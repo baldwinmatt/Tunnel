@@ -36,7 +36,7 @@ describe("buildRequestHead", () => {
         headers: {
           host: "abc.lambda-url.example.test",
           "x-tunnel-host": "demo.t.example.test",
-          "x-tunnel-origin-secret": "cur-secret",
+          "x-tunnel-ingress": "cur-secret",
           "x-tunnel-user": "visitor@example.test",
           "x-tunnel-request-id": "forged",
           "x-forwarded-host": "evil.test",
@@ -50,7 +50,7 @@ describe("buildRequestHead", () => {
       }),
       {
         requestId: "req-1",
-        secretHeader: "x-tunnel-origin-secret",
+        secretHeader: "x-tunnel-ingress",
         tunnelHost: "demo.t.example.test",
       },
     );
@@ -58,7 +58,7 @@ describe("buildRequestHead", () => {
     expect(head.path).toBe("/a/b");
     expect(head.query).toBe("x=1&y=2");
     const names = head.headers.map(([name]) => name);
-    expect(names).not.toContain("x-tunnel-origin-secret");
+    expect(names).not.toContain("x-tunnel-ingress");
     expect(names).not.toContain("x-tunnel-host");
     expect(names).not.toContain("x-forwarded-host");
     expect(names).not.toContain("x-amzn-trace-id");
@@ -75,7 +75,7 @@ describe("buildRequestHead", () => {
   it("omits the query when the request had none", () => {
     const head = buildRequestHead(functionUrlEvent({ rawQueryString: "" }), {
       requestId: "r",
-      secretHeader: "x-tunnel-origin-secret",
+      secretHeader: "x-tunnel-ingress",
       tunnelHost: "demo.t.example.test",
     });
     expect(head.query).toBeUndefined();

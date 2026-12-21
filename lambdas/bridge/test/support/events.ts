@@ -1,6 +1,6 @@
 import type { FunctionUrlEvent } from "../../src/request.ts";
 
-export const SECRET_HEADER = "x-tunnel-origin-secret";
+export const SECRET_HEADER = "x-tunnel-ingress";
 export const CURRENT_SECRET = "cur-secret";
 export const VISITOR = "visitor@example.test";
 export const TUNNEL_HOST = "demo.t.example.test";
