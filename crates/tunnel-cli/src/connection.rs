@@ -15,7 +15,7 @@ use tunnel_proto::head::{self, ErrorBody, ErrorCode, RequestHead};
 use tunnel_proto::limits::{LEASE_TIMEOUT, MAX_PAYLOAD, PING_INTERVAL, SEND_WINDOW};
 use tunnel_proto::scheduler::{Poll, Scheduler};
 
-use crate::origin::Origin;
+use crate::origin::{check_request, Origin};
 use crate::report::Reporter;
 use crate::shutdown::Shutdown;
 use crate::stream::{Inbound, StreamOut, StreamTask};
@@ -283,6 +283,11 @@ impl<T: Transport> Connection<T> {
 
     fn route_to_stream(&mut self, frame: Frame) {
         let stream = frame.stream_id;
+        if frame.kind == FrameType::Data && frame.seq >= 2 {
+            if let Some(live) = self.streams.get_mut(&stream) {
+                live.upload = true;
+            }
+        }
         let inbound = match frame.kind {
             FrameType::ReqHead | FrameType::Data | FrameType::End => Inbound::Content {
                 seq: frame.seq,
@@ -341,15 +346,14 @@ impl<T: Transport> Connection<T> {
                 return;
             }
         };
+        if let Err(reason) = check_request(&request) {
+            self.reject(stream, ErrorCode::BadHead, &reason);
+            return;
+        }
         let event_stream = request.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("accept") && accepts_event_stream(value)
         });
-        let upload = request
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
-            .is_some_and(|length| length > MAX_PAYLOAD);
+        let upload = looks_like_upload(&request);
 
         if admit(
             self.load(now),
@@ -569,5 +573,21 @@ impl<T: Transport> Connection<T> {
             self.closing.remove(&stream);
             self.scheduler.close_stream(stream);
         }
+    }
+}
+
+/// An upload is a request body over one frame, or a body of unknown length:
+/// a method that carries a body with no `Content-Length`. Streams that turn
+/// out to carry more than one `DATA` frame are reclassified as they arrive.
+fn looks_like_upload(request: &RequestHead) -> bool {
+    let declared = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().parse::<usize>());
+    match declared {
+        Some(Ok(length)) => length > MAX_PAYLOAD,
+        Some(Err(_)) => true,
+        None => matches!(request.method.as_str(), "POST" | "PUT" | "PATCH"),
     }
 }

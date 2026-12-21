@@ -15,7 +15,7 @@ use tunnel_proto::head::{self, ErrorBody, ErrorCode, HeadError, RequestHead, Res
 use tunnel_proto::limits::{LEASE_TIMEOUT, REQUEST_COMPLETE_TIMEOUT};
 use tunnel_proto::seq::{Arrival, Receiver, SeqError};
 
-use crate::origin::{response_header_pairs, Origin, OriginRequest, OriginResponse};
+use crate::origin::{response_header_pairs, Origin, OriginError, OriginRequest, OriginResponse};
 use crate::report::Reporter;
 
 /// Cumulative `ACK`s for the request body go out once this many content
@@ -253,9 +253,12 @@ impl StreamTask {
                 }
             }
         };
-        let response = response.map_err(|e| {
-            warn!(stream = ?self.id, error = %e, "origin request failed");
-            Failure::Rejected(ErrorCode::Internal, e.to_string())
+        let response = response.map_err(|error| match error {
+            OriginError::BadRequest(reason) => Failure::Rejected(ErrorCode::BadHead, reason),
+            other => {
+                warn!(stream = ?self.id, error = %other, "origin request failed");
+                Failure::Rejected(ErrorCode::Internal, other.to_string())
+            }
         })?;
         *status = Some(response.status);
         self.stream_response(response, lease).await

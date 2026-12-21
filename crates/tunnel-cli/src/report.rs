@@ -65,7 +65,43 @@ impl Reporter {
         self.line(format!("  ! {message}"));
     }
 
+    /// Control characters are shown escaped: method, path and Visitor identity
+    /// come from the network and must not drive the terminal.
     pub fn line(&self, text: String) {
-        let _ = self.lines.try_send(text);
+        let _ = self.lines.try_send(escape_controls(&text));
+    }
+}
+
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .flat_map(|character| {
+            let escaped: Vec<char> = if character.is_control() {
+                character.escape_default().collect()
+            } else {
+                vec![character]
+            };
+            escaped
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_characters_are_escaped_in_every_field() {
+        let (reporter, mut lines) = Reporter::channel();
+        reporter.request(
+            "GE\x1bT",
+            "/a\x1b[2J\u{9b}\u{7f}\nforged",
+            Some(200),
+            Duration::from_millis(5),
+            Some("v\x07@example.test"),
+        );
+        let line = lines.try_recv().unwrap();
+        assert!(line.chars().all(|c| !c.is_control()), "{line:?}");
+        assert!(line.contains("\\u{1b}[2J"), "{line}");
+        assert!(line.contains("\\n"), "{line}");
     }
 }
