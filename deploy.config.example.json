@@ -3,7 +3,7 @@
   "parentZoneName": "example.test",
   "homeRegion": "example-region-1",
   "ownerEmail": "owner@example.test",
-  "budgetAmountUsd": 10,
+  "budgetAmountUsd": 20,
   "budgetRecipient": "owner@example.test",
-  "bridgeReservedConcurrency": 10
+  "bridgeReservedConcurrency": 50
 }

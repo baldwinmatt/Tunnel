@@ -12,8 +12,9 @@ env:
   CARGO_TERM_COLOR: always
 
 # Steps marked "SKIP-UNTIL-Pn" are conditional on files owned by a package that
-# may not have merged yet. Each prints an explicit notice when skipped; delete
-# the `if:` guard and the notice step once the owning package is on main.
+# may not have merged yet. Each prints an explicit notice from its Detect step
+# when skipped; delete the Detect step and its `if:` guards together once the
+# owning package is on main.
 jobs:
   rust:
     runs-on: ubuntu-latest
@@ -32,6 +33,17 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
             echo "::notice title=SKIP-UNTIL-P1::No crates under crates/; fmt, clippy and test skipped."
           fi
+      - name: Crates inherit workspace lints
+        if: steps.crates.outputs.present == 'true'
+        run: |
+          status=0
+          for manifest in crates/*/Cargo.toml; do
+            if ! awk '/^\[/{in_lints = ($0 == "[lints]")} in_lints && /^workspace[[:space:]]*=[[:space:]]*true/{found=1} END{exit !found}' "$manifest"; then
+              echo "::error file=$manifest::missing 'workspace = true' under [lints]"
+              status=1
+            fi
+          done
+          exit $status
       - name: cargo fmt
         if: steps.crates.outputs.present == 'true'
         run: cargo fmt --check
@@ -53,6 +65,8 @@ jobs:
       - run: npm ci
       - name: Prettier
         run: npm run format:check
+      - name: Typecheck
+        run: npm run typecheck
       - name: Unit tests (vitest)
         run: npm test
 

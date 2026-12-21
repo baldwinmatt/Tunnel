@@ -4,3 +4,4 @@ cdk.context.json
 cdk.out/
 node_modules/
 target/
+.claude/worktrees/
