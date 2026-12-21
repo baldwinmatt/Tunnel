@@ -1,11 +1,13 @@
 //! Contract layer: every vector under `spec/vectors/` must decode and re-encode
 //! byte-identically. The vectors come from the TypeScript codec package; when
 //! they are absent the tests report that and pass.
+//! Negative cases (truncated, over-limit, non-UTF-8 head) are in the unit tests,
+//! since the vectors carry none.
 
 use std::path::PathBuf;
 
 use serde_json::Value;
-use tunnel_proto::frame::{Direction, Frame, FrameType, StreamId};
+use tunnel_proto::frame::{Direction, Frame, FrameError, FrameType, StreamId};
 use tunnel_proto::head::{self, ErrorBody, RequestHead, ResponseHead};
 
 fn vector_file(name: &str) -> Option<Vec<Value>> {
@@ -34,36 +36,29 @@ fn text<'a>(vector: &'a Value, field: &str) -> &'a str {
         .unwrap_or_else(|| panic!("vector {vector}: `{field}` is not a string"))
 }
 
-fn frame_type(vector: &Value) -> FrameType {
-    let wire = match &vector["type"] {
-        Value::Number(number) => number.as_u64().expect("type is a small integer") as u8,
-        Value::String(name) => match name.to_ascii_uppercase().replace('_', "").as_str() {
-            "REQHEAD" => 0x01,
-            "RESHEAD" => 0x02,
-            "DATA" => 0x03,
-            "END" => 0x04,
-            "CANCEL" => 0x05,
-            "ACK" => 0x06,
-            "PING" => 0x07,
-            "ERROR" => 0x08,
-            other => panic!("unrecognised type name {other}"),
-        },
-        other => panic!("unrecognised type field {other}"),
-    };
-    FrameType::from_wire(wire).expect("vector type is a known frame type")
+fn direction(vector: &Value) -> Direction {
+    match text(vector, "direction") {
+        "to_cli" => Direction::BridgeToCli,
+        "to_bridge" => Direction::CliToBridge,
+        other => panic!("unrecognised direction {other}"),
+    }
 }
 
-fn direction(vector: &Value) -> Direction {
-    let cli_to_bridge = match &vector["direction"] {
-        Value::Number(number) => number.as_u64() == Some(1),
-        Value::String(name) => name.to_ascii_lowercase().starts_with("cli"),
-        other => panic!("unrecognised direction field {other}"),
-    };
-    if cli_to_bridge {
-        Direction::CliToBridge
-    } else {
-        Direction::BridgeToCli
+fn decode_only(vector: &Value) -> bool {
+    vector["decode_only"].as_bool().unwrap_or(false)
+}
+
+/// Whole-frame bytes, from `bytes_hex` or from `header_hex` plus the repeat rule.
+fn frame_bytes(vector: &Value) -> Vec<u8> {
+    if let Some(bytes_hex) = vector["bytes_hex"].as_str() {
+        return hex_decode(bytes_hex);
     }
+    let repeat = &vector["payload_repeat"];
+    let byte = hex_decode(repeat["byte_hex"].as_str().expect("byte_hex"));
+    let count = repeat["count"].as_u64().expect("count") as usize;
+    let mut bytes = hex_decode(text(vector, "header_hex"));
+    bytes.extend(byte.repeat(count));
+    bytes
 }
 
 #[test]
@@ -73,50 +68,54 @@ fn frame_vectors_decode_and_reencode_identically() {
     };
     for vector in vectors {
         let name = text(&vector, "name");
-        let Some(bytes_hex) = vector["bytes_hex"].as_str() else {
-            eprintln!("SKIPPED {name}: bytes_hex is not inline hex (repeat rule)");
-            continue;
-        };
-        let bytes = hex_decode(bytes_hex);
-
-        let frame = Frame::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(frame.kind, frame_type(&vector), "{name}: type");
-        assert_eq!(frame.direction, direction(&vector), "{name}: direction");
+        let bytes = frame_bytes(&vector);
+        let wire_type = vector["type"].as_u64().expect("integer type") as u8;
+        let seq = vector["seq"].as_u64().expect("seq");
         let stream_id: [u8; 8] = hex_decode(text(&vector, "stream_id_hex"))
             .try_into()
             .expect("stream_id_hex is 8 bytes");
+
+        if FrameType::from_wire(wire_type).is_none() {
+            assert_eq!(
+                Frame::decode(&bytes),
+                Err(FrameError::UnknownType(wire_type)),
+                "{name}"
+            );
+            continue;
+        }
+        let frame = Frame::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(frame.kind as u8, wire_type, "{name}: type");
+        assert_eq!(frame.direction, direction(&vector), "{name}: direction");
         assert_eq!(frame.stream_id, StreamId(stream_id), "{name}: stream_id");
-        assert_eq!(
-            u64::from(frame.seq),
-            vector["seq"].as_u64().unwrap(),
-            "{name}: seq"
-        );
+        assert_eq!(u64::from(frame.seq), seq, "{name}: seq");
         if let Some(payload_hex) = vector["payload_hex"].as_str() {
             assert_eq!(frame.payload, hex_decode(payload_hex), "{name}: payload");
         }
-        assert_eq!(frame.encode().unwrap(), bytes, "{name}: re-encode");
+        if !decode_only(&vector) {
+            assert_eq!(frame.encode().unwrap(), bytes, "{name}: re-encode");
+        }
     }
 }
 
-fn check_head<T>(name: &str, value: &Value, cbor: &[u8])
+fn check_head<T>(name: &str, vector: &Value, known_keys: &[&str], cbor: &[u8])
 where
-    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+    T: serde::Serialize + serde::de::DeserializeOwned,
 {
     let decoded: T = head::decode(cbor).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let known_fields: serde_json::Map<String, Value> = vector["value"]
+        .as_object()
+        .expect("value is an object")
+        .iter()
+        .filter(|(key, _)| known_keys.contains(&key.as_str()))
+        .map(|(key, field)| (key.clone(), field.clone()))
+        .collect();
     assert_eq!(
-        &serde_json::to_value(&decoded).unwrap(),
-        value,
+        serde_json::to_value(&decoded).unwrap(),
+        Value::Object(known_fields),
         "{name}: decoded value"
     );
-    let reencoded = head::encode(&decoded).unwrap();
-    if name.contains("unknown") {
-        // Unknown keys are dropped on read, so only the decoded content must survive.
-        assert_eq!(
-            head::decode::<T>(&reencoded).unwrap_or_else(|e| panic!("{name}: {e}")),
-            decoded
-        );
-    } else {
-        assert_eq!(reencoded, cbor, "{name}: re-encode");
+    if !decode_only(vector) {
+        assert_eq!(head::encode(&decoded).unwrap(), cbor, "{name}: re-encode");
     }
 }
 
@@ -128,11 +127,15 @@ fn head_vectors_decode_and_reencode_identically() {
     for vector in vectors {
         let name = text(&vector, "name");
         let cbor = hex_decode(text(&vector, "cbor_hex"));
-        let value = &vector["value"];
         match text(&vector, "kind") {
-            "request" => check_head::<RequestHead>(name, value, &cbor),
-            "response" => check_head::<ResponseHead>(name, value, &cbor),
-            "error" => check_head::<ErrorBody>(name, value, &cbor),
+            "request" => check_head::<RequestHead>(
+                name,
+                &vector,
+                &["method", "path", "query", "headers"],
+                &cbor,
+            ),
+            "response" => check_head::<ResponseHead>(name, &vector, &["status", "headers"], &cbor),
+            "error" => check_head::<ErrorBody>(name, &vector, &["code", "message"], &cbor),
             other => panic!("{name}: unknown head kind {other}"),
         }
     }
