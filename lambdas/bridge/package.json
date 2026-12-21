@@ -1,0 +1,32 @@
+{
+  "name": "@tunnel/bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Bridge Lambda core: turns one Visitor request into one stream of wire frames over MQTT.",
+  "main": "./src/handler.ts",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "gate": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@tunnel/testkit": "0.1.0",
+    "@types/node": "^22.0.0"
+  },
+  "dependencies": {
+    "@aws-crypto/sha256-js": "^6.0.1",
+    "@aws-sdk/client-dynamodb": "^3.1195.0",
+    "@aws-sdk/client-s3": "^3.1195.0",
+    "@aws-sdk/client-secrets-manager": "^3.1195.0",
+    "@aws-sdk/credential-provider-env": "^3.972.91",
+    "@smithy/protocol-http": "^5.6.2",
+    "@smithy/signature-v4": "^5.7.6",
+    "@smithy/types": "^4.21.0",
+    "@tunnel/codec": "0.1.0",
+    "mqtt": "^5.18.0"
+  }
+}

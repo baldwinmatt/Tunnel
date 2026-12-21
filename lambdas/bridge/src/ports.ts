@@ -1,0 +1,85 @@
+/** The seams the bridge core is written against; every AWS-facing implementation lives behind one. */
+
+export interface MessageListener {
+  onMessage(payload: Uint8Array): void;
+  /** The broker connection dropped; the subscription will deliver nothing more. */
+  onLost(): void;
+}
+
+export interface BridgeTransport {
+  /** Resolves once the broker has accepted the message (QoS 1 PUBACK). */
+  publish(topic: string, payload: Uint8Array): Promise<void>;
+  /** Resolves once the subscription is active, so a publish that follows cannot race its reply. */
+  subscribe(topic: string, listener: MessageListener): Promise<Unsubscribe>;
+  close(): Promise<void>;
+}
+
+export type Unsubscribe = () => Promise<void>;
+
+/** Presence and access fields of a Tunnel item, as in `docs/registry-schema.md`. */
+export interface TunnelItem {
+  visitors: ReadonlySet<string>;
+  generation?: string;
+  state?: string;
+  /** Epoch seconds. */
+  leaseExpiresAt?: number;
+  protocolVersion?: number;
+}
+
+export interface Registry {
+  /** Strongly consistent; `undefined` when the name is not claimed. */
+  getTunnel(name: string): Promise<TunnelItem | undefined>;
+}
+
+export type PageKey = "offline" | "forbidden" | "busy" | "timeout" | "update" | "error";
+
+export interface PageStore {
+  get(key: PageKey): Promise<string>;
+}
+
+export interface ResponseStart {
+  status: number;
+  /** One value per name; repeated names are already joined. */
+  headers: Record<string, string>;
+  /** Complete `Set-Cookie` values. */
+  cookies: readonly string[];
+}
+
+export interface ResponseSink {
+  start(head: ResponseStart): void;
+  /** Resolves when the chunk has drained to the Visitor's connection. */
+  write(chunk: Uint8Array): Promise<void>;
+  /** Ends the response cleanly. */
+  end(): void;
+  /** Aborts the response so the browser sees a failed transfer. */
+  destroy(): void;
+  /** `listener` runs when the Visitor's connection closes, whatever the cause. */
+  onClose(listener: () => void): void;
+}
+
+export interface Scheduler {
+  /** Epoch milliseconds. */
+  now(): number;
+  /** Returns a function that cancels the timer. */
+  after(delayMs: number, callback: () => void): () => void;
+}
+
+export type LogLine = Record<string, string | number | boolean | null>;
+
+export interface BridgeDeps {
+  /** Header name carrying the CloudFront origin secret. */
+  secretHeader: string;
+  loadSecrets(): Promise<IngressSecrets>;
+  registry: Registry;
+  pages: PageStore;
+  connect(): Promise<BridgeTransport>;
+  scheduler: Scheduler;
+  randomBytes(length: number): Uint8Array;
+  log(line: LogLine): void;
+  ownerEmail: string;
+}
+
+export interface IngressSecrets {
+  current: string;
+  previous?: string;
+}
