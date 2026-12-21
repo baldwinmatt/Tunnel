@@ -112,10 +112,26 @@ impl MqttConnector {
         self
     }
 
-    fn options(&self, client_id: &str) -> MqttOptions {
+    /// Signs at the moment of connecting: every attempt gets its own options,
+    /// so a fresh signature per attempt needs no request modifier, and a
+    /// signing failure fails the attempt instead of sending an unsigned URL.
+    async fn options(&self, client_id: &str) -> Result<MqttOptions, TransportError> {
+        let credentials = self
+            .credentials
+            .provide_credentials()
+            .await
+            .map_err(|e| TransportError::Connect(format!("no AWS credentials: {e}")))?;
         let scheme = if self.tls { "wss" } else { "ws" };
-        let mut options =
-            MqttOptions::new(client_id, format!("{scheme}://{}/mqtt", self.host), 443);
+        let url = presign_url(
+            &self.host,
+            &self.region,
+            &credentials,
+            SystemTime::now(),
+            scheme,
+        )
+        .map_err(|e| TransportError::Connect(e.to_string()))?;
+
+        let mut options = MqttOptions::new(client_id, url, 443);
         options
             .set_clean_session(true)
             .set_keep_alive(KEEP_ALIVE)
@@ -125,34 +141,7 @@ impl MqttConnector {
         } else {
             options.set_transport(MqttTransportKind::ws());
         }
-
-        let host = self.host.clone();
-        let region = self.region.clone();
-        let credentials = self.credentials.clone();
-        // Runs on every connection attempt, so the signature is always fresh.
-        options.set_request_modifier(move |mut request: http::Request<()>| {
-            let host = host.clone();
-            let region = region.clone();
-            let credentials = credentials.clone();
-            async move {
-                let signed = match credentials.provide_credentials().await {
-                    Ok(credentials) => {
-                        presign_url(&host, &region, &credentials, SystemTime::now(), scheme)
-                            .ok()
-                            .and_then(|url| url.parse().ok())
-                    }
-                    Err(error) => {
-                        warn!(%error, "could not load AWS credentials to sign the connection");
-                        None
-                    }
-                };
-                if let Some(uri) = signed {
-                    *request.uri_mut() = uri;
-                }
-                request
-            }
-        });
-        options
+        Ok(options)
     }
 }
 
@@ -160,7 +149,8 @@ impl Connector for MqttConnector {
     type Transport = MqttTransport;
 
     async fn connect(&mut self, client_id: &str) -> Result<MqttTransport, TransportError> {
-        let (client, mut event_loop) = AsyncClient::new(self.options(client_id), REQUEST_QUEUE);
+        let (client, mut event_loop) =
+            AsyncClient::new(self.options(client_id).await?, REQUEST_QUEUE);
         timeout(CONNECT_TIMEOUT, wait_for_connack(&mut event_loop))
             .await
             .map_err(|_| TransportError::Connect("timed out".to_owned()))??;
@@ -194,6 +184,10 @@ enum Driven {
 
 /// Polls the event loop until it errors. It is never polled again after an
 /// error, so rumqttc does not reconnect behind the supervisor's back.
+///
+/// It never waits on the consumer: publishing queues requests that only this
+/// loop drains, so a consumer stuck in `publish` while this waits on it would
+/// deadlock. A full queue instead ends the connection (see [`forward`]).
 async fn drive(mut event_loop: EventLoop, events: mpsc::Sender<Driven>) {
     loop {
         let driven = match event_loop.poll().await {
@@ -209,10 +203,29 @@ async fn drive(mut event_loop: EventLoop, events: mpsc::Sender<Driven>) {
                 Driven::Lost
             }
         };
-        let lost = matches!(driven, Driven::Lost);
-        if events.send(driven).await.is_err() || lost {
+        if !forward(&events, driven) {
             return;
         }
+    }
+}
+
+/// Queues one event for the consumer. Returns false when the loop must stop:
+/// the connection is lost, the consumer is gone, or the queue is full. A full
+/// queue means the consumer cannot keep up and inbound frames would otherwise
+/// be lost silently, so the connection fails and every stream with it; closing
+/// the channel is how the consumer learns of it.
+fn forward(events: &mpsc::Sender<Driven>, driven: Driven) -> bool {
+    if matches!(driven, Driven::Lost) {
+        let _ = events.try_send(Driven::Lost);
+        return false;
+    }
+    match events.try_send(driven) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!("inbound queue full; dropping the connection");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
     }
 }
 
@@ -279,6 +292,42 @@ impl Transport for MqttTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(n: u8) -> Driven {
+        Driven::Message {
+            topic: "t".to_owned(),
+            payload: vec![n],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_inbound_queue_ends_the_connection_without_waiting() {
+        let (events_tx, mut events) = mpsc::channel(INCOMING_QUEUE);
+        for n in 0..INCOMING_QUEUE {
+            assert!(forward(&events_tx, message(n as u8)));
+        }
+        assert!(
+            !forward(&events_tx, message(0)),
+            "the 65th event must not wait"
+        );
+        drop(events_tx);
+
+        let mut delivered = 0;
+        while let Some(Driven::Message { .. }) = events.recv().await {
+            delivered += 1;
+        }
+        assert_eq!(
+            delivered, INCOMING_QUEUE,
+            "queued events are still delivered, then the channel closes"
+        );
+    }
+
+    #[tokio::test]
+    async fn loss_is_queued_when_there_is_room_and_stops_the_loop() {
+        let (events_tx, mut events) = mpsc::channel(2);
+        assert!(!forward(&events_tx, Driven::Lost));
+        assert!(matches!(events.recv().await, Some(Driven::Lost)));
+    }
 
     fn credentials(session_token: Option<&str>) -> Credentials {
         Credentials::new(

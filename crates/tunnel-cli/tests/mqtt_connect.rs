@@ -73,3 +73,38 @@ async fn upgrade_request_carries_a_presigned_query_for_the_connected_host() {
         "{request}"
     );
 }
+
+#[derive(Debug)]
+struct NoCredentials;
+
+impl aws_credential_types::provider::ProvideCredentials for NoCredentials {
+    fn provide_credentials<'a>(
+        &'a self,
+    ) -> aws_credential_types::provider::future::ProvideCredentials<'a>
+    where
+        Self: 'a,
+    {
+        aws_credential_types::provider::future::ProvideCredentials::ready(Err(
+            aws_credential_types::provider::error::CredentialsError::not_loaded("none"),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_signing_failure_fails_the_attempt_without_touching_the_network() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let mut connector = MqttConnector::new(
+        host,
+        "example-region-1".to_owned(),
+        SharedCredentialsProvider::new(NoCredentials),
+    )
+    .without_tls();
+
+    let outcome = connector.connect("demo-0123abcd").await;
+
+    assert!(matches!(outcome, Err(TransportError::Connect(_))));
+    let accepted =
+        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await;
+    assert!(accepted.is_err(), "the client connected without signing");
+}
