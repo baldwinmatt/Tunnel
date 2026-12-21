@@ -1,0 +1,18 @@
+[package]
+name = "tunnel-proto"
+version = "0.1.0"
+edition.workspace = true
+description = "Tunnel wire protocol: frames, CBOR heads, sequencing, send scheduling and admission caps. No I/O."
+publish.workspace = true
+
+[dependencies]
+ciborium = "0.2"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+proptest = "1"
+serde_json = "1"
+
+[lints]
+workspace = true
