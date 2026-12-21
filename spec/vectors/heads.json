@@ -1,0 +1,198 @@
+[
+  {
+    "name": "request_minimal",
+    "kind": "request",
+    "value": {
+      "method": "GET",
+      "path": "/",
+      "headers": []
+    },
+    "cbor_hex": "a3666d6574686f64634745546470617468612f676865616465727380"
+  },
+  {
+    "name": "request_with_query",
+    "kind": "request",
+    "value": {
+      "method": "GET",
+      "path": "/search",
+      "query": "q=a%20b&x=1",
+      "headers": [["accept", "text/html"]]
+    },
+    "cbor_hex": "a4666d6574686f64634745546470617468672f7365617263686571756572796b713d612532306226783d31676865616465727381826661636365707469746578742f68746d6c"
+  },
+  {
+    "name": "request_empty_query",
+    "kind": "request",
+    "value": {
+      "method": "GET",
+      "path": "/x",
+      "query": "",
+      "headers": []
+    },
+    "cbor_hex": "a4666d6574686f64634745546470617468622f7865717565727960676865616465727380"
+  },
+  {
+    "name": "request_duplicate_headers_in_order",
+    "kind": "request",
+    "value": {
+      "method": "POST",
+      "path": "/form",
+      "headers": [
+        ["x-a", "1"],
+        ["cookie", "a=b"],
+        ["x-a", "2"],
+        ["x-a", "1"]
+      ]
+    },
+    "cbor_hex": "a3666d6574686f6464504f53546470617468652f666f726d6768656164657273848263782d6161318266636f6f6b696563613d628263782d6161328263782d616131"
+  },
+  {
+    "name": "request_non_ascii",
+    "kind": "request",
+    "value": {
+      "method": "PUT",
+      "path": "/café/日本",
+      "query": "n=über",
+      "headers": [["x-name", "éè 😀"]]
+    },
+    "cbor_hex": "a4666d6574686f646350555464706174686d2f636166c3a92fe697a5e69cac657175657279676e3dc3bc6265726768656164657273818266782d6e616d6569c3a9c3a820f09f9880"
+  },
+  {
+    "name": "request_bom_prefixed_strings",
+    "kind": "request",
+    "value": {
+      "method": "GET",
+      "path": "/﻿p",
+      "headers": [["x-bom", "﻿v"]]
+    },
+    "cbor_hex": "a3666d6574686f64634745546470617468652fefbbbf706768656164657273818265782d626f6d64efbbbf76"
+  },
+  {
+    "name": "request_long_strings_uint16_length",
+    "kind": "request",
+    "value": {
+      "method": "GET",
+      "path": "/pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp",
+      "headers": [
+        [
+          "x-long",
+          "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+        ]
+      ]
+    },
+    "cbor_hex": "a3666d6574686f6463474554647061746879012d2f7070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070707070706768656164657273818266782d6c6f6e6779012c767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676767676"
+  },
+  {
+    "name": "request_unknown_key_ignored",
+    "kind": "request",
+    "value": {
+      "method": "GET",
+      "path": "/",
+      "headers": [],
+      "upgrade": "websocket",
+      "extra": {
+        "n": [1, 2, -3, true, null]
+      }
+    },
+    "cbor_hex": "a5666d6574686f64634745546470617468612f676865616465727380677570677261646569776562736f636b6574656578747261a1616e85010222f5f6",
+    "decode_only": true
+  },
+  {
+    "name": "request_key_order_reversed",
+    "kind": "request",
+    "value": {
+      "headers": [["a", "b"]],
+      "path": "/r",
+      "method": "HEAD"
+    },
+    "cbor_hex": "a367686561646572738182616161626470617468622f72666d6574686f646448454144",
+    "decode_only": true
+  },
+  {
+    "name": "response_minimal",
+    "kind": "response",
+    "value": {
+      "status": 204,
+      "headers": []
+    },
+    "cbor_hex": "a26673746174757318cc676865616465727380"
+  },
+  {
+    "name": "response_multiple_set_cookie",
+    "kind": "response",
+    "value": {
+      "status": 200,
+      "headers": [
+        ["set-cookie", "a=1; Path=/"],
+        ["content-type", "text/html; charset=utf-8"],
+        ["set-cookie", "b=2; Path=/"]
+      ]
+    },
+    "cbor_hex": "a26673746174757318c8676865616465727383826a7365742d636f6f6b69656b613d313b20506174683d2f826c636f6e74656e742d747970657818746578742f68746d6c3b20636861727365743d7574662d38826a7365742d636f6f6b69656b623d323b20506174683d2f"
+  },
+  {
+    "name": "response_non_ascii",
+    "kind": "response",
+    "value": {
+      "status": 404,
+      "headers": [["x-msg", "über 日本"]]
+    },
+    "cbor_hex": "a2667374617475731901946768656164657273818265782d6d73676cc3bc62657220e697a5e69cac"
+  },
+  {
+    "name": "response_status_uint16",
+    "kind": "response",
+    "value": {
+      "status": 503,
+      "headers": [["retry-after", "2"]]
+    },
+    "cbor_hex": "a2667374617475731901f7676865616465727381826b72657472792d61667465726132"
+  },
+  {
+    "name": "response_unknown_key_ignored",
+    "kind": "response",
+    "value": {
+      "status": 200,
+      "headers": [],
+      "note": "x"
+    },
+    "cbor_hex": "a36673746174757318c8676865616465727380646e6f74656178",
+    "decode_only": true
+  },
+  {
+    "name": "error_code_only",
+    "kind": "error",
+    "value": {
+      "code": "timeout"
+    },
+    "cbor_hex": "a164636f64656774696d656f7574"
+  },
+  {
+    "name": "error_with_message",
+    "kind": "error",
+    "value": {
+      "code": "too_large",
+      "message": "request body over 4 MB"
+    },
+    "cbor_hex": "a264636f646569746f6f5f6c61726765676d657373616765767265717565737420626f6479206f7665722034204d42"
+  },
+  {
+    "name": "error_busy",
+    "kind": "error",
+    "value": {
+      "code": "busy",
+      "message": "too many streams"
+    },
+    "cbor_hex": "a264636f64656462757379676d65737361676570746f6f206d616e792073747265616d73"
+  },
+  {
+    "name": "error_unknown_key_ignored",
+    "kind": "error",
+    "value": {
+      "code": "internal",
+      "detail": 1
+    },
+    "cbor_hex": "a264636f646568696e7465726e616c6664657461696c01",
+    "decode_only": true
+  }
+]
