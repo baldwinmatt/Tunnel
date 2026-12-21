@@ -3,7 +3,10 @@ import { createRequire } from "node:module";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(new URL("../functions/viewer-request-stub.js", import.meta.url), "utf8");
+const source = readFileSync(
+  new URL("../functions/viewer-request-stub.js", import.meta.url),
+  "utf8",
+);
 
 type Headers = Record<string, { value: string }>;
 interface CloudFrontRequest {

@@ -16,6 +16,12 @@ const REQUIRED_TEXT_KEYS = [
   "budgetRecipient",
 ] as const;
 
+export const DEPLOY_CONFIG_KEYS = [
+  ...REQUIRED_TEXT_KEYS,
+  "budgetAmountUsd",
+  "bridgeReservedConcurrency",
+] as const;
+
 const DEFAULT_BUDGET_AMOUNT_USD = 20;
 const DEFAULT_BRIDGE_RESERVED_CONCURRENCY = 50;
 

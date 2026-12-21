@@ -1,0 +1,288 @@
+import { readFileSync } from "node:fs";
+import { Template, Match } from "aws-cdk-lib/assertions";
+import { beforeAll, describe, expect, it } from "vitest";
+import { buildApp } from "../lib/app.ts";
+import { parseDeployConfig } from "../lib/config.ts";
+import { OFFLINE_ACCOUNT } from "../lib/offline.ts";
+
+const exampleConfig = parseDeployConfig(
+  JSON.parse(readFileSync(new URL("../../deploy.config.example.json", import.meta.url), "utf8")),
+  {},
+);
+
+function synth(overrides: Partial<typeof exampleConfig> = {}) {
+  const app = buildApp({ ...exampleConfig, ...overrides }, { offline: true, skipBundling: true });
+  return {
+    app,
+    edge: Template.fromStack(app.edgeStack),
+    tunnel: Template.fromStack(app.tunnelStack),
+  };
+}
+
+describe("stack skeleton", () => {
+  const { app, edge, tunnel } = synth();
+
+  it("has the two named stacks with termination protection", () => {
+    expect(app.edgeStack.stackName).toBe("TunnelEdgeCert");
+    expect(app.tunnelStack.stackName).toBe("Tunnel");
+    expect(app.edgeStack.terminationProtection).toBe(true);
+    expect(app.tunnelStack.terminationProtection).toBe(true);
+  });
+
+  it("places the certificate stack in us-east-1 and Tunnel in the home region", () => {
+    expect(app.edgeStack.region).toBe("us-east-1");
+    expect(app.tunnelStack.region).toBe(exampleConfig.homeRegion);
+  });
+
+  describe("edge certificate stack", () => {
+    it("creates the hosted zone for t.<parent-domain>", () => {
+      edge.hasResourceProperties("AWS::Route53::HostedZone", { Name: "t.example.test." });
+    });
+
+    it("delegates the zone from the parent zone with an NS record", () => {
+      edge.hasResourceProperties("AWS::Route53::RecordSet", {
+        Type: "NS",
+        Name: "t.example.test.",
+        HostedZoneId: Match.anyValue(),
+      });
+    });
+
+    it("allows only Amazon to issue via a CAA record", () => {
+      edge.hasResourceProperties("AWS::Route53::RecordSet", {
+        Type: "CAA",
+        Name: "t.example.test.",
+        ResourceRecords: Match.arrayWith(['0 issue "amazon.com"']),
+      });
+    });
+
+    it("issues one DNS-validated certificate for the wildcard and the apex", () => {
+      edge.resourceCountIs("AWS::CertificateManager::Certificate", 1);
+      edge.hasResourceProperties("AWS::CertificateManager::Certificate", {
+        DomainName: "*.t.example.test",
+        SubjectAlternativeNames: ["t.example.test"],
+        ValidationMethod: "DNS",
+      });
+    });
+
+    it("validates only after the delegation record exists", () => {
+      const certificates = edge.findResources("AWS::CertificateManager::Certificate");
+      const delegationIds = Object.keys(edge.findResources("AWS::Route53::RecordSet")).filter(
+        (id) => edge.toJSON().Resources[id].Properties.Type === "NS",
+      );
+      const dependsOn = Object.values(certificates)[0]?.DependsOn ?? [];
+      expect(delegationIds.some((id) => dependsOn.includes(id))).toBe(true);
+    });
+  });
+
+  describe("Tunnel stack: registry", () => {
+    it("is on-demand, point-in-time recoverable, retained, with a TTL attribute", () => {
+      tunnel.hasResource("AWS::DynamoDB::Table", {
+        Properties: {
+          BillingMode: "PAY_PER_REQUEST",
+          KeySchema: [{ AttributeName: "pk", KeyType: "HASH" }],
+          AttributeDefinitions: [{ AttributeName: "pk", AttributeType: "S" }],
+          PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
+          TimeToLiveSpecification: { AttributeName: "ttl", Enabled: true },
+        },
+        DeletionPolicy: "Retain",
+        UpdateReplacePolicy: "Retain",
+      });
+    });
+  });
+
+  describe("Tunnel stack: bridge", () => {
+    it("has a public Function URL that streams responses", () => {
+      tunnel.hasResourceProperties("AWS::Lambda::Url", {
+        AuthType: "NONE",
+        InvokeMode: "RESPONSE_STREAM",
+      });
+    });
+
+    it("reserves the configured concurrency", () => {
+      tunnel.hasResourceProperties("AWS::Lambda::Function", {
+        ReservedConcurrentExecutions: 50,
+      });
+      const custom = synth({ bridgeReservedConcurrency: 77 }).tunnel;
+      custom.hasResourceProperties("AWS::Lambda::Function", {
+        ReservedConcurrentExecutions: 77,
+      });
+    });
+
+    it("retains logs for 14 days", () => {
+      tunnel.hasResourceProperties("AWS::Logs::LogGroup", { RetentionInDays: 14 });
+    });
+
+    it("keeps the ingress secret in Secrets Manager, never in the template", () => {
+      tunnel.resourceCountIs("AWS::SecretsManager::Secret", 1);
+      const text = JSON.stringify(tunnel.toJSON());
+      expect(text).toContain("{{resolve:secretsmanager:");
+    });
+
+    it("grants the bridge only registry reads, not writes", () => {
+      const text = JSON.stringify(tunnel.toJSON());
+      expect(text).toContain("dynamodb:GetItem");
+      expect(text).toContain("dynamodb:BatchGetItem");
+      expect(text).not.toContain("dynamodb:PutItem");
+      expect(text).not.toContain("dynamodb:*");
+    });
+  });
+
+  describe("Tunnel stack: distributions", () => {
+    const distributions = () =>
+      Object.values(tunnel.findResources("AWS::CloudFront::Distribution")).map(
+        (resource) => resource.Properties.DistributionConfig,
+      );
+
+    it("has a Tunnel distribution and an Auth distribution with the right alternate names", () => {
+      const aliases = distributions().map((config) => [...config.Aliases].sort());
+      expect(aliases).toContainEqual(["*.t.example.test", "t.example.test"]);
+      expect(aliases).toContainEqual(["auth.t.example.test"]);
+      expect(aliases).toHaveLength(2);
+    });
+
+    it("redirects to HTTPS, requires TLS 1.2 and enables HTTP/3", () => {
+      for (const config of distributions()) {
+        expect(config.HttpVersion).toBe("http2and3");
+        expect(config.ViewerCertificate.MinimumProtocolVersion).toMatch(/^TLSv1\.2_/);
+        expect(config.DefaultCacheBehavior.ViewerProtocolPolicy).toBe("redirect-to-https");
+      }
+    });
+
+    it("disables caching with the managed CachingDisabled policy on every behaviour", () => {
+      const cachingDisabled = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad";
+      for (const config of distributions()) {
+        const behaviours = [config.DefaultCacheBehavior, ...(config.CacheBehaviors ?? [])];
+        for (const behaviour of behaviours) {
+          expect(behaviour.CachePolicyId).toBe(cachingDisabled);
+        }
+      }
+    });
+
+    it("sets origin response timeout to 60 s on the bridge origin", () => {
+      const tunnelDistribution = distributions().find((config) =>
+        config.Aliases.includes("t.example.test"),
+      );
+      const bridgeOrigin = tunnelDistribution.Origins.find(
+        (origin: { CustomOriginConfig?: unknown }) => origin.CustomOriginConfig,
+      );
+      expect(bridgeOrigin.CustomOriginConfig.OriginReadTimeout).toBe(60);
+      expect(bridgeOrigin.CustomOriginConfig.OriginProtocolPolicy).toBe("https-only");
+    });
+
+    it("sends the ingress secret as an origin custom header, not as a plaintext value", () => {
+      const tunnelDistribution = distributions().find((config) =>
+        config.Aliases.includes("t.example.test"),
+      );
+      const bridgeOrigin = tunnelDistribution.Origins.find(
+        (origin: { CustomOriginConfig?: unknown }) => origin.CustomOriginConfig,
+      );
+      const header = bridgeOrigin.OriginCustomHeaders.find(
+        (entry: { HeaderName: string }) => entry.HeaderName === "x-tunnel-ingress",
+      );
+      expect(JSON.stringify(header.HeaderValue)).toContain("{{resolve:secretsmanager:");
+    });
+
+    it("zeroes the error-caching TTL", () => {
+      for (const config of distributions()) {
+        const rules = config.CustomErrorResponses ?? [];
+        expect(rules.length).toBeGreaterThan(0);
+        for (const rule of rules) {
+          expect(rule.ErrorCachingMinTTL).toBe(0);
+          expect(rule.ResponsePagePath).toBeUndefined();
+        }
+      }
+    });
+
+    it("attaches the viewer-request stub to the Tunnel default behaviour only", () => {
+      tunnel.hasResourceProperties("AWS::CloudFront::Function", {
+        FunctionConfig: { Runtime: "cloudfront-js-2.0" },
+      });
+      const tunnelDistribution = distributions().find((config) =>
+        config.Aliases.includes("t.example.test"),
+      );
+      expect(tunnelDistribution.DefaultCacheBehavior.FunctionAssociations).toHaveLength(1);
+      expect(tunnelDistribution.DefaultCacheBehavior.FunctionAssociations[0].EventType).toBe(
+        "viewer-request",
+      );
+    });
+
+    it("serves shared assets from the pages bucket under /_tunnel/assets/*", () => {
+      const tunnelDistribution = distributions().find((config) =>
+        config.Aliases.includes("t.example.test"),
+      );
+      expect(
+        tunnelDistribution.CacheBehaviors.map((b: { PathPattern: string }) => b.PathPattern),
+      ).toEqual(["/_tunnel/assets/*"]);
+    });
+  });
+
+  describe("Tunnel stack: pages bucket and DNS", () => {
+    it("is private, encrypted and TLS-only", () => {
+      tunnel.hasResourceProperties("AWS::S3::Bucket", {
+        PublicAccessBlockConfiguration: {
+          BlockPublicAcls: true,
+          BlockPublicPolicy: true,
+          IgnorePublicAcls: true,
+          RestrictPublicBuckets: true,
+        },
+      });
+      tunnel.hasResourceProperties("AWS::S3::BucketPolicy", {
+        PolicyDocument: {
+          Statement: Match.arrayWith([
+            Match.objectLike({ Condition: { Bool: { "aws:SecureTransport": "false" } } }),
+          ]),
+        },
+      });
+    });
+
+    it("aliases the wildcard, the apex and auth over A and AAAA", () => {
+      for (const type of ["A", "AAAA"]) {
+        for (const name of ["*.t.example.test.", "t.example.test.", "auth.t.example.test."]) {
+          tunnel.hasResourceProperties("AWS::Route53::RecordSet", { Type: type, Name: name });
+        }
+      }
+    });
+  });
+
+  describe("Tunnel stack: IoT", () => {
+    it("has a CLI policy limited to the Tunnel topics", () => {
+      tunnel.resourceCountIs("AWS::IoT::Policy", 1);
+      const policy = Object.values(tunnel.findResources("AWS::IoT::Policy"))[0];
+      const text = JSON.stringify(policy);
+      expect(text).toContain("t/v1/");
+      expect(text).not.toMatch(/"iot:\*"/);
+    });
+
+    it("has a disabled lifecycle-event rule placeholder", () => {
+      tunnel.hasResourceProperties("AWS::IoT::TopicRule", {
+        TopicRulePayload: Match.objectLike({ RuleDisabled: true }),
+      });
+    });
+  });
+
+  describe("Tunnel stack: outputs", () => {
+    it("exposes what tunnel init reads, with no export names", () => {
+      const outputs = tunnel.toJSON().Outputs as Record<string, { Export?: unknown }>;
+      for (const name of [
+        "TunnelDomain",
+        "HomeRegion",
+        "IotDataEndpoint",
+        "RegistryTableName",
+        "SchemaVersion",
+      ]) {
+        expect(outputs).toHaveProperty(name);
+        expect(outputs[name]?.Export).toBeUndefined();
+      }
+    });
+  });
+
+  describe("synthesized output", () => {
+    it("contains no personal values beyond the example placeholders", () => {
+      const text = JSON.stringify([edge.toJSON(), tunnel.toJSON()]);
+      const emails = text.match(/[\w.+-]+@[\w.-]+/g) ?? [];
+      expect(emails.filter((email) => !email.endsWith("@example.test"))).toEqual([]);
+      const accounts = (text.match(/\b\d{12}\b/g) ?? []).filter((id) => id !== OFFLINE_ACCOUNT);
+      expect(accounts).toEqual([]);
+    });
+  });
+});
