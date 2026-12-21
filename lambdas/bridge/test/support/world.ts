@@ -54,6 +54,7 @@ class BrokerTransport implements BridgeTransport {
   ) {}
 
   publish(topic: string, payload: Uint8Array): Promise<void> {
+    this.world.publishAttempts.push(payload);
     if (this.world.publishFailures > 0) {
       this.world.publishFailures -= 1;
       return Promise.reject(new Error("publish failed"));
@@ -237,6 +238,7 @@ export class World {
   connectDelayMs = 0;
   subscribeFailures = 0;
   publishFailures = 0;
+  readonly publishAttempts: Uint8Array[] = [];
   transportConnected = true;
   pageReads: string[] = [];
   secretLoads = 0;

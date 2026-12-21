@@ -1,4 +1,4 @@
-import { FrameType } from "@tunnel/codec";
+import { FrameType, decodeFrame } from "@tunnel/codec";
 import { describe, expect, it, vi } from "vitest";
 import { handleVisitorRequest } from "../src/bridge.ts";
 import type { BridgeTransport } from "../src/ports.ts";
@@ -60,7 +60,7 @@ describe("transport cache", () => {
   });
 });
 
-describe("retry on a transport that failed before any bytes were sent", () => {
+describe("retry on a transport that failed before anything was published", () => {
   it("retries once on a fresh connection when subscribing fails", async () => {
     const world = new World();
     world.subscribeFailures = 1;
@@ -76,13 +76,18 @@ describe("retry on a transport that failed before any bytes were sent", () => {
     expect(world.logs).toHaveLength(1);
   });
 
-  it("retries once when the REQ_HEAD publish fails", async () => {
+  it("does not retry when the REQ_HEAD publish fails, since the broker may have delivered it", async () => {
     const world = new World();
     world.publishFailures = 1;
-    world.request(visitorEvent());
-    await world.settle();
-    expect(world.connectCalls).toEqual([false, true]);
-    expect(world.cli.framesOfType(FrameType.REQ_HEAD)).toHaveLength(1);
+    const { sink, done } = world.request(visitorEvent());
+    await world.advanceUntilDone(done);
+    const headAttempts = world.publishAttempts.filter(
+      (bytes) => decodeFrame(bytes).type === FrameType.REQ_HEAD,
+    );
+    expect(headAttempts).toHaveLength(1);
+    expect(world.connectCalls).toEqual([false]);
+    expect(sink.head?.status).toBe(502);
+    expect(world.logs[0]!.closeReason).toBe("publish_failed");
   });
 
   it("answers 502 after a second failure and does not try a third time", async () => {
@@ -109,7 +114,7 @@ describe("retry on a transport that failed before any bytes were sent", () => {
     expect(world.cli.framesOfType(FrameType.REQ_HEAD)).toHaveLength(1);
   });
 
-  it("never replays a request once REQ_HEAD went out", async () => {
+  it("does not retry a later publish failure either", async () => {
     const world = new World();
     world.cli.autoAck = false;
     const body = Buffer.alloc(300_000).toString("base64");

@@ -122,8 +122,9 @@ async function serve(
   });
   const body = decodeBody(event);
 
-  // A connection that proved unusable before any request byte was sent is replaced once. After REQ_HEAD
-  // is out the request is never replayed: it may not be safe to repeat.
+  // A connection that cannot be opened or subscribed on is replaced once. Nothing has been published by
+  // then. A failed publish is never retried, because the broker may still have delivered it and the
+  // request might not be safe to repeat.
   for (const fresh of [false, true]) {
     if (sink.closed()) return viewerGone();
     const streamId = deps.randomBytes(STREAM_ID_BYTES);

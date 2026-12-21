@@ -135,7 +135,6 @@ export class BridgeStream {
   private publishingRequestFrame = false;
   private nextPublishAt = 0;
 
-  private nothingSent = false;
   private readonly inbox: ContentItem[] = [];
   private draining = false;
   private framesSinceAck = 0;
@@ -149,8 +148,9 @@ export class BridgeStream {
   }
 
   /**
-   * Resolves with the outcome, or `undefined` when the transport failed before any byte of the request was
-   * sent. Nothing has been written to the Visitor then, so the caller may retry on a fresh connection.
+   * Resolves with the outcome, or `undefined` when the subscription failed: nothing was published or written
+   * to the Visitor, so the caller may retry on a fresh connection. A failed publish is never retried, since
+   * the broker may have delivered it.
    */
   async run(): Promise<StreamOutcome | undefined> {
     try {
@@ -167,7 +167,7 @@ export class BridgeStream {
     this.timers.stopAll();
     // Best effort: the subscription dies with the connection, and the stream id is never reused.
     await this.unsubscribe?.().catch(() => undefined);
-    return this.nothingSent ? undefined : this.outcome;
+    return this.outcome;
   }
 
   /** Ends the stream from outside, for the re-check loop and kill switch to come. */
@@ -430,10 +430,6 @@ export class BridgeStream {
     try {
       await this.params.transport.publish(this.requestTopic, frame);
     } catch {
-      if (this.nextRequestSeq === 0) {
-        this.abandonBeforeSending();
-        return;
-      }
       await this.finish("publish_failed", RESPONSES.badGateway, { notifyCli: false });
       return;
     }
@@ -449,15 +445,6 @@ export class BridgeStream {
       return;
     }
     this.pumpRequest();
-  }
-
-  /** Ends the stream without touching the Visitor's response, so the request can be retried elsewhere. */
-  private abandonBeforeSending(): void {
-    if (this.finished) return;
-    this.finished = true;
-    this.nothingSent = true;
-    this.timers.stopAll();
-    this.settle();
   }
 
   private publishControl(type: number, payload: Uint8Array = new Uint8Array()): Promise<void> {
