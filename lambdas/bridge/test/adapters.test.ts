@@ -91,7 +91,7 @@ describe("page loading", () => {
     expect(await pages.get("offline")).toBe("<p>real offline</p>");
     expect(await pages.get("busy")).toContain("Busy");
     await pages.get("offline");
-    expect(send).toHaveBeenCalledTimes(6);
+    expect(send).toHaveBeenCalledTimes(5);
     expect((send.mock.calls[0]![0] as GetObjectCommand).input.Bucket).toBe("pages-bucket");
   });
 });
@@ -105,8 +105,8 @@ describe("missing page objects", () => {
       throw Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
     });
     const pages = createPageStore(createBucketPageLoader({ send } as never, "b"));
-    expect(await pages.get("offline")).toContain("Nothing is serving");
-    expect(await pages.get("forbidden")).toContain("access");
+    expect(await pages.get("offline")).toContain("Not Active");
+    expect(await pages.get("busy")).toContain("Busy");
   });
 });
 
@@ -118,14 +118,7 @@ describe("page object names", () => {
     await createBucketPageLoader({ send } as never, "b")();
     const keys = send.mock.calls.map(([command]) => (command as GetObjectCommand).input.Key).sort();
     expect(keys).toEqual(
-      [
-        "nothing-serving.html",
-        "no-access.html",
-        "busy.html",
-        "timeout.html",
-        "update-cli.html",
-        "error.html",
-      ].sort(),
+      ["nothing-serving.html", "busy.html", "timeout.html", "update-cli.html", "error.html"].sort(),
     );
   });
 
@@ -140,7 +133,6 @@ describe("page object names", () => {
     )();
     expect(loaded).toEqual({
       offline: "nothing-serving.html",
-      forbidden: "no-access.html",
       busy: "busy.html",
       timeout: "timeout.html",
       update: "update-cli.html",

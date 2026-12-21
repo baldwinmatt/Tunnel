@@ -89,23 +89,26 @@ describe("registry verdicts", () => {
     expect(world.registryReads).toEqual([]);
   });
 
-  it("tells a signed-in stranger they have no access, whatever the Tunnel's presence", async () => {
+  it("answers a signed-in stranger with the same 404 Not Active page as an offline Tunnel", async () => {
     const world = new World();
-    world.registry.set("demo", readyTunnel({ state: "connecting" }));
     const sink = await respond(
       world,
       visitorEvent({ headers: { "x-tunnel-user": "stranger@example.test" } }),
     );
-    expect(sink.head?.status).toBe(403);
-    expect(sink.text()).toBe("PAGE:forbidden");
+    expect(sink.head?.status).toBe(404);
+    expect(sink.text()).toBe("PAGE:offline");
+    expect(world.connects).toBe(0);
+    expect(world.logs[0]).toMatchObject({ closeReason: "not_on_visitor_list" });
   });
 
-  it("denies a request with no identity", async () => {
+  it("answers 403 without reading the registry when the request carries no identity", async () => {
     const world = new World();
     const event = visitorEvent();
     delete event.headers["x-tunnel-user"];
     const sink = await respond(world, event);
     expect(sink.head?.status).toBe(403);
+    expect(world.registryReads).toEqual([]);
+    expect(world.connects).toBe(0);
   });
 
   it("lets the Owner through without a visitor-list entry, in any letter case", async () => {

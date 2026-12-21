@@ -179,7 +179,6 @@ describe("stack skeleton", () => {
     it("ships every page object the bridge reads, at the bucket root", () => {
       for (const name of [
         "nothing-serving.html",
-        "no-access.html",
         "busy.html",
         "timeout.html",
         "update-cli.html",

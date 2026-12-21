@@ -33,7 +33,8 @@ import { Timers } from "./timers.ts";
 
 export type CloseReason =
   | "offline"
-  | "forbidden"
+  | "no_identity"
+  | "not_on_visitor_list"
   | "update_required"
   | "bad_request"
   | "too_large"

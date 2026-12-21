@@ -106,6 +106,10 @@ async function serve(
 
   if (event.headers["upgrade"] !== undefined)
     return answer(RESPONSES.upgradeUnsupported, "bad_request");
+  if (!visitor) {
+    await plainResponse(sink, 403, "forbidden");
+    return { ...viewerGone(), status: 403, closeReason: "no_identity" };
+  }
   if (tunnelName === undefined) return answer(RESPONSES.offline, "offline");
 
   const tunnel = await deps.registry.getTunnel(tunnelName);
@@ -157,19 +161,16 @@ function viewerGone(): StreamOutcome {
 }
 
 /**
- * Access is judged before presence, so only someone entitled to the Tunnel learns whether it is online.
- * An unclaimed name and an offline one read the same.
+ * Every reason a Visitor cannot reach a Tunnel (unclaimed, not on its list, offline) returns the same page
+ * and does the same work, so none can be told from another. Access is judged before presence, so only
+ * someone entitled to the Tunnel learns that its CLI needs updating. The real reason goes to the log only.
  */
-function judge(
-  tunnel: TunnelItem | undefined,
-  visitor: string | undefined,
-  deps: BridgeDeps,
-): Verdict {
+function judge(tunnel: TunnelItem | undefined, visitor: string, deps: BridgeDeps): Verdict {
   if (!tunnel) return { serve: false, response: RESPONSES.offline, reason: "offline" };
 
   const isOwner = visitor === deps.ownerEmail.toLowerCase();
-  if (!visitor || (!isOwner && !tunnel.visitors.has(visitor))) {
-    return { serve: false, response: RESPONSES.forbidden, reason: "forbidden" };
+  if (!isOwner && !tunnel.visitors.has(visitor)) {
+    return { serve: false, response: RESPONSES.offline, reason: "not_on_visitor_list" };
   }
 
   const leaseLive =
