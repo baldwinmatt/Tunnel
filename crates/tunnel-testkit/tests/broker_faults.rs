@@ -250,3 +250,32 @@ fn a_cut_connection_receives_nothing_due_at_or_after_the_cut() {
     assert!(broker.is_connected(subscriber, ms(104)));
     assert!(!broker.is_connected(subscriber, ms(105)));
 }
+
+#[test]
+fn the_draws_match_the_node_broker() {
+    // The Node mirror pins the identical list in lambdas/testkit.
+    let faults = Faults {
+        drop_rate: 0.2,
+        duplicate_rate: 0.2,
+        reorder_rate: 0.3,
+        reorder_delay: ms(500),
+        delay_min: ms(5),
+        delay_max: ms(80),
+    };
+    let trace = run(unlimited(42, faults), 12);
+    let expected: [(u64, u8); 11] = [
+        (45059, 3),
+        (117465, 8),
+        (119528, 5),
+        (119528, 5),
+        (137598, 7),
+        (555260, 0),
+        (555260, 0),
+        (576114, 2),
+        (638654, 11),
+        (677107, 10),
+        (677107, 10),
+    ];
+    let actual: Vec<(u64, u8)> = trace.iter().map(|(due, p)| (*due, p[0])).collect();
+    assert_eq!(actual, expected);
+}
