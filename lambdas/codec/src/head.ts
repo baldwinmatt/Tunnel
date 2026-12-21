@@ -95,7 +95,8 @@ export function decodeResponseHead(bytes: Uint8Array): ResponseHead {
   if (status === undefined || headers === undefined) {
     throw badHead("response head needs status and headers");
   }
-  if (status < MIN_STATUS || status > MAX_STATUS) throw badHead(`status ${status} is not an HTTP status`);
+  if (status < MIN_STATUS || status > MAX_STATUS)
+    throw badHead(`status ${status} is not an HTTP status`);
   return { status, headers };
 }
 

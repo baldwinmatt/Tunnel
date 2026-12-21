@@ -27,13 +27,15 @@ function frame(overrides: Partial<Frame> = {}): Frame {
 describe("encodeFrame", () => {
   it("lays out type, flags, stream id and big-endian seq", () => {
     const bytes = encodeFrame(frame({ direction: "to_bridge", seq: 0x01020304 }));
-    expect(Buffer.from(bytes).toString("hex")).toBe("0301" + "0102030405060708" + "01020304" + "09");
+    expect(Buffer.from(bytes).toString("hex")).toBe(
+      "0301" + "0102030405060708" + "01020304" + "09",
+    );
   });
 
   it("rejects a payload over the cap", () => {
-    expect(() => encodeFrame(frame({ payload: new Uint8Array(MAX_PAYLOAD_BYTES + 1) }))).toThrowError(
-      expect.objectContaining({ code: "too_large" }),
-    );
+    expect(() =>
+      encodeFrame(frame({ payload: new Uint8Array(MAX_PAYLOAD_BYTES + 1) })),
+    ).toThrowError(expect.objectContaining({ code: "too_large" }));
   });
 
   it("accepts a payload exactly at the cap", () => {
@@ -105,7 +107,9 @@ describe("receiveFrame", () => {
   it("still rejects an oversize frame that would be accepted", () => {
     const bytes = new Uint8Array(14 + MAX_PAYLOAD_BYTES + 1);
     bytes.set(encodeFrame(frame({ payload: new Uint8Array(0) })));
-    expect(() => receiveFrame(bytes, "cli")).toThrowError(expect.objectContaining({ code: "too_large" }));
+    expect(() => receiveFrame(bytes, "cli")).toThrowError(
+      expect.objectContaining({ code: "too_large" }),
+    );
   });
 
   it("still rejects a truncated frame", () => {

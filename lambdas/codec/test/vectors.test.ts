@@ -65,7 +65,9 @@ describe("frame vectors", () => {
     it(vector.name, () => {
       const { payload, bytes } = expectedFrame(vector);
       if (vector.expect_error) {
-        expect(() => decodeFrame(bytes)).toThrowError(expect.objectContaining({ code: vector.expect_error }));
+        expect(() => decodeFrame(bytes)).toThrowError(
+          expect.objectContaining({ code: vector.expect_error }),
+        );
         return;
       }
       const frame = decodeFrame(bytes);
@@ -90,7 +92,8 @@ describe("frame vectors through receiveFrame", () => {
       it(`${vector.name} as ${role}`, () => {
         const { bytes } = expectedFrame(vector);
         const received = receiveFrame(bytes, role);
-        const dropped = vector.direction === ownDirection[role] || !knownTypes.includes(vector.type);
+        const dropped =
+          vector.direction === ownDirection[role] || !knownTypes.includes(vector.type);
         expect(received === undefined).toBe(dropped);
         if (received) expect(received.seq).toBe(vector.seq);
       });
@@ -109,7 +112,9 @@ describe("ACK and ERROR frame payloads", () => {
   for (const vector of acceptedVectors.filter((candidate) => candidate.type === FrameType.ERROR)) {
     it(`${vector.name} decodes and re-encodes as an error payload`, () => {
       const { payload } = expectedFrame(vector);
-      expect(Buffer.from(encodeErrorPayload(decodeErrorPayload(payload))).equals(payload)).toBe(true);
+      expect(Buffer.from(encodeErrorPayload(decodeErrorPayload(payload))).equals(payload)).toBe(
+        true,
+      );
     });
   }
 });

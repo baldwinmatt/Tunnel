@@ -13,7 +13,8 @@ const HEAD_KINDS = ["request", "response", "error"];
 const problems = [];
 const fail = (file, name, message) => problems.push(`${file}: ${name}: ${message}`);
 
-const isHex = (value) => typeof value === "string" && value.length % 2 === 0 && /^[0-9a-f]*$/.test(value);
+const isHex = (value) =>
+  typeof value === "string" && value.length % 2 === 0 && /^[0-9a-f]*$/.test(value);
 const isU32 = (value) => Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
 
 function load(file) {
@@ -37,7 +38,8 @@ function checkUniqueNames(file, vectors) {
   const seen = new Set();
   for (const vector of vectors) {
     if (!isObject(vector)) continue;
-    if (typeof vector.name !== "string" || vector.name === "") fail(file, "(unnamed)", "name must be a non-empty string");
+    if (typeof vector.name !== "string" || vector.name === "")
+      fail(file, "(unnamed)", "name must be a non-empty string");
     else if (seen.has(vector.name)) fail(file, vector.name, "duplicate name");
     seen.add(vector.name);
   }
@@ -60,11 +62,15 @@ function checkFrames(frames) {
     }
     const { name } = frame;
     const problemsBefore = problems.length;
-    if (!Number.isInteger(frame.type) || frame.type < 0 || frame.type > 255) fail(file, name, "type must be a byte");
-    if (!DIRECTIONS.includes(frame.direction)) fail(file, name, `direction must be one of ${DIRECTIONS}`);
-    if (!isHex(frame.stream_id_hex) || frame.stream_id_hex.length !== 16) fail(file, name, "stream_id_hex must be 8 bytes of lowercase hex");
+    if (!Number.isInteger(frame.type) || frame.type < 0 || frame.type > 255)
+      fail(file, name, "type must be a byte");
+    if (!DIRECTIONS.includes(frame.direction))
+      fail(file, name, `direction must be one of ${DIRECTIONS}`);
+    if (!isHex(frame.stream_id_hex) || frame.stream_id_hex.length !== 16)
+      fail(file, name, "stream_id_hex must be 8 bytes of lowercase hex");
     if (!isU32(frame.seq)) fail(file, name, "seq must be a u32");
-    if (frame.expect_error !== undefined && frame.expect_error !== "too_large") fail(file, name, 'expect_error must be "too_large"');
+    if (frame.expect_error !== undefined && frame.expect_error !== "too_large")
+      fail(file, name, 'expect_error must be "too_large"');
     if (problems.length > problemsBefore) continue;
 
     let payloadLength;
@@ -80,7 +86,8 @@ function checkFrames(frames) {
         fail(file, name, "header_hex must be the 14 header bytes");
         continue;
       }
-      if ("payload_hex" in frame || "bytes_hex" in frame) fail(file, name, "repeat entries carry header_hex, not payload_hex or bytes_hex");
+      if ("payload_hex" in frame || "bytes_hex" in frame)
+        fail(file, name, "repeat entries carry header_hex, not payload_hex or bytes_hex");
       payloadLength = count;
       bytesHead = frame.header_hex;
     } else {
@@ -91,10 +98,16 @@ function checkFrames(frames) {
       payloadHex = frame.payload_hex;
       payloadLength = payloadHex.length / 2;
       bytesHead = frame.bytes_hex.slice(0, HEADER_BYTES * 2);
-      if (frame.bytes_hex.slice(HEADER_BYTES * 2) !== payloadHex) fail(file, name, "bytes_hex does not end with payload_hex");
+      if (frame.bytes_hex.slice(HEADER_BYTES * 2) !== payloadHex)
+        fail(file, name, "bytes_hex does not end with payload_hex");
     }
     if (frame.expect_error) {
-      if (!frame.payload_repeat || payloadLength <= MAX_PAYLOAD_BYTES) fail(file, name, "an expect_error vector must be a payload_repeat entry over the 102400 byte cap");
+      if (!frame.payload_repeat || payloadLength <= MAX_PAYLOAD_BYTES)
+        fail(
+          file,
+          name,
+          "an expect_error vector must be a payload_repeat entry over the 102400 byte cap",
+        );
     } else if (payloadLength > MAX_PAYLOAD_BYTES) {
       fail(file, name, "payload exceeds the 102400 byte cap without expect_error");
     }
@@ -102,10 +115,14 @@ function checkFrames(frames) {
     const expectedType = frame.type.toString(16).padStart(2, "0");
     if (bytesHead.slice(0, 2) !== expectedType) fail(file, name, "type byte disagrees with bytes");
     const flags = parseInt(bytesHead.slice(2, 4), 16);
-    if ((flags & 1) !== (frame.direction === "to_bridge" ? 1 : 0)) fail(file, name, "direction bit disagrees with bytes");
-    if (!frame.decode_only && flags !== (frame.direction === "to_bridge" ? 1 : 0)) fail(file, name, "re-encodable vectors must have reserved flag bits 0");
-    if (bytesHead.slice(4, 20) !== frame.stream_id_hex) fail(file, name, "stream id disagrees with bytes");
-    if (parseInt(bytesHead.slice(20, 28), 16) !== frame.seq) fail(file, name, "seq disagrees with bytes");
+    if ((flags & 1) !== (frame.direction === "to_bridge" ? 1 : 0))
+      fail(file, name, "direction bit disagrees with bytes");
+    if (!frame.decode_only && flags !== (frame.direction === "to_bridge" ? 1 : 0))
+      fail(file, name, "re-encodable vectors must have reserved flag bits 0");
+    if (bytesHead.slice(4, 20) !== frame.stream_id_hex)
+      fail(file, name, "stream id disagrees with bytes");
+    if (parseInt(bytesHead.slice(20, 28), 16) !== frame.seq)
+      fail(file, name, "seq disagrees with bytes");
 
     if (frame.expect_error) {
       sawRejection = true;
@@ -120,7 +137,8 @@ function checkFrames(frames) {
 
   for (const type of FRAME_TYPES) {
     for (const direction of DIRECTIONS) {
-      if (!covered.has(`${type}/${direction}`)) fail(file, "(coverage)", `no vector for type ${type} ${direction}`);
+      if (!covered.has(`${type}/${direction}`))
+        fail(file, "(coverage)", `no vector for type ${type} ${direction}`);
     }
   }
   for (const seq of [0, 1, 2, 0xffff_ffff]) {
@@ -130,8 +148,10 @@ function checkFrames(frames) {
   if (!sawLarge) fail(file, "(coverage)", "no vector with a payload of about 100 KB");
   if (!sawExactCap) fail(file, "(coverage)", "no vector with a payload of exactly 102400 bytes");
   if (!sawRejection) fail(file, "(coverage)", "no expect_error vector over the payload cap");
-  if (!frames.some((frame) => frame.decode_only)) fail(file, "(coverage)", "no decode-only vector (reserved flag bits)");
-  if (!frames.some((frame) => !FRAME_TYPES.includes(frame.type))) fail(file, "(coverage)", "no unknown-type vector");
+  if (!frames.some((frame) => frame.decode_only))
+    fail(file, "(coverage)", "no decode-only vector (reserved flag bits)");
+  if (!frames.some((frame) => !FRAME_TYPES.includes(frame.type)))
+    fail(file, "(coverage)", "no unknown-type vector");
 }
 
 // Independent CBOR reader and writer for the subset heads use, plus the
@@ -162,7 +182,8 @@ function readCbor(bytes) {
     const value = argument(additional);
     if (major === 0) return value;
     if (major === 1) return -1 - value;
-    if (major === 3) return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(take(value));
+    if (major === 3)
+      return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(take(value));
     if (major === 4) return Array.from({ length: value }, item);
     if (major === 5) {
       const map = {};
@@ -193,7 +214,10 @@ function writeCbor(value) {
   }
   if (Array.isArray(value)) return Buffer.concat([head(4, value.length), ...value.map(writeCbor)]);
   const entries = Object.entries(value);
-  return Buffer.concat([head(5, entries.length), ...entries.flatMap(([key, entry]) => [writeCbor(key), writeCbor(entry)])]);
+  return Buffer.concat([
+    head(5, entries.length),
+    ...entries.flatMap(([key, entry]) => [writeCbor(key), writeCbor(entry)]),
+  ]);
 }
 
 const REQUIRED_KEYS = {
@@ -203,7 +227,11 @@ const REQUIRED_KEYS = {
 };
 
 const isHeaderPairs = (value) =>
-  Array.isArray(value) && value.every((pair) => Array.isArray(pair) && pair.length === 2 && pair.every((text) => typeof text === "string"));
+  Array.isArray(value) &&
+  value.every(
+    (pair) =>
+      Array.isArray(pair) && pair.length === 2 && pair.every((text) => typeof text === "string"),
+  );
 
 function checkHeads(heads) {
   const file = "heads.json";
@@ -246,14 +274,23 @@ function checkHeads(heads) {
 
     if (head.decode_only) {
       const known = Object.keys(head.value).filter((key) => key in decoded);
-      if (known.length === 0 || known.some((key) => JSON.stringify(decoded[key]) !== JSON.stringify(head.value[key]))) {
+      if (
+        known.length === 0 ||
+        known.some((key) => JSON.stringify(decoded[key]) !== JSON.stringify(head.value[key]))
+      ) {
         fail(file, name, "decode-only cbor_hex disagrees with value");
       }
       features.add("decode_only");
       continue;
     }
-    if (writeCbor(head.value).toString("hex") !== head.cbor_hex) fail(file, name, "cbor_hex is not the canonical encoding of value (key order and shortest-form integers matter)");
-    if (JSON.stringify(decoded) !== JSON.stringify(head.value)) fail(file, name, "cbor_hex decodes to something other than value");
+    if (writeCbor(head.value).toString("hex") !== head.cbor_hex)
+      fail(
+        file,
+        name,
+        "cbor_hex is not the canonical encoding of value (key order and shortest-form integers matter)",
+      );
+    if (JSON.stringify(decoded) !== JSON.stringify(head.value))
+      fail(file, name, "cbor_hex decodes to something other than value");
 
     features.add(head.kind);
     if (head.kind === "request" && "query" in head.value) features.add("query");
@@ -265,7 +302,18 @@ function checkHeads(heads) {
     if (head.kind === "error" && "message" in head.value) features.add("error_message");
   }
 
-  for (const feature of ["request", "response", "error", "query", "no_query", "empty_headers", "duplicate_headers", "non_ascii", "decode_only", "error_message"]) {
+  for (const feature of [
+    "request",
+    "response",
+    "error",
+    "query",
+    "no_query",
+    "empty_headers",
+    "duplicate_headers",
+    "non_ascii",
+    "decode_only",
+    "error_message",
+  ]) {
     if (!features.has(feature)) fail(file, "(coverage)", `no vector exercising ${feature}`);
   }
 }

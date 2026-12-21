@@ -6,17 +6,17 @@ The contract between the Rust codec (`tunnel-proto`) and the TypeScript codec (`
 
 Array of objects:
 
-| Field | Meaning |
-|---|---|
-| `name` | Unique. |
-| `type` | Frame type byte as an integer. Unknown values are deliberate vectors. |
-| `direction` | `to_cli` (flag bit 0 = 0) or `to_bridge` (bit 0 = 1). |
-| `stream_id_hex` | 8 bytes. |
-| `seq` | u32. |
-| `payload_hex`, `bytes_hex` | Payload and the whole frame (14-byte header + payload), lowercase hex. |
-| `payload_repeat`, `header_hex` | Replace the two fields above for large payloads: payload is `byte_hex` repeated `count` times, and `header_hex` is the 14 header bytes. |
-| `decode_only` | Optional. Bytes carry reserved flag bits, so re-encoding writes them as 0 and will not match. |
-| `expect_error` | Optional, currently only `"too_large"`. Decoding the frame must fail with that error; the entry has no expected fields beyond the bytes. Always a `payload_repeat` entry. |
+| Field                          | Meaning                                                                                                                                                                   |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                         | Unique.                                                                                                                                                                   |
+| `type`                         | Frame type byte as an integer. Unknown values are deliberate vectors.                                                                                                     |
+| `direction`                    | `to_cli` (flag bit 0 = 0) or `to_bridge` (bit 0 = 1).                                                                                                                     |
+| `stream_id_hex`                | 8 bytes.                                                                                                                                                                  |
+| `seq`                          | u32.                                                                                                                                                                      |
+| `payload_hex`, `bytes_hex`     | Payload and the whole frame (14-byte header + payload), lowercase hex.                                                                                                    |
+| `payload_repeat`, `header_hex` | Replace the two fields above for large payloads: payload is `byte_hex` repeated `count` times, and `header_hex` is the 14 header bytes.                                   |
+| `decode_only`                  | Optional. Bytes carry reserved flag bits, so re-encoding writes them as 0 and will not match.                                                                             |
+| `expect_error`                 | Optional, currently only `"too_large"`. Decoding the frame must fail with that error; the entry has no expected fields beyond the bytes. Always a `payload_repeat` entry. |
 
 The payload cap is 102400 bytes (100 KiB). `data_payload_exactly_102400_bytes` must decode and re-encode; `data_payload_102401_bytes_rejected` must be rejected with `too_large`. A receiver applies the direction and unknown-type drops from the header alone, before this length check.
 

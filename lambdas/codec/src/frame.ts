@@ -33,7 +33,10 @@ const knownTypes: ReadonlySet<number> = new Set(Object.values(FrameType));
 
 export function encodeFrame(frame: Frame): Uint8Array {
   if (frame.payload.length > MAX_PAYLOAD_BYTES) {
-    throw new CodecError("too_large", `payload of ${frame.payload.length} bytes exceeds ${MAX_PAYLOAD_BYTES}`);
+    throw new CodecError(
+      "too_large",
+      `payload of ${frame.payload.length} bytes exceeds ${MAX_PAYLOAD_BYTES}`,
+    );
   }
   if (frame.streamId.length !== STREAM_ID_BYTES) {
     throw new CodecError("bad_frame", `stream id must be ${STREAM_ID_BYTES} bytes`);
@@ -75,7 +78,10 @@ export function receiveFrame(bytes: Uint8Array, role: Role): Frame | undefined {
 
 function decodeHeader(bytes: Uint8Array): Frame {
   if (bytes.length < HEADER_BYTES) {
-    throw new CodecError("truncated_frame", `frame of ${bytes.length} bytes is shorter than the ${HEADER_BYTES} byte header`);
+    throw new CodecError(
+      "truncated_frame",
+      `frame of ${bytes.length} bytes is shorter than the ${HEADER_BYTES} byte header`,
+    );
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
@@ -89,7 +95,10 @@ function decodeHeader(bytes: Uint8Array): Frame {
 
 function assertPayloadFits(payload: Uint8Array): void {
   if (payload.length > MAX_PAYLOAD_BYTES) {
-    throw new CodecError("too_large", `payload of ${payload.length} bytes exceeds ${MAX_PAYLOAD_BYTES}`);
+    throw new CodecError(
+      "too_large",
+      `payload of ${payload.length} bytes exceeds ${MAX_PAYLOAD_BYTES}`,
+    );
   }
 }
 
