@@ -213,7 +213,7 @@ Defined independently of the transport. MQTT is the only v1 binding.
 - A receiver drops any frame whose direction bit matches its own role, and ignores unknown types.
 - Types: `REQ_HEAD` 0x01, `RES_HEAD` 0x02, `DATA` 0x03, `END` 0x04, `CANCEL` 0x05, `ACK` 0x06, `PING` 0x07, `ERROR` 0x08. 0x10 to 0x12 are reserved for `WS_OPEN`, `WS_MSG`, `WS_CLOSE`.
 - **Sequencing.** Seq counts only content frames (`REQ_HEAD`/`RES_HEAD`, `DATA`, `END`), per stream per direction, starting at 0 with the head. `ACK`, `PING`, `CANCEL` and `ERROR` are unsequenced and carry seq 0.
-- **Payloads.** Heads are CBOR: method, path and query, header pairs (request); status and header pairs (response). A head map may gain keys, including a reserved `upgrade` key. A head that does not fit one frame gets 431. `DATA` is raw bytes. `ACK` is a u32 big-endian cumulative highest contiguous seq received. `ERROR` is CBOR `{code, message?}`. `CANCEL` and `PING` are empty.
+- **Payloads.** Heads are CBOR text-key maps: request `{method, path, query?, headers}`, response `{status, headers}`. `headers` is an ordered array of `[name, value]` text pairs, `path` excludes the query, unknown keys are ignored on read, and a non-UTF-8 header value fails with `bad_head`. A head map may gain keys, including a reserved `upgrade` key. A head that does not fit one frame gets 431. `DATA` is raw bytes. `ACK` is a u32 big-endian cumulative highest contiguous seq received. `ERROR` is CBOR `{code, message?}` with `code` the text string. `CANCEL` and `PING` are empty.
 - Hop-by-hop headers (`Connection`, `Upgrade`, `Transfer-Encoding`) are stripped. The CLI adds `X-Forwarded-*` and `X-Tunnel-User`. `Content-Encoding` and `Content-Length` pass through; the CLI never compresses.
 
 **Addressing**
