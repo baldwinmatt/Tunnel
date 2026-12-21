@@ -288,7 +288,7 @@ impl<T: Transport> Connection<T> {
                 };
                 self.scheduler.on_ack(stream, cumulative);
                 if let Some(live) = self.streams.get_mut(&stream) {
-                    live.backlog.frames_acked = u64::from(cumulative) + 1;
+                    live.backlog.frames_acked = live.backlog.frames_acked.max(u64::from(cumulative) + 1);
                     Self::refresh_writable(live);
                 }
                 Inbound::Ack
@@ -544,7 +544,7 @@ impl<T: Transport> Connection<T> {
         }
     }
 
-    /// Pings go out with `PING` frames for streams the bridge may be waiting on.
+    /// The bridge fails a stream after 45 s of silence, so every open stream is pinged.
     fn ping_open_streams(&mut self) {
         let open: Vec<StreamId> = self.streams.keys().copied().collect();
         for stream in open {
