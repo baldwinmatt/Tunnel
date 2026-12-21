@@ -151,3 +151,61 @@ async fn shutdown_stops_a_running_tunnel() {
     let exit = (&mut rig.supervisor).await.unwrap().unwrap();
     assert_eq!(exit, Exit::Shutdown);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_claim_never_becomes_the_previous_generation() {
+    let mut rig = Rig::start(1).await;
+    let held = rig.registry.generation().unwrap();
+    let connection = rig.connect_log.lock().unwrap().cutters[0];
+
+    *rig.registry.fail_next_claims.lock().unwrap() = 2;
+    rig.hub.cut(connection);
+    advance(Duration::from_secs(30)).await;
+    rig.wait_until_ready().await;
+
+    assert!(
+        !rig.supervisor.is_finished(),
+        "a transient claim failure ended the run"
+    );
+    let claims: Vec<Option<String>> = rig
+        .registry
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|write| match write {
+            Write::Claim { previous, .. } => Some(previous.clone()),
+            Write::Renew { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        claims,
+        [None, Some(held)],
+        "only the landed claim is remembered"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reconnect_refused_by_the_condition_means_another_cli_took_over() {
+    let mut rig = Rig::start(1).await;
+    let connection = rig.connect_log.lock().unwrap().cutters[0];
+    rig.registry.take_over("someone-else");
+
+    rig.hub.cut(connection);
+    advance(Duration::from_secs(3)).await;
+
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+    assert_eq!(exit, Exit::Displaced);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_claim_that_never_returns_stops_the_run() {
+    let mut rig = Rig::start_offline(1).await;
+    *rig.registry.hang_claims.lock().unwrap() = true;
+    advance(Duration::from_secs(1)).await;
+
+    rig.trigger.request();
+
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+    assert_eq!(exit, Exit::Shutdown);
+}

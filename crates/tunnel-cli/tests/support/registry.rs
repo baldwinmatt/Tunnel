@@ -29,6 +29,10 @@ pub enum Write {
 pub struct StubRegistry {
     pub item: Arc<Mutex<Item>>,
     pub writes: Arc<Mutex<Vec<Write>>>,
+    /// Claims that fail as if the registry were unreachable.
+    pub fail_next_claims: Arc<Mutex<usize>>,
+    /// Claims that never return.
+    pub hang_claims: Arc<Mutex<bool>>,
 }
 
 impl StubRegistry {
@@ -71,6 +75,16 @@ impl Registry for StubRegistry {
         generation: &str,
         previous: Option<&str>,
     ) -> Result<(), PresenceError> {
+        if *self.hang_claims.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
+        {
+            let mut failures = self.fail_next_claims.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Err(PresenceError::Unavailable("unreachable".to_owned()));
+            }
+        }
         let mut item = self.item.lock().unwrap();
         let lease_live = item.lease_until.is_some_and(|until| until > Instant::now());
         let held_by_previous = previous.is_some() && item.generation.as_deref() == previous;

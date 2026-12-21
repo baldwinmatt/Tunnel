@@ -25,7 +25,7 @@ pub enum Exit {
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
-    #[error("the name {0} is already online elsewhere; use --takeover to replace it")]
+    #[error("another CLI holds the name {0}; stop it, or retry in about 90 seconds if it crashed")]
     NameInUse(String),
 }
 
@@ -47,7 +47,9 @@ pub fn new_generation() -> String {
 enum Attempt {
     Ended(Exit),
     /// The attempt failed before or while serving; reconnect after a backoff.
+    /// `claimed` says whether this attempt's generation reached the registry.
     Retry {
+        claimed: bool,
         was_online: bool,
     },
 }
@@ -60,13 +62,21 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
 
         loop {
             let generation = new_generation();
-            let attempt = self
-                .attempt(&generation, previous_generation.as_deref(), &mut shutdown)
-                .await?;
-            previous_generation = Some(generation);
+            let attempt = tokio::select! {
+                attempt = self.attempt(&generation, previous_generation.as_deref(), shutdown.clone()) => attempt?,
+                () = shutdown.requested() => return Ok(Exit::Shutdown),
+            };
             let was_online = match attempt {
                 Attempt::Ended(exit) => return Ok(exit),
-                Attempt::Retry { was_online } => was_online,
+                Attempt::Retry {
+                    claimed,
+                    was_online,
+                } => {
+                    if claimed {
+                        previous_generation = Some(generation);
+                    }
+                    was_online
+                }
             };
             if was_online {
                 backoff.reset();
@@ -86,16 +96,22 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
         &mut self,
         generation: &str,
         previous: Option<&str>,
-        shutdown: &mut Shutdown,
+        shutdown: Shutdown,
     ) -> Result<Attempt, SupervisorError> {
         match self.registry.claim(&self.name, generation, previous).await {
             Ok(()) => {}
+            Err(PresenceError::NameInUse) if previous.is_some() => {
+                return Ok(Attempt::Ended(Exit::Displaced));
+            }
             Err(PresenceError::NameInUse) => {
                 return Err(SupervisorError::NameInUse(self.name.clone()));
             }
             Err(error) => {
                 warn!(%error, "claim failed");
-                return Ok(Attempt::Retry { was_online: false });
+                return Ok(Attempt::Retry {
+                    claimed: false,
+                    was_online: false,
+                });
             }
         }
         let mut transport = match self
@@ -106,7 +122,10 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
             Ok(transport) => transport,
             Err(error) => {
                 warn!(%error, "connect failed");
-                return Ok(Attempt::Retry { was_online: false });
+                return Ok(Attempt::Retry {
+                    claimed: true,
+                    was_online: false,
+                });
             }
         };
         let topic = request_topic(&self.name, generation);
@@ -124,7 +143,10 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                 ReadyError::Presence(PresenceError::Released) => Attempt::Ended(Exit::Released),
                 other => {
                     warn!(error = %other, "could not become ready");
-                    Attempt::Retry { was_online: false }
+                    Attempt::Retry {
+                        claimed: true,
+                        was_online: false,
+                    }
                 }
             });
         }
@@ -137,7 +159,7 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
             self.origin.clone(),
             self.reporter.clone(),
         );
-        let serving = connection.run(from_streams, shutdown.clone());
+        let serving = connection.run(from_streams, shutdown);
         let heartbeats = heartbeat(&self.registry, &self.name, generation);
         tokio::pin!(serving, heartbeats);
         tokio::select! {
@@ -145,7 +167,7 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                 ConnectionEnd::Shutdown => Attempt::Ended(Exit::Shutdown),
                 ConnectionEnd::Lost => {
                     warn!("connection lost");
-                    Attempt::Retry { was_online: true }
+                    Attempt::Retry { claimed: true, was_online: true }
                 }
             }),
             exit = &mut heartbeats => Ok(Attempt::Ended(exit)),

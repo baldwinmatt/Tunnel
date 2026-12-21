@@ -108,6 +108,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         trigger.request();
+        // A second Ctrl-C leaves at once, whatever is still shutting down.
+        let _ = tokio::signal::ctrl_c().await;
+        std::process::exit(130);
     });
 
     let supervisor = Supervisor {
