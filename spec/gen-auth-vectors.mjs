@@ -36,6 +36,7 @@ const grantClaims = (overrides = {}) => ({
   n: nonceHash(NONCE_COOKIE),
   x: NOW + 60,
   j: JTI,
+  l: NOW + 12 * 3600,
   ...overrides,
 });
 
@@ -132,7 +133,29 @@ add("grant_wrong_host", "grant", token("grant", grant), { request_host: "other.t
 add("grant_expired", "grant", token("grant", grantClaims({ x: NOW - 1 })));
 add("grant_expires_exactly_now", "grant", token("grant", grantClaims({ x: NOW })));
 add("grant_extra_json_key", "grant", token("grant", { ...grant, extra: 1 }));
-add("grant_missing_jti", "grant", token("grant", { e: EMAIL, h: HOST, n: grant.n, x: grant.x }));
+add(
+  "grant_missing_jti",
+  "grant",
+  token("grant", { e: EMAIL, h: HOST, n: grant.n, x: grant.x, l: grant.l }),
+);
+add(
+  "grant_missing_login_expiry",
+  "grant",
+  token("grant", { e: EMAIL, h: HOST, n: grant.n, x: grant.x, j: JTI }),
+);
+add("grant_login_expiry_expired", "grant", token("grant", grantClaims({ l: NOW - 1 })));
+add("grant_login_expiry_exactly_now", "grant", token("grant", grantClaims({ l: NOW })));
+add(
+  "grant_login_expiry_is_string",
+  "grant",
+  token("grant", grantClaims({ l: String(NOW + 3600) })),
+);
+add(
+  "grant_login_expiry_before_grant_expiry",
+  "grant",
+  token("grant", grantClaims({ l: NOW + 30 })),
+  valid(grantClaims({ l: NOW + 30 })),
+);
 add("grant_jti_is_number", "grant", token("grant", grantClaims({ j: 7 })));
 add("grant_uppercase_email", "grant", token("grant", grantClaims({ e: "VISITOR@example.test" })));
 

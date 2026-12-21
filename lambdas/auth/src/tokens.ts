@@ -1,4 +1,5 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import { constantTimeEqual } from "./compare.ts";
 
 /** Formats and verification order: `docs/auth-tokens.md`. */
 
@@ -14,6 +15,8 @@ export interface GrantClaims {
   n: string;
   x: number;
   j: string;
+  /** Expiry of the login-host session that authorised the Grant; the Session issued from it ends then. */
+  l: number;
 }
 
 interface ClaimsByKind {
@@ -30,7 +33,7 @@ const DOMAINS: Record<Kind, string> = {
 
 const CLAIM_SHAPES: Record<Kind, Record<string, "string" | "integer">> = {
   session: { e: "string", h: "string", x: "integer" },
-  grant: { e: "string", h: "string", n: "string", x: "integer", j: "string" },
+  grant: { e: "string", h: "string", n: "string", x: "integer", j: "string", l: "integer" },
 };
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
@@ -68,11 +71,12 @@ export function verifyToken<K extends Kind>(
   }
   const matches = keys
     .filter((key): key is Uint8Array => key !== undefined)
-    .map((key) => timingSafeEqual(presented, Buffer.from(mac(kind, payload, key), "base64url")));
+    .map((key) => constantTimeEqual(presentedMac, mac(kind, payload, key)));
   if (!matches.some(Boolean)) return undefined;
 
   const claims = parseClaims(kind, payload);
   if (!claims || nowSeconds >= claims.x) return undefined;
+  if ("l" in claims && nowSeconds >= (claims as GrantClaims).l) return undefined;
   return claims;
 }
 
@@ -87,9 +91,7 @@ export function grantMatchesRequest(
   nonceCookie: string | undefined,
 ): boolean {
   if (claims.h !== requestHost || nonceCookie === undefined) return false;
-  const expected = Buffer.from(claims.n);
-  const actual = Buffer.from(nonceHash(nonceCookie));
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+  return constantTimeEqual(claims.n, nonceHash(nonceCookie));
 }
 
 function mac(kind: Kind, payload: string, key: Uint8Array): string {

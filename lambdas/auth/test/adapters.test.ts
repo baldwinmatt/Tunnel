@@ -166,7 +166,14 @@ describe("Secrets Manager ingress secrets", () => {
 });
 
 describe("Cognito identity provider", () => {
-  const options = { domain: "login.example.test", clientId: "client-1" };
+  const ISSUER = "https://issuer.example.test/pool-1";
+  const exp = 1_800_003_600;
+  const options = {
+    domain: "login.example.test",
+    clientId: "client-1",
+    issuer: ISSUER,
+    clock: clock().clock,
+  };
 
   function idToken(claims: Record<string, unknown>): string {
     const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -202,7 +209,13 @@ describe("Cognito identity provider", () => {
 
   it("exchanges the code with the PKCE verifier and returns the verified email", async () => {
     const fetch = respondingWith(200, {
-      id_token: idToken({ email: "a@example.test", email_verified: true, aud: "client-1" }),
+      id_token: idToken({
+        email: "a@example.test",
+        email_verified: true,
+        aud: "client-1",
+        iss: ISSUER,
+        exp,
+      }),
     });
     const email = await createCognitoIdentity({ ...options, fetch }).exchange({
       code: "code-1",
@@ -228,13 +241,20 @@ describe("Cognito identity provider", () => {
 
   it("accepts Cognito's string form of email_verified", async () => {
     const fetch = respondingWith(200, {
-      id_token: idToken({ email: "a@example.test", email_verified: "true", aud: "client-1" }),
+      id_token: idToken({
+        email: "a@example.test",
+        email_verified: "true",
+        aud: "client-1",
+        iss: ISSUER,
+        exp,
+      }),
     });
     expect(await createCognitoIdentity({ ...options, fetch }).exchange(exchangeParams)).toBe(
       "a@example.test",
     );
   });
 
+  const good = { email: "a@example.test", email_verified: true, aud: "client-1", iss: ISSUER, exp };
   const exchangeParams = {
     code: "c",
     codeVerifier: "v",
@@ -242,11 +262,27 @@ describe("Cognito identity provider", () => {
   };
 
   it.each([
-    ["unverified email", 200, { email: "a@example.test", email_verified: false, aud: "client-1" }],
-    ["no email_verified", 200, { email: "a@example.test", aud: "client-1" }],
-    ["no email", 200, { email_verified: true, aud: "client-1" }],
-    ["wrong audience", 200, { email: "a@example.test", email_verified: true, aud: "other" }],
-    ["non-string email", 200, { email: 7, email_verified: true, aud: "client-1" }],
+    [
+      "unverified email",
+      200,
+      { email: "a@example.test", email_verified: false, aud: "client-1", iss: ISSUER, exp },
+    ],
+    ["no email_verified", 200, { email: "a@example.test", aud: "client-1", iss: ISSUER, exp }],
+    ["no email", 200, { email_verified: true, aud: "client-1", iss: ISSUER, exp }],
+    ["wrong audience", 200, { ...good, aud: "other" }],
+    ["wrong issuer", 200, { ...good, iss: "https://evil.example.test/pool-1" }],
+    ["no issuer", 200, { email: "a@example.test", email_verified: true, aud: "client-1", exp }],
+    ["expired", 200, { ...good, exp: 1_800_000_000 }],
+    [
+      "no exp",
+      200,
+      { email: "a@example.test", email_verified: true, aud: "client-1", iss: ISSUER },
+    ],
+    [
+      "non-string email",
+      200,
+      { email: 7, email_verified: true, aud: "client-1", iss: ISSUER, exp },
+    ],
   ])("returns nothing for %s", async (_label, status, claims) => {
     const fetch = respondingWith(status, { id_token: idToken(claims) });
     expect(

@@ -393,6 +393,9 @@ function checkAuth() {
     "session_truncated_two_segments",
     "grant_nonce_mismatch",
     "grant_nonce_cookie_missing",
+    "grant_missing_login_expiry",
+    "grant_login_expiry_expired",
+    "grant_login_expiry_before_grant_expiry",
   ]) {
     if (!names.has(required)) fail(file, "(coverage)", `no vector named ${required}`);
   }

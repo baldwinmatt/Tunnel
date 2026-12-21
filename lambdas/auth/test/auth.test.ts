@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuthResponse } from "../src/auth.ts";
-import { verifyToken } from "../src/tokens.ts";
+import { signToken, verifyToken } from "../src/tokens.ts";
 import { testKeys } from "./support/vectors.ts";
 import {
   cookiePair,
@@ -514,6 +514,83 @@ describe("grant route", () => {
       cookies: [`${NONCE_COOKIE_NAME}=${NONCE_COOKIE}`],
     });
     expectGenericPage(response);
+  });
+});
+
+describe("Session lifetime", () => {
+  it("carries the login session's expiry in the Grant and ends the Session there", async () => {
+    const world = new World();
+    const { callback, claims } = await issuedGrant(world);
+    const loginSession = verifyToken(
+      "session",
+      cookieValue(callback, LOGIN_SESSION_COOKIE),
+      verificationKeys,
+      NOW,
+    );
+    expect(claims!.l).toBe(loginSession!.x);
+    expect(claims!.l).toBe(NOW + 12 * 3600);
+
+    world.now = NOW + 30;
+    const response = await grantRoute(world, { token: grantFrom(callback).token });
+    const sessionToken = cookieValue(response, SESSION_COOKIE);
+    expect(verifyToken("session", sessionToken, verificationKeys, world.now)!.x).toBe(claims!.l);
+    expect(response.cookies).toContain(
+      `${SESSION_COOKIE}=${sessionToken}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${12 * 3600 - 30}`,
+    );
+  });
+
+  it("never extends the login session when it is reused for another host", async () => {
+    const world = new World();
+    const { callback, claims: first } = await issuedGrant(world);
+    const cookie = `${LOGIN_SESSION_COOKIE}=${cookieValue(callback, LOGIN_SESSION_COOKIE)}`;
+
+    world.now = NOW + 3 * 3600;
+    const reused = await world.handle({
+      path: "/login",
+      query: { return_to: "https://other.t.example.test/", nh: NONCE_HASH },
+      cookies: [cookie],
+    });
+    expect(grantFrom(reused).claims!.l).toBe(first!.l);
+  });
+
+  it.each([
+    ["past", NOW - 1],
+    ["now", NOW],
+  ])(
+    "rejects a signed Grant whose login expiry is %s, without spending the jti",
+    async (_label, l) => {
+      const world = new World();
+      const token = signToken(
+        "grant",
+        {
+          e: "visitor@example.test",
+          h: TUNNEL_HOST,
+          n: NONCE_HASH,
+          x: NOW + 60,
+          j: "jti-x",
+          l,
+        } as never,
+        testKeys.current,
+      );
+      expectGenericPage(await grantRoute(world, { token }));
+      expect(world.consumeCalls).toHaveLength(0);
+    },
+  );
+
+  it("rejects a Grant with no login expiry", async () => {
+    const world = new World();
+    const token = signToken(
+      "grant",
+      {
+        e: "visitor@example.test",
+        h: TUNNEL_HOST,
+        n: NONCE_HASH,
+        x: NOW + 60,
+        j: "jti-x",
+      } as never,
+      testKeys.current,
+    );
+    expectGenericPage(await grantRoute(world, { token }));
   });
 });
 

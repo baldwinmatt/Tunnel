@@ -1,4 +1,5 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash } from "node:crypto";
+import { constantTimeEqual } from "./compare.ts";
 import {
   clearCookie,
   LOGIN_SESSION_COOKIE,
@@ -89,7 +90,7 @@ async function login(event: AuthEvent, deps: AuthDeps): Promise<AuthResponse> {
     deps.clock.nowSeconds(),
   );
   if (loginSession?.h === deps.loginHost) {
-    return grantRedirect(deps, "login", loginSession.e, target, nonceHash, []);
+    return grantRedirect(deps, "login", loginSession.e, loginSession.x, target, nonceHash, []);
   }
 
   const state = randomToken(deps);
@@ -135,12 +136,13 @@ async function callback(event: AuthEvent, deps: AuthDeps): Promise<AuthResponse>
   )?.toLowerCase();
   if (!email) return denied(deps, "callback", "unverified", 403, clearState);
 
+  const loginExpiry = deps.clock.nowSeconds() + SESSION_SECONDS;
   const loginSession = signToken(
     "session",
-    { e: email, h: deps.loginHost, x: deps.clock.nowSeconds() + SESSION_SECONDS },
+    { e: email, h: deps.loginHost, x: loginExpiry },
     await deps.keys.current(),
   );
-  return grantRedirect(deps, "callback", email, stored.target, stored.nonceHash, [
+  return grantRedirect(deps, "callback", email, loginExpiry, stored.target, stored.nonceHash, [
     ...clearState,
     setCookie(LOGIN_SESSION_COOKIE, loginSession, SESSION_SECONDS),
   ]);
@@ -165,12 +167,12 @@ async function grant(event: AuthEvent, deps: AuthDeps): Promise<AuthResponse> {
 
   const session = signToken(
     "session",
-    { e: claims.e, h: host, x: now + SESSION_SECONDS },
+    { e: claims.e, h: host, x: claims.l },
     await deps.keys.current(),
   );
   deps.log({ route: "grant", outcome: "ok" });
   return redirect(to, [
-    setCookie(SESSION_COOKIE, session, SESSION_SECONDS),
+    setCookie(SESSION_COOKIE, session, claims.l - now),
     clearCookie(NONCE_COOKIE),
   ]);
 }
@@ -197,6 +199,7 @@ async function grantRedirect(
   deps: AuthDeps,
   route: string,
   email: string,
+  loginExpiry: number,
   target: ReturnTarget,
   nonceHash: string,
   cookies: string[],
@@ -213,6 +216,7 @@ async function grantRedirect(
       n: nonceHash,
       x: deps.clock.nowSeconds() + GRANT_SECONDS,
       j: randomToken(deps, 16),
+      l: loginExpiry,
     },
     await deps.keys.current(),
   );
@@ -266,12 +270,6 @@ function randomToken(deps: AuthDeps, bytes = 32): string {
 function single(params: URLSearchParams, name: string): string | undefined {
   const values = params.getAll(name);
   return values.length === 1 ? values[0] : undefined;
-}
-
-function constantTimeEqual(left: string, right: string): boolean {
-  const leftDigest = createHash("sha256").update(left).digest();
-  const rightDigest = createHash("sha256").update(right).digest();
-  return timingSafeEqual(leftDigest, rightDigest);
 }
 
 function isClearing(cookie: string): boolean {

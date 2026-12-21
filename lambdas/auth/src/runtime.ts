@@ -42,6 +42,8 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): AuthDeps {
     identity: createCognitoIdentity({
       domain: required(env, "COGNITO_DOMAIN"),
       clientId: required(env, "COGNITO_CLIENT_ID"),
+      issuer: required(env, "COGNITO_ISSUER"),
+      clock: systemClock,
       fetch: (url, init) => fetch(url, init),
     }),
     clock: systemClock,
