@@ -12,6 +12,8 @@ use crate::limits::{GAP_TIMEOUT, RECEIVE_BUFFER_FRAMES};
 pub enum SeqError {
     #[error("seq {missing} did not arrive within the gap timeout")]
     GapTimeout { missing: u32 },
+    #[error("every seq a u32 can carry has been used")]
+    Exhausted,
     #[error("seq {seq} is too far ahead of expected seq {expected}")]
     BeyondBuffer { seq: u32, expected: u32 },
 }
@@ -30,7 +32,8 @@ pub enum Arrival<T> {
 /// reading from any epoch the caller keeps consistent.
 #[derive(Debug)]
 pub struct Receiver<T> {
-    next_expected: u32,
+    /// One past the highest delivered seq; exceeds `u32::MAX` once seqs run out.
+    next_expected: u64,
     buffered: BTreeMap<u32, T>,
     gap_opened_at: Option<Duration>,
 }
@@ -52,24 +55,29 @@ impl<T> Receiver<T> {
 
     /// The cumulative `ACK` value: highest contiguous seq received, if any.
     pub fn cumulative_ack(&self) -> Option<u32> {
-        self.next_expected.checked_sub(1)
+        let highest = self.next_expected.checked_sub(1)?;
+        u32::try_from(highest).ok()
     }
 
     pub fn accept(&mut self, seq: u32, item: T, now: Duration) -> Result<Arrival<T>, SeqError> {
         self.check_gap(now)?;
-        if seq < self.next_expected || self.buffered.contains_key(&seq) {
+        if self.next_expected > u64::from(u32::MAX) {
+            return Err(SeqError::Exhausted);
+        }
+        let wire_seq = u64::from(seq);
+        if wire_seq < self.next_expected || self.buffered.contains_key(&seq) {
             return Ok(Arrival::Duplicate);
         }
-        if seq - self.next_expected >= RECEIVE_BUFFER_FRAMES {
+        if wire_seq - self.next_expected >= u64::from(RECEIVE_BUFFER_FRAMES) {
             return Err(SeqError::BeyondBuffer {
                 seq,
-                expected: self.next_expected,
+                expected: self.expected_wire_seq(),
             });
         }
         self.buffered.insert(seq, item);
 
         let mut delivered = Vec::new();
-        while let Some(ready) = self.buffered.remove(&self.next_expected) {
+        while let Some(ready) = self.buffered.remove(&self.expected_wire_seq()) {
             delivered.push(ready);
             self.next_expected += 1;
         }
@@ -86,13 +94,19 @@ impl<T> Receiver<T> {
         }
     }
 
+    /// Only called while `next_expected` still fits a u32: a buffered seq above
+    /// it, or an arrival being classified, proves there is room.
+    fn expected_wire_seq(&self) -> u32 {
+        u32::try_from(self.next_expected).unwrap_or(u32::MAX)
+    }
+
     /// Fails once a seq has been missing for [`GAP_TIMEOUT`]. Callers poll this
     /// on their own timer; it is also checked on every arrival.
     pub fn check_gap(&self, now: Duration) -> Result<(), SeqError> {
         match self.gap_opened_at {
             Some(opened) if now.saturating_sub(opened) >= GAP_TIMEOUT => {
                 Err(SeqError::GapTimeout {
-                    missing: self.next_expected,
+                    missing: self.expected_wire_seq(),
                 })
             }
             _ => Ok(()),
@@ -199,6 +213,29 @@ mod tests {
         assert_eq!(
             receiver.check_gap(ms(2_000)),
             Err(SeqError::GapTimeout { missing: 0 })
+        );
+    }
+
+    #[test]
+    fn delivering_the_last_u32_seq_then_any_frame_fails_with_exhausted() {
+        let mut receiver = Receiver::new();
+        receiver.next_expected = u64::from(u32::MAX);
+        assert_eq!(
+            receiver.accept(u32::MAX, 'z', T0),
+            Ok(Arrival::Delivered(vec!['z']))
+        );
+        assert_eq!(receiver.cumulative_ack(), Some(u32::MAX));
+        assert_eq!(receiver.accept(0, 'a', T0), Err(SeqError::Exhausted));
+    }
+
+    #[test]
+    fn reordering_across_the_u32_boundary_still_delivers() {
+        let mut receiver = Receiver::new();
+        receiver.next_expected = u64::from(u32::MAX) - 1;
+        assert_eq!(receiver.accept(u32::MAX, 'b', T0), Ok(Arrival::Buffered));
+        assert_eq!(
+            receiver.accept(u32::MAX - 1, 'a', ms(5)),
+            Ok(Arrival::Delivered(vec!['a', 'b']))
         );
     }
 

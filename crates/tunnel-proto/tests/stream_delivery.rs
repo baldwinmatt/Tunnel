@@ -32,16 +32,18 @@ fn send_stream(chunks: &[Vec<u8>]) -> Vec<Frame> {
         status: 200,
         headers: vec![],
     };
-    scheduler.send_head(STREAM, head::encode(&head).unwrap());
+    scheduler
+        .send_head(STREAM, head::encode(&head).unwrap())
+        .unwrap();
 
     let mut now = Duration::ZERO;
     let mut published = Vec::new();
     for chunk in chunks {
-        scheduler.send_data(STREAM, chunk, now);
+        scheduler.send_data(STREAM, chunk, now).unwrap();
         pump(&mut scheduler, now, &mut published);
         now += Duration::from_millis(25);
     }
-    scheduler.send_end(STREAM);
+    scheduler.send_end(STREAM).unwrap();
     while let Some(wake_at) = pump(&mut scheduler, now, &mut published) {
         now = wake_at;
     }
@@ -61,6 +63,7 @@ fn pump(scheduler: &mut Scheduler, now: Duration, published: &mut Vec<Frame>) ->
             }
             Poll::WaitUntil(at) => return Some(at),
             Poll::Idle => return None,
+            Poll::SeqExhausted(stream) => panic!("seq exhausted on {stream:?}"),
         }
     }
 }
