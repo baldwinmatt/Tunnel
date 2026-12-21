@@ -15,5 +15,4 @@ const overrides = Object.fromEntries(
 const fileValues = JSON.parse(readFileSync(configUrl, "utf8")) as Record<string, unknown>;
 const config = parseDeployConfig(fileValues, overrides);
 
-const allowInsecureStub = String(probe.node.tryGetContext("allowInsecureStub")) === "true";
-new TunnelApp(config, { offline: isOfflineConfig(config), allowInsecureStub }).synth();
+new TunnelApp(config, { offline: isOfflineConfig(config) }).synth();
