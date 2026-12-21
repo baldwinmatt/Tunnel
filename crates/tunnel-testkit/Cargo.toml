@@ -1,0 +1,19 @@
+[package]
+name = "tunnel-testkit"
+version = "0.1.0"
+edition.workspace = true
+description = "Dev-only test support: an in-memory MQTT broker with seeded fault injection and IoT Core limits, plus the local rumqttd and peers used by the shared-broker test."
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+tunnel-proto = { path = "../tunnel-proto" }
+rumqttc = "0.24"
+rumqttd = "0.20"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+toml = "0.8"
+
+[lints]
+workspace = true

@@ -103,26 +103,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Detect shared-broker test
-        id: broker
-        run: |
-          if [ -f tests/shared-broker/run.sh ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=SKIP-UNTIL-P3::tests/shared-broker/run.sh absent; shared-broker test skipped."
-          fi
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.broker.outputs.present == 'true'
       - uses: Swatinem/rust-cache@v2
-        if: steps.broker.outputs.present == 'true'
       - uses: actions/setup-node@v4
-        if: steps.broker.outputs.present == 'true'
         with:
           node-version: 22
           cache: npm
       - name: Shared-broker cross-process test
-        if: steps.broker.outputs.present == 'true'
         run: |
           npm ci
           bash tests/shared-broker/run.sh
