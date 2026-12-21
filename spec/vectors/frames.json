@@ -1,0 +1,268 @@
+[
+  {
+    "name": "req_head_to_cli",
+    "type": 1,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "a3666d6574686f64634745546470617468612f6768656164657273818264686f73746b612e742e6578616d706c65",
+    "bytes_hex": "0100010203040506070800000000a3666d6574686f64634745546470617468612f6768656164657273818264686f73746b612e742e6578616d706c65"
+  },
+  {
+    "name": "req_head_to_bridge",
+    "type": 1,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "a3666d6574686f64634745546470617468612f6768656164657273818264686f73746b612e742e6578616d706c65",
+    "bytes_hex": "0101010203040506070800000000a3666d6574686f64634745546470617468612f6768656164657273818264686f73746b612e742e6578616d706c65"
+  },
+  {
+    "name": "res_head_to_cli",
+    "type": 2,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "a26673746174757318c8676865616465727381826c636f6e74656e742d747970656a746578742f706c61696e",
+    "bytes_hex": "0200010203040506070800000000a26673746174757318c8676865616465727381826c636f6e74656e742d747970656a746578742f706c61696e"
+  },
+  {
+    "name": "res_head_to_bridge",
+    "type": 2,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "a26673746174757318c8676865616465727381826c636f6e74656e742d747970656a746578742f706c61696e",
+    "bytes_hex": "0201010203040506070800000000a26673746174757318c8676865616465727381826c636f6e74656e742d747970656a746578742f706c61696e"
+  },
+  {
+    "name": "data_to_cli",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 1,
+    "payload_hex": "68656c6c6f",
+    "bytes_hex": "030001020304050607080000000168656c6c6f"
+  },
+  {
+    "name": "data_to_bridge",
+    "type": 3,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 1,
+    "payload_hex": "68656c6c6f",
+    "bytes_hex": "030101020304050607080000000168656c6c6f"
+  },
+  {
+    "name": "end_to_cli",
+    "type": 4,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 1,
+    "payload_hex": "",
+    "bytes_hex": "0400010203040506070800000001"
+  },
+  {
+    "name": "end_to_bridge",
+    "type": 4,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 1,
+    "payload_hex": "",
+    "bytes_hex": "0401010203040506070800000001"
+  },
+  {
+    "name": "cancel_to_cli",
+    "type": 5,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "",
+    "bytes_hex": "0500010203040506070800000000"
+  },
+  {
+    "name": "cancel_to_bridge",
+    "type": 5,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "",
+    "bytes_hex": "0501010203040506070800000000"
+  },
+  {
+    "name": "ack_to_cli",
+    "type": 6,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "00000003",
+    "bytes_hex": "060001020304050607080000000000000003"
+  },
+  {
+    "name": "ack_to_bridge",
+    "type": 6,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "00000003",
+    "bytes_hex": "060101020304050607080000000000000003"
+  },
+  {
+    "name": "ping_to_cli",
+    "type": 7,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "",
+    "bytes_hex": "0700010203040506070800000000"
+  },
+  {
+    "name": "ping_to_bridge",
+    "type": 7,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "",
+    "bytes_hex": "0701010203040506070800000000"
+  },
+  {
+    "name": "error_to_cli",
+    "type": 8,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "a264636f64656462757379676d65737361676570746f6f206d616e792073747265616d73",
+    "bytes_hex": "0800010203040506070800000000a264636f64656462757379676d65737361676570746f6f206d616e792073747265616d73"
+  },
+  {
+    "name": "error_to_bridge",
+    "type": 8,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "a264636f64656462757379676d65737361676570746f6f206d616e792073747265616d73",
+    "bytes_hex": "0801010203040506070800000000a264636f64656462757379676d65737361676570746f6f206d616e792073747265616d73"
+  },
+  {
+    "name": "data_seq_0",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "78",
+    "bytes_hex": "030001020304050607080000000078"
+  },
+  {
+    "name": "data_seq_1",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 1,
+    "payload_hex": "78",
+    "bytes_hex": "030001020304050607080000000178"
+  },
+  {
+    "name": "data_seq_2",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 2,
+    "payload_hex": "78",
+    "bytes_hex": "030001020304050607080000000278"
+  },
+  {
+    "name": "data_seq_max_u32",
+    "type": 3,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 4294967295,
+    "payload_hex": "78",
+    "bytes_hex": "03010102030405060708ffffffff78"
+  },
+  {
+    "name": "ack_max_u32",
+    "type": 6,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "ffffffff",
+    "bytes_hex": "0600010203040506070800000000ffffffff"
+  },
+  {
+    "name": "data_empty_payload",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 5,
+    "payload_hex": "",
+    "bytes_hex": "0300010203040506070800000005"
+  },
+  {
+    "name": "data_100000_bytes",
+    "type": 3,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 7,
+    "payload_repeat": {
+      "byte_hex": "ab",
+      "count": 100000
+    },
+    "header_hex": "0301010203040506070800000007"
+  },
+  {
+    "name": "data_binary_all_bytes",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 9,
+    "payload_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+    "bytes_hex": "0300010203040506070800000009000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+  },
+  {
+    "name": "end_distinct_stream_id",
+    "type": 4,
+    "direction": "to_bridge",
+    "stream_id_hex": "ffeeddccbbaa0099",
+    "seq": 4,
+    "payload_hex": "",
+    "bytes_hex": "0401ffeeddccbbaa009900000004"
+  },
+  {
+    "name": "reserved_flag_bits_set",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 1,
+    "payload_hex": "78",
+    "bytes_hex": "03fe01020304050607080000000178",
+    "decode_only": true
+  },
+  {
+    "name": "reserved_flag_bits_set_to_bridge",
+    "type": 3,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 1,
+    "payload_hex": "78",
+    "bytes_hex": "03ff01020304050607080000000178",
+    "decode_only": true
+  },
+  {
+    "name": "unknown_type_0x10",
+    "type": 16,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 0,
+    "payload_hex": "7773",
+    "bytes_hex": "10000102030405060708000000007773"
+  },
+  {
+    "name": "unknown_type_0xff",
+    "type": 255,
+    "direction": "to_bridge",
+    "stream_id_hex": "0102030405060708",
+    "seq": 3,
+    "payload_hex": "",
+    "bytes_hex": "ff01010203040506070800000003"
+  }
+]
