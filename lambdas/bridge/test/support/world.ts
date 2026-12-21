@@ -275,7 +275,6 @@ export class World {
         this.pageReads.push("load");
         return Promise.resolve({
           offline: "PAGE:offline",
-          forbidden: "PAGE:forbidden",
           busy: "PAGE:busy",
           timeout: "PAGE:timeout",
           update: "PAGE:update",

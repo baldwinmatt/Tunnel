@@ -33,7 +33,7 @@ export interface Registry {
   getTunnel(name: string): Promise<TunnelItem | undefined>;
 }
 
-export type PageKey = "offline" | "forbidden" | "busy" | "timeout" | "update" | "error";
+export type PageKey = "offline" | "busy" | "timeout" | "update" | "error";
 
 export interface PageStore {
   get(key: PageKey): Promise<string>;

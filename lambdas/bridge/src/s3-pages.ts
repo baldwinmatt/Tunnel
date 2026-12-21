@@ -8,7 +8,6 @@ export interface PageReader {
 /** Object names the pages bucket ships, at its root. */
 export const PAGE_OBJECTS: Readonly<Record<PageKey, string>> = {
   offline: "nothing-serving.html",
-  forbidden: "no-access.html",
   busy: "busy.html",
   timeout: "timeout.html",
   update: "update-cli.html",

@@ -11,7 +11,6 @@ export interface PageResponse {
 export const RESPONSES = {
   offline: { key: "offline", status: 404 },
   noAck: { key: "offline", status: 504 },
-  forbidden: { key: "forbidden", status: 403 },
   busy: { key: "busy", status: 503, retryAfterSeconds: BUSY_RETRY_AFTER_SECONDS },
   timeout: { key: "timeout", status: 504 },
   update: { key: "update", status: 503 },
@@ -23,8 +22,7 @@ export const RESPONSES = {
 } as const satisfies Record<string, PageResponse>;
 
 const PLACEHOLDER_PAGES: Record<PageKey, string> = {
-  offline: "<h1>Nothing is serving here right now</h1>",
-  forbidden: "<h1>You don't have access</h1>",
+  offline: "<h1>Not Active</h1>",
   busy: "<h1>Busy, try again shortly</h1>",
   timeout: "<h1>The service took too long to answer</h1>",
   update: "<h1>This Tunnel needs its CLI updated</h1>",
