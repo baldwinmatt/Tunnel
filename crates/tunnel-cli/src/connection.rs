@@ -1,0 +1,588 @@
+//! The connection task (spec section 3.1): owns the transport and the send
+//! scheduler, admits streams, routes frames by `stream_id` and never blocks
+//! on a stream. Everything it hands a stream task goes through a bounded queue.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+use tokio::task::{AbortHandle, JoinSet};
+use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
+use tracing::{debug, trace, warn};
+use tunnel_proto::admission::{accepts_event_stream, admit, is_long, Load, NewRequest};
+use tunnel_proto::frame::{parse_ack_payload, Frame, FrameType, Role, StreamId};
+use tunnel_proto::head::{self, ErrorBody, ErrorCode, RequestHead};
+use tunnel_proto::limits::{LEASE_TIMEOUT, MAX_PAYLOAD, PING_INTERVAL, SEND_WINDOW};
+use tunnel_proto::scheduler::{Poll, Scheduler};
+
+use crate::origin::{check_request, Origin};
+use crate::report::Reporter;
+use crate::shutdown::Shutdown;
+use crate::stream::{Inbound, StreamOut, StreamTask};
+use crate::transport::{stream_topic, Event, Transport, TransportError};
+
+const STREAM_QUEUE_FRAMES: usize = 8;
+const SHARED_QUEUE_FRAMES: usize = 64;
+const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
+const TOMBSTONE_LIMIT: usize = 4096;
+const CLOSING_LIMIT: usize = 1024;
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConnectionEnd {
+    Lost,
+    Shutdown,
+}
+
+/// Remembers ended stream ids so a redelivered `REQ_HEAD` does not start the
+/// request again.
+#[derive(Default)]
+pub struct Tombstones {
+    ids: HashSet<StreamId>,
+    order: VecDeque<(Instant, StreamId)>,
+}
+
+impl Tombstones {
+    pub fn insert(&mut self, id: StreamId, now: Instant) {
+        if self.ids.insert(id) {
+            self.order.push_back((now, id));
+        }
+        while self.order.len() > TOMBSTONE_LIMIT {
+            self.forget_oldest();
+        }
+    }
+
+    pub fn contains(&self, id: &StreamId) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        while self
+            .order
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= TOMBSTONE_TTL)
+        {
+            self.forget_oldest();
+        }
+    }
+
+    fn forget_oldest(&mut self) {
+        if let Some((_, id)) = self.order.pop_front() {
+            self.ids.remove(&id);
+        }
+    }
+}
+
+/// How much a stream has handed over that the bridge has not yet taken in,
+/// which decides whether the stream task may read more of the Origin response.
+#[derive(Default)]
+struct Backlog {
+    queued_bytes: usize,
+    frames_published: u64,
+    frames_acked: u64,
+}
+
+impl Backlog {
+    fn writable(&self) -> bool {
+        let in_flight = self.frames_published.saturating_sub(self.frames_acked);
+        self.queued_bytes < MAX_PAYLOAD && in_flight < u64::from(SEND_WINDOW)
+    }
+}
+
+struct LiveStream {
+    inbound: mpsc::Sender<Inbound>,
+    writable: watch::Sender<bool>,
+    backlog: Backlog,
+    started: Instant,
+    event_stream: bool,
+    upload: bool,
+    /// The last unsequenced or final frame the task asked to send.
+    terminal: Option<FrameType>,
+    /// The terminal frame has already left, so there is nothing to wait for.
+    terminal_published: bool,
+    abort: AbortHandle,
+}
+
+struct Closing {
+    terminal: FrameType,
+    since: Instant,
+}
+
+pub struct Connection<T: Transport> {
+    transport: T,
+    name: String,
+    origin: Origin,
+    reporter: Reporter,
+    scheduler: Scheduler,
+    started: Instant,
+    streams: HashMap<StreamId, LiveStream>,
+    closing: HashMap<StreamId, Closing>,
+    tombstones: Tombstones,
+    tasks: JoinSet<()>,
+    task_streams: HashMap<tokio::task::Id, StreamId>,
+    out_tx: mpsc::Sender<(StreamId, StreamOut)>,
+}
+
+impl<T: Transport> Connection<T> {
+    pub fn new(
+        transport: T,
+        name: String,
+        origin: Origin,
+        reporter: Reporter,
+    ) -> (Self, mpsc::Receiver<(StreamId, StreamOut)>) {
+        let (out_tx, out_rx) = mpsc::channel(SHARED_QUEUE_FRAMES);
+        let connection = Self {
+            transport,
+            name,
+            origin,
+            reporter,
+            scheduler: Scheduler::new(Role::Cli),
+            started: Instant::now(),
+            streams: HashMap::new(),
+            closing: HashMap::new(),
+            tombstones: Tombstones::default(),
+            tasks: JoinSet::new(),
+            task_streams: HashMap::new(),
+            out_tx,
+        };
+        (connection, out_rx)
+    }
+
+    /// Runs until the transport is lost or shutdown is requested. Dropping the
+    /// connection aborts every stream task.
+    pub async fn run(
+        mut self,
+        mut from_streams: mpsc::Receiver<(StreamId, StreamOut)>,
+        mut shutdown: Shutdown,
+    ) -> ConnectionEnd {
+        let mut ping = interval(PING_INTERVAL);
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping.reset();
+        let mut housekeeping = interval(HOUSEKEEPING_INTERVAL);
+        housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        housekeeping.reset();
+
+        loop {
+            let wake = match self.drain_scheduler().await {
+                Ok(wake) => wake,
+                Err(_) => return ConnectionEnd::Lost,
+            };
+            tokio::select! {
+                event = self.transport.next_event() => match event {
+                    Event::Message { payload, .. } => self.on_payload(&payload),
+                    Event::Lost => return ConnectionEnd::Lost,
+                },
+                Some((stream, message)) = from_streams.recv() => self.on_stream_message(stream, message),
+                Some(joined) = self.tasks.join_next_with_id() => self.on_task_exit(joined),
+                _ = sleep_until(wake.unwrap_or(self.started)), if wake.is_some() => {}
+                _ = ping.tick() => self.ping_open_streams(),
+                _ = housekeeping.tick() => self.housekeeping(),
+                () = shutdown.requested() => return ConnectionEnd::Shutdown,
+            }
+        }
+    }
+
+    fn now(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    /// Publishes every frame the scheduler will release now. Returns when the
+    /// scheduler next needs a wake-up, or `Err` when the transport failed.
+    async fn drain_scheduler(&mut self) -> Result<Option<Instant>, TransportError> {
+        loop {
+            match self.scheduler.poll(self.now()) {
+                Poll::Frame(frame) => self.publish(frame).await?,
+                Poll::WaitUntil(at) => return Ok(Some(self.started + at)),
+                Poll::Idle => return Ok(None),
+                Poll::SeqExhausted(stream) => {
+                    self.abandon(stream, "ran out of sequence numbers");
+                }
+            }
+        }
+    }
+
+    async fn publish(&mut self, frame: Frame) -> Result<(), TransportError> {
+        let topic = stream_topic(&self.name, frame.stream_id);
+        let (stream, kind, seq, len) =
+            (frame.stream_id, frame.kind, frame.seq, frame.payload.len());
+        let bytes = match frame.encode() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.fail_stream(stream, ErrorCode::Internal, &error.to_string());
+                return Ok(());
+            }
+        };
+        trace!(stream = ?stream, ?kind, seq, len, "publish");
+        self.transport.publish(&topic, bytes).await?;
+        self.after_publish(stream, kind, len);
+        Ok(())
+    }
+
+    fn after_publish(&mut self, stream: StreamId, kind: FrameType, len: usize) {
+        if let Some(live) = self.streams.get_mut(&stream) {
+            match kind {
+                FrameType::Data => {
+                    live.backlog.queued_bytes = live.backlog.queued_bytes.saturating_sub(len);
+                    live.backlog.frames_published += 1;
+                }
+                FrameType::ResHead | FrameType::End => live.backlog.frames_published += 1,
+                _ => {}
+            }
+            Self::refresh_writable(live);
+            if live.terminal == Some(kind) {
+                live.terminal_published = true;
+            }
+        }
+        let finished = self
+            .closing
+            .get(&stream)
+            .is_some_and(|closing| closing.terminal == kind);
+        if finished {
+            self.closing.remove(&stream);
+            self.scheduler.close_stream(stream);
+        }
+    }
+
+    fn refresh_writable(live: &LiveStream) {
+        let writable = live.backlog.writable();
+        live.writable.send_if_modified(|current| {
+            let changed = *current != writable;
+            *current = writable;
+            changed
+        });
+    }
+
+    fn on_payload(&mut self, payload: &[u8]) {
+        let frame = match Frame::decode(payload) {
+            Ok(frame) => frame,
+            Err(error) => {
+                debug!(%error, "dropped undecodable frame");
+                return;
+            }
+        };
+        if !frame.is_addressed_to(Role::Cli) {
+            return;
+        }
+        trace!(stream = ?frame.stream_id, kind = ?frame.kind, seq = frame.seq, len = frame.payload.len(), "receive");
+
+        if self.streams.contains_key(&frame.stream_id) {
+            self.route_to_stream(frame);
+        } else if self.closing.contains_key(&frame.stream_id) {
+            self.on_closing_stream_frame(&frame);
+        } else if frame.kind == FrameType::ReqHead
+            && frame.seq == 0
+            && !self.tombstones.contains(&frame.stream_id)
+        {
+            self.admit_request(&frame);
+        } else {
+            debug!(stream = ?frame.stream_id, kind = ?frame.kind, "dropped frame for an unknown or ended stream");
+        }
+    }
+
+    fn route_to_stream(&mut self, frame: Frame) {
+        let stream = frame.stream_id;
+        if frame.kind == FrameType::Data && frame.seq >= 2 {
+            if let Some(live) = self.streams.get_mut(&stream) {
+                live.upload = true;
+            }
+        }
+        let inbound = match frame.kind {
+            FrameType::ReqHead | FrameType::Data | FrameType::End => Inbound::Content {
+                seq: frame.seq,
+                kind: frame.kind,
+                payload: frame.payload,
+            },
+            FrameType::Ack => {
+                let Some(cumulative) = parse_ack_payload(&frame.payload) else {
+                    return;
+                };
+                self.scheduler.on_ack(stream, cumulative);
+                if let Some(live) = self.streams.get_mut(&stream) {
+                    live.backlog.frames_acked =
+                        live.backlog.frames_acked.max(u64::from(cumulative) + 1);
+                    Self::refresh_writable(live);
+                }
+                Inbound::Ack
+            }
+            FrameType::Ping => Inbound::Ping,
+            FrameType::Cancel | FrameType::Error => Inbound::Cancel,
+            FrameType::ResHead => return,
+        };
+        let queued = match self.streams.get(&stream) {
+            Some(live) => live.inbound.try_send(inbound),
+            None => return,
+        };
+        if queued.is_err() {
+            self.fail_stream(stream, ErrorCode::Busy, "inbound queue full");
+        }
+    }
+
+    /// A stream whose task is done can still be cancelled by the bridge, which
+    /// frees its remaining frames; late `ACK`s keep the window moving.
+    fn on_closing_stream_frame(&mut self, frame: &Frame) {
+        match frame.kind {
+            FrameType::Cancel | FrameType::Error => {
+                self.closing.remove(&frame.stream_id);
+                self.scheduler.close_stream(frame.stream_id);
+            }
+            FrameType::Ack => {
+                if let Some(cumulative) = parse_ack_payload(&frame.payload) {
+                    self.scheduler.on_ack(frame.stream_id, cumulative);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn admit_request(&mut self, frame: &Frame) {
+        let stream = frame.stream_id;
+        let now = Instant::now();
+        let request: RequestHead = match head::decode(&frame.payload) {
+            Ok(request) => request,
+            Err(error) => {
+                self.reject(stream, ErrorCode::BadHead, &error.to_string());
+                return;
+            }
+        };
+        if let Err(reason) = check_request(&request) {
+            self.reject(stream, ErrorCode::BadHead, &reason);
+            return;
+        }
+        let event_stream = request.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("accept") && accepts_event_stream(value)
+        });
+        let upload = looks_like_upload(&request);
+
+        if admit(
+            self.load(now),
+            NewRequest {
+                event_stream,
+                upload,
+            },
+        )
+        .is_err()
+        {
+            warn!(stream = ?stream, "rejected a request: no capacity");
+            self.reject(stream, ErrorCode::Busy, "no capacity");
+            self.reporter
+                .warning("rejected a request with busy: all stream slots are in use");
+            return;
+        }
+
+        let (inbound_tx, inbound_rx) = mpsc::channel(STREAM_QUEUE_FRAMES);
+        let (writable_tx, writable_rx) = watch::channel(true);
+        self.scheduler.open_stream(stream);
+        let task = StreamTask {
+            id: stream,
+            origin: self.origin.clone(),
+            inbound: inbound_rx,
+            out: self.out_tx.clone(),
+            writable: writable_rx,
+            reporter: self.reporter.clone(),
+        };
+        let handle = self.tasks.spawn(task.run(request));
+        self.task_streams.insert(handle.id(), stream);
+        self.streams.insert(
+            stream,
+            LiveStream {
+                inbound: inbound_tx,
+                writable: writable_tx,
+                backlog: Backlog::default(),
+                started: now,
+                event_stream,
+                upload,
+                terminal: None,
+                terminal_published: false,
+                abort: handle,
+            },
+        );
+    }
+
+    fn load(&self, now: Instant) -> Load {
+        let mut load = Load::default();
+        for live in self.streams.values() {
+            load.open += 1;
+            load.uploads += usize::from(live.upload);
+            load.long += usize::from(is_long(live.event_stream, now.duration_since(live.started)));
+        }
+        load
+    }
+
+    /// Waits for `terminal` to be published before the stream is closed. The
+    /// map is capped so a flood of rejected requests cannot grow it: past the
+    /// cap the stream waiting longest is closed without its last frame.
+    fn start_closing(&mut self, stream: StreamId, terminal: FrameType, since: Instant) {
+        if self.closing.len() >= CLOSING_LIMIT {
+            let oldest = self
+                .closing
+                .iter()
+                .min_by_key(|(_, closing)| closing.since)
+                .map(|(stream, _)| *stream);
+            if let Some(oldest) = oldest {
+                self.closing.remove(&oldest);
+                self.scheduler.close_stream(oldest);
+            }
+        }
+        self.closing.insert(stream, Closing { terminal, since });
+    }
+
+    /// Answers a request that never got a task: `ERROR`, then forget the stream.
+    fn reject(&mut self, stream: StreamId, code: ErrorCode, message: &str) {
+        self.scheduler.open_stream(stream);
+        self.send_error(stream, code, message);
+        self.tombstones.insert(stream, Instant::now());
+        self.start_closing(stream, FrameType::Error, Instant::now());
+    }
+
+    fn send_error(&mut self, stream: StreamId, code: ErrorCode, message: &str) {
+        let body = ErrorBody {
+            code,
+            message: Some(message.to_owned()),
+        };
+        if let Ok(encoded) = head::encode(&body) {
+            let _ = self.scheduler.send_error(stream, encoded);
+        }
+    }
+
+    fn fail_stream(&mut self, stream: StreamId, code: ErrorCode, message: &str) {
+        warn!(stream = ?stream, message, "failing stream");
+        self.reporter.warning(&format!("stream failed: {message}"));
+        self.remove_live(stream);
+        self.send_error(stream, code, message);
+        let _ = self.scheduler.send_cancel(stream);
+        self.start_closing(stream, FrameType::Cancel, Instant::now());
+    }
+
+    fn abandon(&mut self, stream: StreamId, why: &str) {
+        warn!(stream = ?stream, why, "abandoning stream");
+        self.remove_live(stream);
+        self.scheduler.open_stream(stream);
+        let _ = self.scheduler.send_cancel(stream);
+        self.start_closing(stream, FrameType::Cancel, Instant::now());
+    }
+
+    fn remove_live(&mut self, stream: StreamId) {
+        if let Some(live) = self.streams.remove(&stream) {
+            live.abort.abort();
+        }
+        self.tombstones.insert(stream, Instant::now());
+    }
+
+    fn on_stream_message(&mut self, stream: StreamId, message: StreamOut) {
+        let now = self.now();
+        if matches!(message, StreamOut::Finished) {
+            self.on_stream_finished(stream);
+            return;
+        }
+        if !self.streams.contains_key(&stream) {
+            return;
+        }
+        let result = match message {
+            StreamOut::Ack(cumulative) => self.scheduler.send_ack(stream, cumulative),
+            StreamOut::Head(encoded) => self.scheduler.send_head(stream, encoded),
+            StreamOut::Data(bytes) => {
+                if let Some(live) = self.streams.get_mut(&stream) {
+                    live.backlog.queued_bytes += bytes.len();
+                    Self::refresh_writable(live);
+                }
+                self.scheduler.send_data(stream, &bytes, now)
+            }
+            StreamOut::End => self.mark_terminal(stream, FrameType::End, |s| s.send_end(stream)),
+            StreamOut::Error(body) => match head::encode(&body) {
+                Ok(encoded) => {
+                    self.mark_terminal(stream, FrameType::Error, |s| s.send_error(stream, encoded))
+                }
+                Err(_) => Ok(()),
+            },
+            StreamOut::Cancel => {
+                self.mark_terminal(stream, FrameType::Cancel, |s| s.send_cancel(stream))
+            }
+            StreamOut::Finished => Ok(()),
+        };
+        if result.is_err() {
+            debug!(stream = ?stream, "ignored a send to a stream that is not open");
+        }
+    }
+
+    fn mark_terminal(
+        &mut self,
+        stream: StreamId,
+        kind: FrameType,
+        send: impl FnOnce(&mut Scheduler) -> Result<(), tunnel_proto::scheduler::StreamNotOpen>,
+    ) -> Result<(), tunnel_proto::scheduler::StreamNotOpen> {
+        if let Some(live) = self.streams.get_mut(&stream) {
+            live.terminal = Some(kind);
+            live.terminal_published = false;
+        }
+        send(&mut self.scheduler)
+    }
+
+    fn on_stream_finished(&mut self, stream: StreamId) {
+        let Some(live) = self.streams.remove(&stream) else {
+            return;
+        };
+        let now = Instant::now();
+        self.tombstones.insert(stream, now);
+        match live.terminal {
+            Some(terminal) if !live.terminal_published => {
+                self.start_closing(stream, terminal, now);
+            }
+            _ => self.scheduler.close_stream(stream),
+        }
+    }
+
+    fn on_task_exit(&mut self, joined: Result<(tokio::task::Id, ()), tokio::task::JoinError>) {
+        match joined {
+            Ok((id, ())) => {
+                self.task_streams.remove(&id);
+            }
+            Err(error) if error.is_panic() => {
+                if let Some(stream) = self.task_streams.remove(&error.id()) {
+                    warn!(stream = ?stream, "stream task panicked");
+                    self.fail_stream(stream, ErrorCode::Internal, "internal error");
+                }
+            }
+            Err(error) => {
+                self.task_streams.remove(&error.id());
+            }
+        }
+    }
+
+    fn ping_open_streams(&mut self) {
+        let open: Vec<StreamId> = self.streams.keys().copied().collect();
+        for stream in open {
+            let _ = self.scheduler.send_ping(stream);
+        }
+    }
+
+    fn housekeeping(&mut self) {
+        let now = Instant::now();
+        self.tombstones.expire(now);
+        let stale: Vec<StreamId> = self
+            .closing
+            .iter()
+            .filter(|(_, closing)| now.duration_since(closing.since) >= LEASE_TIMEOUT)
+            .map(|(stream, _)| *stream)
+            .collect();
+        for stream in stale {
+            self.closing.remove(&stream);
+            self.scheduler.close_stream(stream);
+        }
+    }
+}
+
+/// An upload is a request body over one frame, or a body of unknown length:
+/// a method that carries a body with no `Content-Length`. Streams that turn
+/// out to carry more than one `DATA` frame are reclassified as they arrive.
+fn looks_like_upload(request: &RequestHead) -> bool {
+    let declared = request
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.trim().parse::<usize>());
+    match declared {
+        Some(Ok(length)) => length > MAX_PAYLOAD,
+        Some(Err(_)) => true,
+        None => matches!(request.method.as_str(), "POST" | "PUT" | "PATCH"),
+    }
+}
