@@ -3,6 +3,9 @@
 
 pub mod backoff;
 pub mod connection;
+pub mod credentials;
+pub mod credentials_store;
+pub mod login;
 pub mod mqtt;
 pub mod names;
 pub mod origin;
