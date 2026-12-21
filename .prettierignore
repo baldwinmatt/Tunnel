@@ -1,0 +1,7 @@
+target/
+node_modules/
+cdk.out/
+package-lock.json
+.scratch/
+*.md
+docs/
