@@ -557,5 +557,7 @@ fn frames_are_addressed_by_direction_bit() {
         .publish(rig.bridge.connection, REQ_TOPIC, &bytes, Duration::ZERO);
     rig.tick();
     let arrivals = rig.arrivals();
+    // The broker delivered it to the CLI's connection; the direction filter dropped it.
+    assert_eq!(rig.broker.stats().delivered, 1);
     assert!(arrivals.at_cli.is_empty());
 }

@@ -197,8 +197,11 @@ export class FakeBroker {
 
   /** When the next held delivery falls due, for driving a clock forward. */
   nextDue(): Micros | undefined {
-    if (this.pending.length === 0) return undefined;
-    return Math.min(...this.pending.map((p) => p.delivery.due));
+    return this.pending.reduce<Micros | undefined>(
+      (earliest, { delivery }) =>
+        earliest === undefined ? delivery.due : Math.min(earliest, delivery.due),
+      undefined,
+    );
   }
 
   private connectionAt(connection: ConnectionId): Connection {

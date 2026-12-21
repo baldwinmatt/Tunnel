@@ -172,6 +172,7 @@ const publish = (topic: string, payload: Uint8Array) =>
 /** Publishes fired from the message handler, awaited before the peer says it is done. */
 const background: Promise<unknown>[] = [];
 
+let subscribed = false;
 let peerReady = false;
 let peerDone = false;
 let liveComplete = false;
@@ -240,7 +241,8 @@ client.on("message", (topic, payload) => {
     const bytes = new Uint8Array(payload);
     if (topic.startsWith("test/")) {
       if (topic.endsWith(`ready/${peerRole}`)) {
-        if (!peerReady) background.push(publish(controlTopic("ready", role), new Uint8Array()));
+        if (!peerReady && subscribed)
+          background.push(publish(controlTopic("ready", role), new Uint8Array()));
         peerReady = true;
       }
       if (topic.endsWith(`done/${peerRole}`)) peerDone = true;
@@ -259,14 +261,23 @@ client.on("message", (topic, payload) => {
   }
 });
 
-for (const filter of subscriptions) await client.subscribeAsync(filter, { qos: 1 });
+const startDelayMs = Number(process.env.SHARED_BROKER_START_DELAY_MS ?? 0);
+
+for (const [index, filter] of subscriptions.entries()) {
+  await client.subscribeAsync(filter, { qos: 1 });
+  // The control subscription is first; pausing after it lets the peer's `ready` arrive
+  // while the data subscriptions are still missing.
+  if (index === 0 && startDelayMs > 0) await new Promise((r) => setTimeout(r, startDelayMs));
+}
+subscribed = true;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-while (!peerReady) {
+// Announce only once subscribed, and at least once even if the peer's marker came first.
+do {
   await publish(controlTopic("ready", role), new Uint8Array());
-  await sleep(100);
-}
+  if (!peerReady) await sleep(100);
+} while (!peerReady);
 
 for (const vector of vectors.filter((v) => v.direction === sends)) {
   await publish(topicFor(sends, vector.stream_id_hex), frameBytes(vector));

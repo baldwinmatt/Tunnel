@@ -87,10 +87,11 @@ fn frame_bytes(vector: &Value) -> Vec<u8> {
 
 fn check_golden(vector: &Value, bytes: &[u8]) -> Result<(), Failure> {
     let name = field(vector, "name");
-    if vector["expect_error"].as_str().is_some() {
-        return match Frame::decode(bytes) {
-            Err(FrameError::PayloadTooLarge(_)) => Ok(()),
-            other => Err(format!("{name}: expected too_large, got {other:?}")),
+    if let Some(expected) = vector["expect_error"].as_str() {
+        return match (expected, Frame::decode(bytes)) {
+            ("too_large", Err(FrameError::PayloadTooLarge(_))) => Ok(()),
+            ("too_large", other) => Err(format!("{name}: expected too_large, got {other:?}")),
+            (unrecognised, _) => Err(format!("{name}: unrecognised expect_error {unrecognised}")),
         };
     }
     let wire_type = vector["type"].as_u64().expect("type") as u8;
@@ -246,12 +247,17 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
     options.set_keep_alive(Duration::from_secs(10));
     options.set_max_packet_size(400_000, 400_000);
     let (client, mut eventloop) = AsyncClient::new(options, 512);
-    for filter in &subscriptions {
-        client
-            .subscribe(filter, QoS::AtLeastOnce)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    let start_delay = std::env::var("SHARED_BROKER_START_DELAY_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis);
+    // Subscribing is driven by the event loop below; the control subscription goes
+    // first and the rest follow after the optional delay, so the peer's `ready` can
+    // arrive while the data subscriptions are still missing.
+    client
+        .subscribe(&subscriptions[0], QoS::AtLeastOnce)
+        .await
+        .map_err(|error| error.to_string())?;
 
     let started = Instant::now();
     let mut ticker = tokio::time::interval(TICK);
@@ -260,16 +266,19 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
     let mut live_body = Vec::new();
     let mut live_complete = false;
     let mut subacks = 0;
+    let mut data_subscribed = false;
     let mut peer_ready = false;
     let mut peer_done = false;
     let mut exchange_started = false;
     let mut pubacks = 0;
-    let mut published = 0;
+    let published = std::cell::Cell::new(0usize);
     let mut sent_done = false;
     let mut sent_end = false;
+    let mut sent_ready = false;
     let mut last_ready = Duration::ZERO;
 
     let publish = |client: &AsyncClient, topic: String, payload: Vec<u8>| -> Result<(), Failure> {
+        published.set(published.get() + 1);
         client
             .try_publish(topic, QoS::AtLeastOnce, false, payload)
             .map_err(|error| format!("publish failed: {error}"))
@@ -292,7 +301,7 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
                         let bytes = message.payload.to_vec();
                         if message.topic.starts_with("test/") {
                             if message.topic.ends_with(&format!("ready/{}", role_name(peer_role(role)))) {
-                                if !peer_ready {
+                                if !peer_ready && subacks == subscriptions.len() {
                                     // The peer may have missed our earlier markers.
                                     publish(&client, topics.control("ready", role_name(role)), vec![])?;
                                 }
@@ -342,8 +351,18 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
             }
             _ = ticker.tick() => {
                 let now = started.elapsed();
+                if !data_subscribed && subacks >= 1 && now >= start_delay.unwrap_or_default() {
+                    data_subscribed = true;
+                    for filter in &subscriptions[1..] {
+                        client
+                            .try_subscribe(filter, QoS::AtLeastOnce)
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
                 let ready_to_exchange = subacks == subscriptions.len();
-                if ready_to_exchange && !peer_ready && now - last_ready >= Duration::from_millis(100) {
+                let resend_due = !peer_ready && now - last_ready >= Duration::from_millis(100);
+                if ready_to_exchange && (!sent_ready || resend_due) {
+                    sent_ready = true;
                     publish(&client, topics.control("ready", role_name(role)), vec![])?;
                     last_ready = now;
                 }
@@ -357,7 +376,6 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
                             Direction::CliToBridge
                         };
                         publish(&client, topics.for_frame(direction, field(vector, "stream_id_hex")), bytes)?;
-                        published += 1;
                     }
                     scheduler.open_stream(LIVE_STREAM);
                     scheduler.send_head(LIVE_STREAM, rust_head(role)).map_err(|e| e.to_string())?;
@@ -371,8 +389,7 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
                                 sent_end |= frame.kind == FrameType::End;
                                 let bytes = frame.encode().map_err(|error| error.to_string())?;
                                 publish(&client, topics.for_frame(frame.direction, LIVE_STREAM_HEX), bytes)?;
-                                published += 1;
-                            }
+                                    }
                             Poll::WaitUntil(_) | Poll::Idle => break,
                             Poll::SeqExhausted(_) => return Err("seq exhausted".into()),
                         }
@@ -380,7 +397,7 @@ async fn run(role: Role, port: u16, name: &str, vectors_path: &str) -> Result<()
                     live_receiver.check_gap(now).map_err(|error| error.to_string())?;
                     let finished = owed.is_empty()
                         && live_complete
-                        && pubacks >= published
+                        && pubacks >= published.get()
                         && sent_end;
                     if finished && !sent_done {
                         sent_done = true;
