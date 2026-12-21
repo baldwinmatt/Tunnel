@@ -1,0 +1,7 @@
+{
+  "app": "npx tsx bin/tunnel.ts",
+  "watch": { "include": ["**"], "exclude": ["node_modules", "cdk.out", "test"] },
+  "context": {
+    "@aws-cdk/core:newStyleStackSynthesis": true
+  }
+}
