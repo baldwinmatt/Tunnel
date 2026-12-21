@@ -50,7 +50,7 @@ AWS IoT Core ── topics t/v1/{name}/g/{gen}/req, t/v1/{name}/s/{stream_id}
    │ MQTT over SigV4 websocket
 Tunnel CLI (Rust) ── plain HTTP ──▶ Origin on 127.0.0.1:<port>
 
-Tunnel distribution also routes /_tunnel/grant to the Auth Lambda and
+Tunnel distribution also routes /_tunnel/grant and /_tunnel/logout to the Auth Lambda and
 host-decidable pages to the S3 pages bucket.
 CloudFront "Auth" distribution (auth.t.<parent-domain>) ── Auth Lambda ── Cognito + Google
 ```
@@ -100,7 +100,7 @@ One seam: a `Transport` trait in `tunnel-cli` (publish, subscribe, incoming mess
 ### 3.2 Edge (CloudFront)
 
 Two distributions:
-- **Tunnel distribution**: alternate names `*.t.<parent-domain>` and `t.<parent-domain>`. Origins: the bridge Function URL, the Auth Lambda (path `/_tunnel/grant` only), and the S3 pages bucket. Caching is disabled (managed `CachingDisabled` policy, error-caching TTL 0). The origin response timeout is set explicitly to 60 s.
+- **Tunnel distribution**: alternate names `*.t.<parent-domain>` and `t.<parent-domain>`. Origins: the bridge Function URL, the Auth Lambda (paths `/_tunnel/grant` and `/_tunnel/logout` only), and the S3 pages bucket. Caching is disabled (managed `CachingDisabled` policy, error-caching TTL 0). The origin response timeout is set explicitly to 60 s.
 - **Auth distribution**: alternate name `auth.t.<parent-domain>`; the Auth Lambda is the origin. Separate so the Tunnel Function needs no login-host special case.
 
 Both: HTTP redirects to HTTPS, minimum TLS 1.2, HTTP/2 and HTTP/3 on.
@@ -108,7 +108,7 @@ Both: HTTP redirects to HTTPS, minimum TLS 1.2, HTTP/2 and HTTP/3 on.
 **Bridge ingress.** The bridge's Function URL has auth NONE. CloudFront adds a secret origin header and the bridge rejects any request without it, so Visitors cannot bypass the Edge, and the bridge trusts `X-Tunnel-User` on that basis. The bridge accepts two secrets, current and previous, from Secrets Manager. Rotation is an Owner runbook step: deploy the pair, swap the CloudFront origin header, drop the old secret at the next rotation. No automatic schedule.
 
 **Viewer-request Function.** On every request:
-1. **Cookie check.** Verify the HMAC-signed `__Host-tunnel-session` cookie, so strangers are rejected before any Lambda or MQTT work. The payload is `email, host, exp`; a cookie whose `host` differs from the request host is rejected. The HMAC key is in a CloudFront KeyValueStore with current and previous slots so rotation does not log everyone out. The exact path `/_tunnel/grant` skips this check.
+1. **Cookie check.** Verify the HMAC-signed `__Host-tunnel-session` cookie, so strangers are rejected before any Lambda or MQTT work. The payload is `email, host, exp`; a cookie whose `host` differs from the request host is rejected. The HMAC key is in a CloudFront KeyValueStore with current and previous slots so rotation does not log everyone out. The exact paths `/_tunnel/grant` and `/_tunnel/logout` skip this check.
 2. **Cross-origin check.** A state-changing request (not GET, HEAD or OPTIONS) is rejected when `Sec-Fetch-Site` is `cross-site` or `same-site`, or when `Origin` does not match the request host. Requests carrying neither header pass. `same-site` covers sibling Tunnels. There is no per-Tunnel exception in v1.
 3. **Identity toward the Origin.** Strip the Session and nonce cookies from the `Cookie` header and set `X-Tunnel-User: <email>`, always overwriting any inbound value.
 4. **Expired or missing Session.** Browser navigations (`Sec-Fetch-Mode: navigate`, or `Accept` including `text/html`) get a short-lived `__Host-tunnel-nonce` cookie and a redirect to the login host carrying a hash of the nonce. Everything else gets 401 with a small JSON body.
@@ -152,7 +152,7 @@ Memory 128 to 256 MB is expected to suffice (prototype peak 115 MB). Reserved co
 
 **Login host** `auth.t.<parent-domain>`, served by the Auth Lambda. Cognito callbacks need an exact URL match, so login is one fixed host.
 - Authorization code with PKCE and a random `state` bound to a short-lived cookie. The login host keeps its own host-only session.
-- `/logout` clears the login-host session and the Session for the Tunnel host the Visitor came from. Other hosts expire naturally; `tunnel revoke --all` is the global logout.
+- `/logout` clears the login-host session. A Tunnel host's Session is cleared by `GET /_tunnel/logout` on that host, routed to the Auth Lambda like `/_tunnel/grant` (the Edge function skips its cookie check for that exact path); the login-host `/logout` redirects there for the host the Visitor came from. Other hosts expire naturally; `tunnel revoke --all` is the global logout.
 - Identity provider: Google only, verified email required. The Allow-list is enforced by this Lambda, not by Cognito: it issues a Grant only if the verified email is on the Allow-list (DynamoDB) or is the Owner's.
 - `auth` and `www` and the other reserved names cannot be claimed as Tunnel names.
 
@@ -224,7 +224,7 @@ Defined independently of the transport. MQTT is the only v1 binding.
 **Request side**
 - The CLI answers `REQ_HEAD` with `ACK` (cumulative 0) or `ERROR`. Codes: `busy` (503 with `Retry-After`), `too_large` (413), `bad_head` (431 or 400), `timeout`, `internal`. The bridge maps each to a specific status and page.
 - The CLI cumulatively `ACK`s upload `DATA`, so the bridge's window of 4 paces uploads like downloads.
-- No application retransmit anywhere, because replaying a POST is unsafe; the broker's PUBACK covers delivery. A gap, duplicate or timeout fails the stream loudly.
+- No application retransmit anywhere, because replaying a POST is unsafe; the broker's PUBACK covers delivery. A gap or timeout fails the stream loudly. An exact duplicate (same stream, direction and seq) is dropped, because QoS 1 is at-least-once; a duplicate `REQ_HEAD` for a live stream is dropped by the CLI's tombstone rule.
 - Duplicate starts: the CLI keeps a set of live `stream_id`s plus 5 minute tombstones, and drops a repeated `REQ_HEAD` and any repeated seq.
 - The CLI buffers the whole request (cap 4 MB) and dispatches to the Origin only after `END` with every seq present. A request not complete 30 s after `REQ_HEAD` is dropped with `ERROR timeout`. Buffered request memory is bounded at 8 MB for uploads and about 32 MB worst case.
 
@@ -232,7 +232,7 @@ Defined independently of the transport. MQTT is the only v1 binding.
 
 **Liveness**
 - The CLI sends `PING` on every open stream every 15 s; the bridge fails the stream after 45 s of silence.
-- The bridge sends cumulative `ACK` every 2 s and every 4 frames. The `ACK` is also the lease: the CLI aborts the Origin request after 45 s with no `ACK` or `CANCEL`.
+- The bridge sends cumulative `ACK` every 4 frames and only after those frames have drained to the response stream, so a slow Visitor withholds `ACK`s and the CLI slows. The bridge also sends `PING` on every open stream every 15 s. The lease is any of `ACK`, `PING` or `CANCEL`: the CLI aborts the Origin request after 45 s with none of them. A stalled Visitor ends through the 30 s slow-viewer rule.
 - Gap timeout: 2 s for a missing seq, then the stream fails.
 - The bridge reads presence before its first publish, so an offline Tunnel gets the offline page immediately.
 
