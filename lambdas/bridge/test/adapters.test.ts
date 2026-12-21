@@ -96,9 +96,25 @@ describe("page loading", () => {
   });
 });
 
+describe("missing page objects", () => {
+  it.each([
+    ["NoSuchKey", 404],
+    ["AccessDenied", 403],
+  ])("uses the placeholder when S3 answers %s", async (name, status) => {
+    const send = vi.fn(async (_command: GetObjectCommand) => {
+      throw Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
+    });
+    const pages = createPageStore(createBucketPageLoader({ send } as never, "b"));
+    expect(await pages.get("offline")).toContain("Nothing is serving");
+    expect(await pages.get("forbidden")).toContain("access");
+  });
+});
+
 describe("page object names", () => {
   it("reads the object names the pages bucket ships", async () => {
-    const send = vi.fn(async () => ({ Body: { transformToString: async () => "x" } }));
+    const send = vi.fn(async (_command: GetObjectCommand) => ({
+      Body: { transformToString: async () => "x" },
+    }));
     await createBucketPageLoader({ send } as never, "b")();
     const keys = send.mock.calls.map(([command]) => (command as GetObjectCommand).input.Key).sort();
     expect(keys).toEqual(
