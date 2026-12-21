@@ -1,4 +1,4 @@
-use std::io::Write;
+use tokio::io::AsyncWriteExt;
 
 use anyhow::{bail, Context};
 use aws_config::{BehaviorVersion, Region};
@@ -97,9 +97,12 @@ async fn main() -> anyhow::Result<()> {
 
     let (reporter, mut lines) = Reporter::channel();
     let printer = tokio::spawn(async move {
-        let mut stdout = std::io::stdout();
+        // Tokio's stdout writes off the runtime threads, so a stalled
+        // terminal cannot block a stream.
+        let mut stdout = tokio::io::stdout();
         while let Some(line) = lines.recv().await {
-            let _ = writeln!(stdout, "{line}");
+            let _ = stdout.write_all(format!("{line}\n").as_bytes()).await;
+            let _ = stdout.flush().await;
         }
     });
     reporter.banner(&format!("https://{name}.{}", args.domain), args.port);

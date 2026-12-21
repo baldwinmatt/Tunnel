@@ -21,7 +21,6 @@ use crate::shutdown::Shutdown;
 use crate::stream::{Inbound, StreamOut, StreamTask};
 use crate::transport::{stream_topic, Event, Transport, TransportError};
 
-/// Frames queued for one stream task, and for all stream tasks together.
 const STREAM_QUEUE_FRAMES: usize = 8;
 const SHARED_QUEUE_FRAMES: usize = 64;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -104,7 +103,6 @@ struct LiveStream {
     abort: AbortHandle,
 }
 
-/// A stream whose task is done but whose last frame has not left yet.
 struct Closing {
     terminal: FrameType,
     since: Instant,
@@ -446,7 +444,6 @@ impl<T: Transport> Connection<T> {
         }
     }
 
-    /// Fails one stream with `ERROR` and `CANCEL`, aborting its task.
     fn fail_stream(&mut self, stream: StreamId, code: ErrorCode, message: &str) {
         warn!(stream = ?stream, message, "failing stream");
         self.reporter.warning(&format!("stream failed: {message}"));
@@ -456,7 +453,6 @@ impl<T: Transport> Connection<T> {
         self.start_closing(stream, FrameType::Cancel, Instant::now());
     }
 
-    /// Stops a stream that cannot continue, telling the bridge with `CANCEL`.
     fn abandon(&mut self, stream: StreamId, why: &str) {
         warn!(stream = ?stream, why, "abandoning stream");
         self.remove_live(stream);
@@ -552,7 +548,6 @@ impl<T: Transport> Connection<T> {
         }
     }
 
-    /// The bridge fails a stream after 45 s of silence, so every open stream is pinged.
     fn ping_open_streams(&mut self) {
         let open: Vec<StreamId> = self.streams.keys().copied().collect();
         for stream in open {

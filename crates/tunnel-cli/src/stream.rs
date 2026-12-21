@@ -23,8 +23,6 @@ use crate::report::Reporter;
 const ACK_EVERY_FRAMES: u32 = 4;
 const GAP_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Frames the connection task routes to a stream, after sequencing is left to
-/// the stream.
 #[derive(Debug)]
 pub enum Inbound {
     Content {
@@ -325,7 +323,6 @@ impl StreamTask {
         Ok(())
     }
 
-    /// Returns the renewed lease deadline.
     fn on_control(&self, message: Option<Inbound>, lease: Instant) -> Result<Instant, Failure> {
         match message {
             None | Some(Inbound::Cancel) => Err(Failure::Cancelled),

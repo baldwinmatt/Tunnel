@@ -60,7 +60,6 @@ impl Reporter {
         ));
     }
 
-    /// A protocol anomaly, printed under the request it affected.
     pub fn warning(&self, message: &str) {
         self.line(format!("  ! {message}"));
     }

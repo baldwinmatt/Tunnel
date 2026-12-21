@@ -114,7 +114,6 @@ impl Origin {
     }
 }
 
-/// Names listed in any `Connection` header value.
 fn named_by_connection<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<String> {
     headers
         .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))

@@ -49,14 +49,12 @@ pub fn validate(name: &str) -> Result<(), NameError> {
     Ok(())
 }
 
-/// Lowercases `--name` input and checks it.
 pub fn from_flag(input: &str) -> Result<String, NameError> {
     let name = input.trim().to_ascii_lowercase();
     validate(&name)?;
     Ok(name)
 }
 
-/// The default name: the directory name reduced to the name rules.
 pub fn from_directory(directory: &str) -> Result<String, NameError> {
     let mut name = String::new();
     for character in directory.to_ascii_lowercase().chars() {
@@ -74,7 +72,6 @@ pub fn from_directory(directory: &str) -> Result<String, NameError> {
     Ok(name)
 }
 
-/// An adjective-noun pair plus four hex characters.
 pub fn random(rng: &mut impl Rng) -> String {
     let adjective = ADJECTIVES[rng.random_range(0..ADJECTIVES.len())];
     let noun = NOUNS[rng.random_range(0..NOUNS.len())];
