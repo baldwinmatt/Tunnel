@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Validates spec/vectors/*.json against the schema in spec/README.md without
 // importing either codec, so a codec bug cannot hide a bad vector.
+import { createHash, createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 const vectorsDir = new URL("./vectors/", import.meta.url);
@@ -318,8 +319,98 @@ function checkHeads(heads) {
   }
 }
 
+const AUTH_DOMAINS = { session: "tunnel-session-v1", grant: "tunnel-grant-v1" };
+const AUTH_KEY_SLOTS = ["current", "previous", "unknown"];
+const BASE64URL = /^[A-Za-z0-9_-]*$/;
+
+function checkAuth() {
+  const file = "auth.json";
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(new URL(file, vectorsDir), "utf8"));
+  } catch (error) {
+    problems.push(`${file}: cannot read or parse: ${error.message}`);
+    return;
+  }
+  const keys = {};
+  for (const slot of AUTH_KEY_SLOTS) {
+    const raw = Buffer.from(parsed.keys?.[slot] ?? "", "base64");
+    if (raw.length < 32) fail(file, "(keys)", `${slot} key must be at least 32 bytes of base64`);
+    keys[slot] = raw;
+  }
+  if (!Array.isArray(parsed.vectors) || parsed.vectors.length === 0) {
+    fail(file, "(vectors)", "must be a non-empty array");
+    return;
+  }
+  checkUniqueNames(file, parsed.vectors);
+  const names = new Set();
+  const features = new Set();
+
+  for (const vector of parsed.vectors) {
+    const { name } = vector;
+    names.add(name);
+    if (!(vector.verify_as in AUTH_DOMAINS)) fail(file, name, "verify_as must be session or grant");
+    if (!["valid", "invalid"].includes(vector.expect))
+      fail(file, name, "expect must be valid or invalid");
+    if (typeof vector.token !== "string") fail(file, name, "token must be a string");
+    if (!Number.isInteger(vector.now) || typeof vector.request_host !== "string")
+      fail(file, name, "now and request_host are required");
+    if (vector.expect === "valid" && !isObject(vector.claims))
+      fail(file, name, "valid vectors carry claims");
+    if (typeof vector.token !== "string") continue;
+
+    const [version, payload, signature, ...rest] = vector.token.split(".");
+    const wellFormed =
+      rest.length === 0 &&
+      version === "v1" &&
+      BASE64URL.test(payload ?? "-") &&
+      BASE64URL.test(signature ?? "-");
+    if (vector.expect === "valid" && !wellFormed) fail(file, name, "valid vector is malformed");
+    if (!wellFormed || !(vector.signed_with in keys)) continue;
+
+    const signedKind = Object.keys(AUTH_DOMAINS).find(
+      (kind) =>
+        createHmac("sha256", keys[vector.signed_with])
+          .update(`${AUTH_DOMAINS[kind]}\n${payload}`)
+          .digest("base64url") === signature,
+    );
+    if (vector.expect === "valid" && signedKind !== vector.verify_as)
+      fail(file, name, "MAC does not match signed_with key and verify_as domain");
+    if (signedKind && signedKind !== vector.verify_as) features.add("cross_domain");
+    if (vector.expect === "valid") features.add(`${vector.verify_as}/${vector.signed_with}`);
+  }
+
+  for (const required of ["session/current", "session/previous", "grant/current", "cross_domain"]) {
+    if (!features.has(required)) fail(file, "(coverage)", `no vector exercising ${required}`);
+  }
+  for (const required of [
+    "session_wrong_host",
+    "session_expires_exactly_now",
+    "session_bad_mac",
+    "session_unknown_key",
+    "session_uppercase_email",
+    "session_extra_json_key",
+    "session_truncated_two_segments",
+    "grant_nonce_mismatch",
+    "grant_nonce_cookie_missing",
+  ]) {
+    if (!names.has(required)) fail(file, "(coverage)", `no vector named ${required}`);
+  }
+
+  if (!Array.isArray(parsed.nonce_hashes) || parsed.nonce_hashes.length === 0)
+    fail(file, "(nonce_hashes)", "must be a non-empty array");
+  else
+    for (const entry of parsed.nonce_hashes) {
+      const expected = createHash("sha256")
+        .update(entry.cookie ?? "", "ascii")
+        .digest("base64url");
+      if (entry.n !== expected) fail(file, entry.name, "n is not base64url SHA-256 of the cookie");
+    }
+}
+
 checkFrames(load("frames.json"));
 checkHeads(load("heads.json"));
+checkAuth();
 
 if (problems.length > 0) {
   console.error(problems.join("\n"));
