@@ -19,13 +19,14 @@ use crate::origin::Origin;
 use crate::report::Reporter;
 use crate::shutdown::Shutdown;
 use crate::stream::{Inbound, StreamOut, StreamTask};
-use crate::transport::{stream_topic, Event, Transport};
+use crate::transport::{stream_topic, Event, Transport, TransportError};
 
 /// Frames queued for one stream task, and for all stream tasks together.
 const STREAM_QUEUE_FRAMES: usize = 8;
 const SHARED_QUEUE_FRAMES: usize = 64;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
 const TOMBSTONE_LIMIT: usize = 4096;
+const CLOSING_LIMIT: usize = 1024;
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,6 +99,8 @@ struct LiveStream {
     upload: bool,
     /// The last unsequenced or final frame the task asked to send.
     terminal: Option<FrameType>,
+    /// The terminal frame has already left, so there is nothing to wait for.
+    terminal_published: bool,
     abort: AbortHandle,
 }
 
@@ -164,7 +167,7 @@ impl<T: Transport> Connection<T> {
         loop {
             let wake = match self.drain_scheduler().await {
                 Ok(wake) => wake,
-                Err(()) => return ConnectionEnd::Lost,
+                Err(_) => return ConnectionEnd::Lost,
             };
             tokio::select! {
                 event = self.transport.next_event() => match event {
@@ -187,7 +190,7 @@ impl<T: Transport> Connection<T> {
 
     /// Publishes every frame the scheduler will release now. Returns when the
     /// scheduler next needs a wake-up, or `Err` when the transport failed.
-    async fn drain_scheduler(&mut self) -> Result<Option<Instant>, ()> {
+    async fn drain_scheduler(&mut self) -> Result<Option<Instant>, TransportError> {
         loop {
             match self.scheduler.poll(self.now()) {
                 Poll::Frame(frame) => self.publish(frame).await?,
@@ -200,18 +203,19 @@ impl<T: Transport> Connection<T> {
         }
     }
 
-    async fn publish(&mut self, frame: Frame) -> Result<(), ()> {
+    async fn publish(&mut self, frame: Frame) -> Result<(), TransportError> {
         let topic = stream_topic(&self.name, frame.stream_id);
         let (stream, kind, seq, len) =
             (frame.stream_id, frame.kind, frame.seq, frame.payload.len());
-        let Ok(bytes) = frame.encode() else {
-            return Ok(());
+        let bytes = match frame.encode() {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.fail_stream(stream, ErrorCode::Internal, &error.to_string());
+                return Ok(());
+            }
         };
         trace!(stream = ?stream, ?kind, seq, len, "publish");
-        self.transport
-            .publish(&topic, bytes)
-            .await
-            .map_err(|_| ())?;
+        self.transport.publish(&topic, bytes).await?;
         self.after_publish(stream, kind, len);
         Ok(())
     }
@@ -227,6 +231,9 @@ impl<T: Transport> Connection<T> {
                 _ => {}
             }
             Self::refresh_writable(live);
+            if live.terminal == Some(kind) {
+                live.terminal_published = true;
+            }
         }
         let finished = self
             .closing
@@ -383,6 +390,7 @@ impl<T: Transport> Connection<T> {
                 event_stream,
                 upload,
                 terminal: None,
+                terminal_published: false,
                 abort: handle,
             },
         );
@@ -398,18 +406,30 @@ impl<T: Transport> Connection<T> {
         load
     }
 
+    /// Waits for `terminal` to be published before the stream is closed. The
+    /// map is capped so a flood of rejected requests cannot grow it: past the
+    /// cap the stream waiting longest is closed without its last frame.
+    fn start_closing(&mut self, stream: StreamId, terminal: FrameType, since: Instant) {
+        if self.closing.len() >= CLOSING_LIMIT {
+            let oldest = self
+                .closing
+                .iter()
+                .min_by_key(|(_, closing)| closing.since)
+                .map(|(stream, _)| *stream);
+            if let Some(oldest) = oldest {
+                self.closing.remove(&oldest);
+                self.scheduler.close_stream(oldest);
+            }
+        }
+        self.closing.insert(stream, Closing { terminal, since });
+    }
+
     /// Answers a request that never got a task: `ERROR`, then forget the stream.
     fn reject(&mut self, stream: StreamId, code: ErrorCode, message: &str) {
         self.scheduler.open_stream(stream);
         self.send_error(stream, code, message);
         self.tombstones.insert(stream, Instant::now());
-        self.closing.insert(
-            stream,
-            Closing {
-                terminal: FrameType::Error,
-                since: Instant::now(),
-            },
-        );
+        self.start_closing(stream, FrameType::Error, Instant::now());
     }
 
     fn send_error(&mut self, stream: StreamId, code: ErrorCode, message: &str) {
@@ -429,13 +449,7 @@ impl<T: Transport> Connection<T> {
         self.remove_live(stream);
         self.send_error(stream, code, message);
         let _ = self.scheduler.send_cancel(stream);
-        self.closing.insert(
-            stream,
-            Closing {
-                terminal: FrameType::Cancel,
-                since: Instant::now(),
-            },
-        );
+        self.start_closing(stream, FrameType::Cancel, Instant::now());
     }
 
     /// Stops a stream that cannot continue, telling the bridge with `CANCEL`.
@@ -444,13 +458,7 @@ impl<T: Transport> Connection<T> {
         self.remove_live(stream);
         self.scheduler.open_stream(stream);
         let _ = self.scheduler.send_cancel(stream);
-        self.closing.insert(
-            stream,
-            Closing {
-                terminal: FrameType::Cancel,
-                since: Instant::now(),
-            },
-        );
+        self.start_closing(stream, FrameType::Cancel, Instant::now());
     }
 
     fn remove_live(&mut self, stream: StreamId) {
@@ -504,6 +512,7 @@ impl<T: Transport> Connection<T> {
     ) -> Result<(), tunnel_proto::scheduler::StreamNotOpen> {
         if let Some(live) = self.streams.get_mut(&stream) {
             live.terminal = Some(kind);
+            live.terminal_published = false;
         }
         send(&mut self.scheduler)
     }
@@ -515,16 +524,10 @@ impl<T: Transport> Connection<T> {
         let now = Instant::now();
         self.tombstones.insert(stream, now);
         match live.terminal {
-            Some(terminal) => {
-                self.closing.insert(
-                    stream,
-                    Closing {
-                        terminal,
-                        since: now,
-                    },
-                );
+            Some(terminal) if !live.terminal_published => {
+                self.start_closing(stream, terminal, now);
             }
-            None => self.scheduler.close_stream(stream),
+            _ => self.scheduler.close_stream(stream),
         }
     }
 

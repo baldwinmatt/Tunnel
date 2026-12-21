@@ -385,3 +385,37 @@ async fn request_heads_are_the_only_frames_that_can_start_a_stream() {
         ErrorCode::BadHead
     );
 }
+
+#[tokio::test]
+async fn a_response_head_over_one_frame_fails_the_stream_with_bad_head() {
+    let huge: &'static str = Box::leak("h".repeat(40_000).into_boxed_str());
+    let origin = TestOrigin::start(move |_| {
+        (
+            200,
+            vec![("x-a", huge), ("x-b", huge), ("x-c", huge)],
+            Bytes::new(),
+        )
+    })
+    .await;
+    let mut rig = Rig::start(origin.port).await;
+    let id = stream(13);
+    rig.bridge
+        .req_head(id, &get("/huge", None, &[("host", "demo.t.example.test")]));
+    rig.bridge.end(id);
+
+    loop {
+        let frame = rig.bridge.recv_for(id).await;
+        assert_ne!(frame.kind, FrameType::ResHead, "an oversized head was sent");
+        if frame.kind == FrameType::Error {
+            let body: ErrorBody = head::decode(&frame.payload).unwrap();
+            assert_eq!(body.code, ErrorCode::BadHead);
+            break;
+        }
+    }
+    // The tunnel keeps serving afterwards.
+    rig.bridge.req_head(
+        stream(14),
+        &get("/next", None, &[("host", "demo.t.example.test")]),
+    );
+    assert_eq!(rig.bridge.recv_for(stream(14)).await.kind, FrameType::Ack);
+}
