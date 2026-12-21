@@ -83,17 +83,7 @@ jobs:
         if: steps.drift.outputs.present == 'true'
         run: node spec/check-drift.mjs
 
-      - name: Detect CDK app
-        id: cdk
-        run: |
-          if [ -f infra/cdk.json ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=SKIP-UNTIL-P5::infra/cdk.json absent; cdk synth skipped."
-          fi
       - name: cdk synth (example config, no AWS credentials)
-        if: steps.cdk.outputs.present == 'true'
         working-directory: infra
         run: |
           cp ../deploy.config.example.json deploy.config.json
