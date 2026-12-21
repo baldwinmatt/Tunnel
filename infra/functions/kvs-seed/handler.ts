@@ -47,11 +47,18 @@ export async function seedSigningKeys(client: KeyValueStoreClient, kvsArn: strin
   }
 }
 
-/** Create only. Rotation belongs to the CLI, and the store itself is CloudFormation's to delete. */
-export async function handler(event: SeedEvent): Promise<{ PhysicalResourceId: string }> {
-  if (event.RequestType === "Create") {
-    const client = new CloudFrontKeyValueStoreClient({});
-    await seedSigningKeys(client, event.ResourceProperties.KvsArn);
-  }
-  return { PhysicalResourceId: PHYSICAL_RESOURCE_ID };
+/**
+ * Create and Update fill empty slots only, so a replaced store is repopulated and
+ * a live key is never rotated here. Rotation belongs to the CLI, and the store
+ * itself is CloudFormation's to delete.
+ */
+export function createHandler(client: KeyValueStoreClient) {
+  return async (event: SeedEvent): Promise<{ PhysicalResourceId: string }> => {
+    if (event.RequestType !== "Delete") {
+      await seedSigningKeys(client, event.ResourceProperties.KvsArn);
+    }
+    return { PhysicalResourceId: PHYSICAL_RESOURCE_ID };
+  };
 }
+
+export const handler = createHandler(new CloudFrontKeyValueStoreClient({}));

@@ -1,9 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { Template, Match } from "aws-cdk-lib/assertions";
+import { build } from "esbuild";
 import { beforeAll, describe, expect, it } from "vitest";
 import { TunnelApp } from "../lib/app.ts";
 import { parseDeployConfig } from "../lib/config.ts";
+import { SEED_ENTRY } from "../lib/constants.ts";
 import { MAX_FUNCTION_BYTES } from "../lib/edge-function.ts";
+import { SEED_BUNDLING } from "../lib/edge-signing-keys.ts";
 import { OFFLINE_ACCOUNT } from "../lib/offline.ts";
 
 const exampleConfig = parseDeployConfig(
@@ -345,13 +348,14 @@ describe("stack skeleton", () => {
         OriginCustomHeaders?: Array<{ HeaderName: string; HeaderValue: unknown }>;
         S3OriginConfig?: unknown;
       };
-    const functionCode = () => {
-      const [fn] = Object.values(tunnel.findResources("AWS::CloudFront::Function"));
-      return fn?.Properties.FunctionCode as string;
-    };
+    const functions = () => Object.values(tunnel.findResources("AWS::CloudFront::Function"));
+    const functionCode = () =>
+      functions()
+        .map((fn) => fn.Properties.FunctionCode as string)
+        .find((code) => code.includes("tunnel-session-v1"))!;
 
     it("associates one viewer-request Function with the default and every behaviour", () => {
-      tunnel.resourceCountIs("AWS::CloudFront::Function", 1);
+      tunnel.resourceCountIs("AWS::CloudFront::Function", 2);
       const all = behaviours(tunnelDistribution());
       expect(all.map((b) => b.PathPattern).sort()).toEqual(
         [undefined, "/_tunnel/assets/*", "/_tunnel/grant", "/_tunnel/logout"].sort(),
@@ -365,10 +369,48 @@ describe("stack skeleton", () => {
       expect(arns.size).toBe(1);
     });
 
-    it("keeps the Function off the Auth distribution", () => {
-      for (const behaviour of behaviours(distribution("auth.t.example.test"))) {
-        expect(behaviour.FunctionAssociations).toBeUndefined();
+    it("gives the Auth distribution its own header-scrubbing Function without the key store", () => {
+      const sessionArn = JSON.stringify(
+        behaviours(tunnelDistribution())[0]?.FunctionAssociations?.[0]?.FunctionARN,
+      );
+      const authBehaviours = behaviours(distribution("auth.t.example.test"));
+      expect(authBehaviours).toHaveLength(2);
+      for (const behaviour of authBehaviours) {
+        expect(behaviour.FunctionAssociations).toHaveLength(1);
+        expect(behaviour.FunctionAssociations?.[0]?.EventType).toBe("viewer-request");
+        expect(JSON.stringify(behaviour.FunctionAssociations?.[0]?.FunctionARN)).not.toBe(
+          sessionArn,
+        );
       }
+      const scrubber = functions().find(
+        (fn) => !fn.Properties.FunctionConfig.KeyValueStoreAssociations,
+      );
+      expect(scrubber?.Properties.FunctionCode).toContain("not_found");
+      expect(functions()).toHaveLength(2);
+    });
+
+    it("keeps the public assets path on the pages bucket as its only origin", () => {
+      const config = tunnelDistribution();
+      const assets = behaviours(config).find((b) => b.PathPattern === "/_tunnel/assets/*")!;
+      const origin = originFor(config, assets);
+      expect(origin.S3OriginConfig).toBeDefined();
+      expect(origin.OriginCustomHeaders).toBeUndefined();
+    });
+
+    it("bundles the pinned AWS SDK client and SigV4A signer into the seeding Lambda", async () => {
+      expect(SEED_BUNDLING.externalModules).toEqual([]);
+      const result = await build({
+        entryPoints: [SEED_ENTRY],
+        bundle: true,
+        write: false,
+        platform: "node",
+        target: "node22",
+        format: "cjs",
+        external: SEED_BUNDLING.externalModules,
+      });
+      const output = result.outputFiles[0]?.text ?? "";
+      expect(output).not.toMatch(/[=(]\s*require\("@aws-sdk\//);
+      expect(output).toContain("AWS4-ECDSA-P256-SHA256");
     });
 
     it("runs on cloudfront-js-2.0 with the signing key store attached", () => {

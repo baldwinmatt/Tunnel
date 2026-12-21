@@ -1,7 +1,11 @@
 import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MAX_FUNCTION_BYTES, viewerRequestSource } from "../../lib/edge-function.ts";
+import {
+  MAX_FUNCTION_BYTES,
+  authViewerRequestSource,
+  viewerRequestSource,
+} from "../../lib/edge-function.ts";
 import {
   TUNNEL_DOMAIN,
   asRequest,
@@ -81,6 +85,11 @@ describe("header overwrite", () => {
     "x-forwarded-proto",
     "x-forwarded-port",
     "x-tunnel-request-id",
+    "forwarded",
+    "x-real-ip",
+    "x-forwarded-server",
+    "x-original-host",
+    "x-forwarded-for",
   ];
   const forgedHeaders = () => Object.fromEntries(FORGED.map((name) => [name, { value: "forged" }]));
 
@@ -88,10 +97,9 @@ describe("header overwrite", () => {
     const forwarded = asRequest(await run(withSession({ headers: forgedHeaders() })));
     expect(forwarded.headers["x-tunnel-host"]).toEqual({ value: HOST });
     expect(forwarded.headers["x-tunnel-user"]).toEqual({ value: "visitor@example.test" });
-    for (const name of FORGED.filter((n) => !n.startsWith("x-tunnel-"))) {
+    for (const name of FORGED.filter((n) => n !== "x-tunnel-host" && n !== "x-tunnel-user")) {
       expect(forwarded.headers[name]).toBeUndefined();
     }
-    expect(forwarded.headers["x-tunnel-request-id"]).toBeUndefined();
   });
 
   it("removes mixed-case names and duplicate values", async () => {
@@ -145,6 +153,13 @@ describe("cookies toward the origin", () => {
       ),
     );
     expect(Object.keys(forwarded.cookies)).toEqual(["app"]);
+  });
+
+  it("removes any cookie header after processing", async () => {
+    const forwarded = asRequest(
+      await run(withSession({ headers: { cookie: { value: `${SESSION}=x` } } })),
+    );
+    expect(forwarded.headers.cookie).toBeUndefined();
   });
 
   it("leaves no cookies when only ours were present", async () => {
@@ -279,6 +294,28 @@ describe("previous and unknown keys", () => {
     expect(response.statusCode).toBe(401);
   });
 
+  it("reads previous only when current does not verify", async () => {
+    const store = keyStore();
+    await run(withSession(), store);
+    expect(store.reads).toEqual(["current"]);
+    const old = sessionToken("a@example.test", HOST, NOW + 60, auth.keys.previous);
+    const again = keyStore();
+    await run(request({ cookies: { [SESSION]: { value: old } } }), again);
+    expect(again.reads).toEqual(["current", "previous"]);
+  });
+
+  it.each(["", "not base64!!", Buffer.alloc(8).toString("base64"), `${auth.keys.previous}x`])(
+    "treats an unusable previous slot as absent, not an outage: %j",
+    async (value) => {
+      const store = storeWith({ current: auth.keys.current, previous: value });
+      const token = sessionToken("a@example.test", HOST, NOW + 60, auth.keys.unknown);
+      const response = asResponse(
+        await run(request({ cookies: { [SESSION]: { value: token } } }), store),
+      );
+      expect(response.statusCode).toBe(401);
+    },
+  );
+
   it("works with a store that has no previous slot", async () => {
     const store = storeWith({ current: auth.keys.current });
     expect(asRequest(await run(withSession(), store)).headers["x-tunnel-user"]).toBeDefined();
@@ -388,8 +425,15 @@ describe("failing closed", () => {
     expect(asResponse(await run(withSession(), storeWith({}))).statusCode).toBe(503);
   });
 
-  it("answers 503 for a key shorter than 32 bytes", async () => {
-    const store = storeWith({ current: Buffer.alloc(8).toString("base64") });
+  it.each([
+    ["too short", Buffer.alloc(8).toString("base64")],
+    ["empty", ""],
+    ["bad alphabet", "!".repeat(44)],
+    ["bad padding", auth.keys.current.replace(/=$/, "")],
+    ["not canonical", `${auth.keys.current.slice(0, -2)}B=`],
+    ["trailing junk", `${auth.keys.current}\n`],
+  ])("answers 503 for an unusable current key: %s", async (_label, current) => {
+    const store = storeWith({ current, previous: auth.keys.previous });
     expect(asResponse(await run(withSession(), store)).statusCode).toBe(503);
   });
 
@@ -400,15 +444,34 @@ describe("failing closed", () => {
     expect(response.body).toBe('{"error":"unavailable"}');
   });
 
-  it("rejects a missing Host and a Host outside the Tunnel domain", async () => {
+  it("rejects a missing Host and any Host that is not one valid label under the domain", async () => {
     expect(asResponse(await run({ ...request(), headers: {} })).statusCode).toBe(400);
-    for (const host of [
+    const hosts = [
       "evil.test",
       "demo.example.test",
       "demo.t.example.test.evil.test",
       "a b.t.example.test",
-    ]) {
-      expect(asResponse(await run(withSession({ host }))).statusCode).toBe(400);
+      "a.b.t.example.test",
+      "ab.t.example.test",
+      `${"a".repeat(33)}.t.example.test`,
+      "-abc.t.example.test",
+      "abc-.t.example.test",
+      "xn--abc.t.example.test",
+      "demo.t.example.test.",
+      ".t.example.test",
+      "de_mo.t.example.test",
+    ];
+    for (const host of hosts) {
+      expect(asResponse(await run(withSession({ host }))).statusCode, host).toBe(400);
+    }
+  });
+
+  it("accepts labels of 3 and 32 characters and reserved names", async () => {
+    for (const label of ["abc", "a".repeat(32), "a-b", "www", "auth"]) {
+      const host = `${label}.t.example.test`;
+      const token = sessionToken("v@example.test", host, NOW + 60, auth.keys.current);
+      const result = await run(request({ host, cookies: { [SESSION]: { value: token } } }));
+      expect(asRequest(result).headers["x-tunnel-host"]?.value).toBe(host);
     }
   });
 
@@ -435,5 +498,116 @@ describe("deployed source", () => {
     const modules = [...source.matchAll(/require\("([^"]+)"\)/g)].map((match) => match[1]);
     expect(modules.sort()).toEqual(["buffer", "cloudfront", "crypto"]);
     expect(source).not.toMatch(/^\s*import /m);
+  });
+});
+
+describe("verified email", () => {
+  it.each([
+    ["non-ASCII", "vísitor@example.test"],
+    ["space", "a b@example.test"],
+    ["control character", "a\u0001@example.test"],
+    ["newline", "a@example.test\n"],
+    ["over 254 characters", `${"a".repeat(250)}@example.test`],
+  ])("rejects a Session whose email is %s", async (_label, email) => {
+    const token = sessionToken(email, HOST, NOW + 60, auth.keys.current);
+    const response = asResponse(await run(request({ cookies: { [SESSION]: { value: token } } })));
+    expect(response.statusCode).toBe(401);
+  });
+
+  it("accepts a 254-character email", async () => {
+    const email = `${"a".repeat(241)}@example.test`;
+    expect(email).toHaveLength(254);
+    const token = sessionToken(email, HOST, NOW + 60, auth.keys.current);
+    const forwarded = asRequest(await run(request({ cookies: { [SESSION]: { value: token } } })));
+    expect(forwarded.headers["x-tunnel-user"]?.value).toBe(email);
+  });
+});
+
+describe("public assets", () => {
+  const forwardedAsset = async (uri: string, extra: Partial<EdgeRequest> = {}) =>
+    run(request({ uri, headers: { "sec-fetch-mode": { value: "navigate" } }, ...extra }));
+
+  it("forwards the assets prefix without a Session or a redirect, still scrubbed", async () => {
+    const forwarded = asRequest(
+      await forwardedAsset("/_tunnel/assets/style.css", {
+        headers: {
+          host: { value: HOST },
+          "sec-fetch-mode": { value: "navigate" },
+          "x-tunnel-user": { value: "forged" },
+          "x-forwarded-for": { value: "1.2.3.4" },
+        },
+      }),
+    );
+    expect(forwarded.headers["x-tunnel-host"]).toEqual({ value: HOST });
+    expect(forwarded.headers["x-tunnel-user"]).toBeUndefined();
+    expect(forwarded.headers["x-forwarded-for"]).toBeUndefined();
+  });
+
+  it.each([
+    "/_tunnel/assets",
+    "/_tunnel/assetsX",
+    "/_tunnel/assets/../grant",
+    "/_tunnel/assets/a/../../x",
+    "/_tunnel/assets/%2e%2e/grant",
+    "/_tunnel/assets/%2E%2E%2Fgrant",
+    "/_tunnel/assets/a%2fb",
+    "/_tunnel/Assets/style.css",
+    "/x/_tunnel/assets/style.css",
+    "//_tunnel/assets/style.css",
+    "/_tunnel/assets/a\\b",
+  ])("does not exempt the lookalike %s", async (uri) => {
+    expect(asResponse(await forwardedAsset(uri)).statusCode).toBe(302);
+  });
+});
+
+describe("return_to query", () => {
+  const returnTo = async (querystring: EdgeRequest["querystring"]) => {
+    const response = asResponse(
+      await run(request({ headers: { "sec-fetch-mode": { value: "navigate" } }, querystring })),
+    );
+    return new URL(response.headers.location?.value ?? "").searchParams.get("return_to");
+  };
+
+  it("keeps a valueless parameter valueless", async () => {
+    expect(await returnTo({ debug: { value: "" } })).toBe(`https://${HOST}/?debug`);
+  });
+
+  it("keeps order and duplicates from multiValue", async () => {
+    const result = await returnTo({
+      b: { value: "2", multiValue: [{ value: "2" }, { value: "1" }, { value: "" }] },
+      a: { value: "x" },
+    });
+    expect(result).toBe(`https://${HOST}/?b=2&b=1&b&a=x`);
+  });
+
+  it("passes the runtime's values through unchanged (raw assumption)", async () => {
+    const result = await returnTo({
+      a: { value: "%26" },
+      b: { value: "%23" },
+      c: { value: "%3D" },
+      d: { value: "+" },
+      e: { value: "%20" },
+    });
+    expect(result).toBe(`https://${HOST}/?a=%26&b=%23&c=%3D&d=+&e=%20`);
+  });
+});
+
+describe("runtime syntax", () => {
+  const sources = [viewerRequestSource(TUNNEL_DOMAIN), authViewerRequestSource()];
+
+  it("uses no for...of loop, which cloudfront-js-2.0 may not support", () => {
+    for (const source of sources) {
+      expect(source).not.toMatch(/\bfor\s*\(\s*(const|let|var)\s+[^;)]*\bof\b/);
+    }
+  });
+
+  it("uses no spread, optional chaining, nullish coalescing, class or import statements", () => {
+    for (const source of sources) {
+      expect(source).not.toMatch(/\.\.\.|\?\.|\?\?|\bclass\s|^\s*import\s|\bfor\s+await\b/m);
+    }
+  });
+
+  it("injects the domain literally even when it contains replacement patterns", () => {
+    expect(viewerRequestSource("a$&b.test")).toContain('"a$&b.test"');
   });
 });

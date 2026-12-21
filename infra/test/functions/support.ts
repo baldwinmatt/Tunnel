@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import vm from "node:vm";
-import { viewerRequestSource } from "../../lib/edge-function.ts";
+import { authViewerRequestSource, viewerRequestSource } from "../../lib/edge-function.ts";
 
 export const TUNNEL_DOMAIN = "t.example.test";
 
@@ -43,12 +43,16 @@ function fakeKvs(store: FakeStore) {
         ? Promise.reject(new Error("KeyNotFound"))
         : Promise.resolve(value);
     },
-    exists: (key: string) =>
-      store.failing ? fail() : Promise.resolve(store.values[key] !== undefined),
   };
 }
 
 const nodeRequire = createRequire(import.meta.url);
+
+export function loadAuthHandler(): (event: unknown) => EdgeResult {
+  const sandbox = { result: undefined as unknown };
+  vm.runInNewContext(`${authViewerRequestSource()}\nresult = handler;`, sandbox);
+  return sandbox.result as (event: unknown) => EdgeResult;
+}
 
 export interface Invocation {
   request: EdgeRequest;

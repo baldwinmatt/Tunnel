@@ -26,7 +26,7 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as cr from "aws-cdk-lib/custom-resources";
 import type { Construct } from "constructs";
 import type { DeployConfig } from "./config.ts";
-import { viewerRequestSource } from "./edge-function.ts";
+import { authViewerRequestSource, viewerRequestSource } from "./edge-function.ts";
 import { SigningKeyStore } from "./edge-signing-keys.ts";
 import {
   AUTH_ENTRY,
@@ -109,6 +109,14 @@ export class TunnelStack extends Stack {
       keyValueStore: signingKeys.store,
       comment: "Verifies the Session, overwrites identity headers, redirects to login",
     });
+    const authViewerRequest = new cloudfront.Function(this, "AuthViewerRequest", {
+      code: cloudfront.FunctionCode.fromInline(authViewerRequestSource()),
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      comment: "Strips proxy identity headers and keeps Tunnel-host routes off the login host",
+    });
+    const authFunctionAssociations = [
+      { function: authViewerRequest, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+    ];
     const functionAssociations = [
       { function: viewerRequest, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
     ];
@@ -153,9 +161,14 @@ export class TunnelStack extends Stack {
         ...sharedBehaviorProps(securityHeaders),
         allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+        functionAssociations: authFunctionAssociations,
       },
       additionalBehaviors: {
-        [ASSETS_PATH]: { origin: pagesOrigin, ...sharedBehaviorProps(securityHeaders) },
+        [ASSETS_PATH]: {
+          origin: pagesOrigin,
+          ...sharedBehaviorProps(securityHeaders),
+          functionAssociations: authFunctionAssociations,
+        },
       },
     });
 

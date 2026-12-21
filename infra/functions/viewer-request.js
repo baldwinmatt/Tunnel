@@ -14,18 +14,29 @@ const SESSION_MAC_DOMAIN = "tunnel-session-v1";
 const NONCE_MAC_DOMAIN = "tunnel-nonce-v1";
 const MIN_KEY_BYTES = 32;
 const AUTH_ROUTES = ["/_tunnel/grant", "/_tunnel/logout"];
+// Served from S3 only, so a Visitor without a Session can still load a page's styles.
+const PUBLIC_ASSET_PATH = /^\/_tunnel\/assets\/[A-Za-z0-9._\/-]*$/;
 const SAFE_METHODS = ["GET", "HEAD", "OPTIONS"];
-// The bridge trusts these, so no inbound value may reach an origin.
-const OVERWRITTEN_HEADERS = [
+// The bridge trusts the x-tunnel-* ones. All are removed, never believed.
+const UNTRUSTED_HEADERS = [
   "x-tunnel-host",
   "x-tunnel-user",
   "x-forwarded-host",
   "x-forwarded-proto",
   "x-forwarded-port",
   "x-tunnel-request-id",
+  "forwarded",
+  "x-real-ip",
+  "x-forwarded-server",
+  "x-original-host",
+  "x-forwarded-for",
 ];
 const TOKEN_SEGMENT = /^[A-Za-z0-9_-]+$/;
-const HOST_CHARACTERS = /^[a-z0-9.-]+$/;
+// Same rule as the bridge's NAME_PATTERN: 3 to 32 characters, no edge hyphens.
+const TUNNEL_NAME = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
+const EMAIL = /^[\x21-\x7e]+$/;
+const MAX_EMAIL_LENGTH = 254;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function jsonReply(statusCode, statusDescription, error) {
   return {
@@ -62,31 +73,43 @@ function constantTimeEquals(left, right) {
   return difference === 0;
 }
 
+// Canonical base64 only: alphabet, padding and round trip all have to agree.
 function decodeKey(encoded) {
   const key = Buffer.from(encoded, "base64");
-  if (key.length < MIN_KEY_BYTES) throw new Error("signing key too short");
+  const canonical =
+    BASE64.test(encoded) && encoded.length % 4 === 0 && key.toString("base64") === encoded;
+  if (!canonical || key.length < MIN_KEY_BYTES) throw new Error("unusable signing key");
   return key;
 }
 
-// Current first. `previous` is absent until the first rotation.
-async function signingKeys() {
-  const store = cf.kvs();
-  const keys = [decodeKey(await store.get("current"))];
-  if (await store.exists("previous")) keys.push(decodeKey(await store.get("previous")));
-  return keys;
+async function currentKey() {
+  return decodeKey(await cf.kvs().get("current"));
+}
+
+// Both slots are seeded at creation, so an unusable `previous` is an anomaly:
+// it is treated as absent and only costs Sessions signed before the last rotation.
+async function previousKey() {
+  try {
+    return decodeKey(await cf.kvs().get("previous"));
+  } catch (err) {
+    return null;
+  }
 }
 
 function viewerHost(headers) {
   if (!headers.host) return null;
   const host = headers.host.value.toLowerCase().replace(/:\d+$/, "");
-  const inTunnelDomain = host === TUNNEL_DOMAIN || host.endsWith("." + TUNNEL_DOMAIN);
-  return inTunnelDomain && HOST_CHARACTERS.test(host) ? host : null;
+  if (host === TUNNEL_DOMAIN) return host;
+  const suffix = "." + TUNNEL_DOMAIN;
+  if (!host.endsWith(suffix)) return null;
+  const name = host.slice(0, host.length - suffix.length);
+  return TUNNEL_NAME.test(name) && name.indexOf("xn--") !== 0 ? host : null;
 }
 
-function removeOverwrittenHeaders(headers) {
-  for (const name of Object.keys(headers)) {
-    if (OVERWRITTEN_HEADERS.includes(name.toLowerCase())) delete headers[name];
-  }
+function removeUntrustedHeaders(headers) {
+  Object.keys(headers).forEach(function (name) {
+    if (UNTRUSTED_HEADERS.indexOf(name.toLowerCase()) !== -1) delete headers[name];
+  });
 }
 
 function sessionClaims(payload) {
@@ -100,7 +123,8 @@ function sessionClaims(payload) {
   if (Object.keys(claims).sort().join() !== "e,h,x") return null;
   const wellTyped =
     typeof claims.e === "string" &&
-    claims.e.length > 0 &&
+    claims.e.length <= MAX_EMAIL_LENGTH &&
+    EMAIL.test(claims.e) &&
     claims.e === claims.e.toLowerCase() &&
     typeof claims.h === "string" &&
     Number.isInteger(claims.x);
@@ -120,9 +144,10 @@ async function verifiedEmail(cookies, host) {
   if (!wellFormed) return null;
 
   const signed = SESSION_MAC_DOMAIN + "\n" + parts[1];
-  let authentic = false;
-  for (const key of await signingKeys()) {
-    authentic = constantTimeEquals(macOf(key, signed), parts[2]) || authentic;
+  let authentic = constantTimeEquals(macOf(await currentKey(), signed), parts[2]);
+  if (!authentic) {
+    const previous = await previousKey();
+    authentic = previous !== null && constantTimeEquals(macOf(previous, signed), parts[2]);
   }
   if (!authentic) return null;
 
@@ -141,13 +166,28 @@ function isNavigation(headers) {
   );
 }
 
+// HITL: whether the runtime hands over query values raw or URL-decoded is
+// undocumented. Raw is assumed; if the first-deploy check shows decoded values,
+// this is the only place to change (to encodeURIComponent).
+function queryComponent(text) {
+  return text;
+}
+
 function queryOf(querystring) {
   const pairs = [];
-  for (const name of Object.keys(querystring)) {
+  Object.keys(querystring).forEach(function (name) {
     const entry = querystring[name];
-    const values = entry.multiValue ? entry.multiValue.map((item) => item.value) : [entry.value];
-    for (const value of values) pairs.push(name + "=" + value);
-  }
+    const values = entry.multiValue
+      ? entry.multiValue.map(function (item) {
+          return item.value;
+        })
+      : [entry.value];
+    values.forEach(function (value) {
+      pairs.push(
+        value === "" ? queryComponent(name) : queryComponent(name) + "=" + queryComponent(value),
+      );
+    });
+  });
   return pairs.length > 0 ? "?" + pairs.join("&") : "";
 }
 
@@ -156,8 +196,7 @@ function queryOf(querystring) {
 // the key and never repeated.
 async function loginRedirect(event, host) {
   const requestId = event.context.requestId;
-  const keys = await signingKeys();
-  const nonce = macOf(keys[0], NONCE_MAC_DOMAIN + "\n" + requestId);
+  const nonce = macOf(await currentKey(), NONCE_MAC_DOMAIN + "\n" + requestId);
   const nonceHash = toBase64Url(crypto.createHash("sha256").update(nonce).digest("base64"));
   const request = event.request;
   const returnTo = "https://" + host + request.uri + queryOf(request.querystring);
@@ -181,7 +220,7 @@ async function loginRedirect(event, host) {
 }
 
 function isCrossOrigin(request, host) {
-  if (SAFE_METHODS.includes(request.method)) return false;
+  if (SAFE_METHODS.indexOf(request.method) !== -1) return false;
   const site = request.headers["sec-fetch-site"];
   if (site !== undefined && (site.value === "cross-site" || site.value === "same-site")) {
     return true;
@@ -192,12 +231,15 @@ function isCrossOrigin(request, host) {
 
 async function route(event) {
   const request = event.request;
-  removeOverwrittenHeaders(request.headers);
+  removeUntrustedHeaders(request.headers);
   const host = viewerHost(request.headers);
   if (!host) return jsonReply(400, "Bad Request", "bad_request");
   request.headers["x-tunnel-host"] = { value: host };
 
-  if (AUTH_ROUTES.includes(request.uri)) return request;
+  const skipsSession =
+    AUTH_ROUTES.indexOf(request.uri) !== -1 ||
+    (PUBLIC_ASSET_PATH.test(request.uri) && request.uri.indexOf("..") === -1);
+  if (skipsSession) return request;
 
   const email = await verifiedEmail(request.cookies, host);
   if (!email) {
@@ -209,6 +251,7 @@ async function route(event) {
 
   delete request.cookies[SESSION_COOKIE];
   delete request.cookies[NONCE_COOKIE];
+  delete request.headers.cookie;
   request.headers["x-tunnel-user"] = { value: email };
   return request;
 }

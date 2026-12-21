@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  handler,
+  createHandler,
   seedSigningKeys,
   type KeyValueStoreClient,
 } from "../../functions/kvs-seed/handler.ts";
@@ -73,13 +73,32 @@ describe("seedSigningKeys", () => {
 });
 
 describe("handler", () => {
-  const event = (RequestType: "Update" | "Delete") =>
-    ({ RequestType, ResourceProperties: { KvsArn: STORE_ARN } }) as Parameters<typeof handler>[0];
+  const event = (RequestType: "Create" | "Update" | "Delete") => ({
+    RequestType,
+    ResourceProperties: { KvsArn: STORE_ARN },
+  });
 
-  it("keeps one physical id and touches nothing on Update and Delete", async () => {
-    // A real client would fail without credentials, so a call here would reject.
-    for (const type of ["Update", "Delete"] as const) {
-      await expect(handler(event(type))).resolves.toEqual({ PhysicalResourceId: "SigningKeys" });
+  it("seeds an empty store on Create and on Update", async () => {
+    for (const type of ["Create", "Update"] as const) {
+      const { client, calls } = fakeClient();
+      await expect(createHandler(client)(event(type))).resolves.toEqual({
+        PhysicalResourceId: "SigningKeys",
+      });
+      expect(puts(calls).map((call) => call.input.Key)).toEqual(["current", "previous"]);
     }
+  });
+
+  it("changes nothing on Update when both keys exist", async () => {
+    const { client, calls } = fakeClient(["current", "previous"]);
+    await createHandler(client)(event("Update"));
+    expect(puts(calls)).toEqual([]);
+  });
+
+  it("touches nothing on Delete", async () => {
+    const { client, calls } = fakeClient();
+    await expect(createHandler(client)(event("Delete"))).resolves.toEqual({
+      PhysicalResourceId: "SigningKeys",
+    });
+    expect(calls).toEqual([]);
   });
 });
