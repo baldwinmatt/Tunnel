@@ -29,7 +29,7 @@ Payload keys in order: `e` (email), `h` (exact Tunnel host), `n` (nonce hash, se
 
 ## Nonce
 
-- Cookie `__Host-tunnel-nonce`: 32 random bytes, base64url, `Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=300`, no `Domain`. Set by the Function on a browser navigation without a valid Session and cleared by the grant route.
+- Cookie `__Host-tunnel-nonce`: a 43-character base64url string the Visitor cannot predict, `Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=300`, no `Domain`. Set by the Function on a browser navigation without a valid Session and cleared by the grant route. cloudfront-js 2.0 has no random source, so the Function derives it as base64url(HMAC-SHA256(current key, `tunnel-nonce-v1\n` + request id)); the Auth Lambda treats the value as opaque.
 - Nonce hash `n` = base64url (no padding) of SHA-256 over the cookie value's ASCII bytes.
 - A second tab overwrites the first tab's nonce; the first tab's login then fails at the grant route and lands on the generic page (open question 8, accepted for v1).
 

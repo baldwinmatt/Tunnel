@@ -158,7 +158,7 @@ Memory 128 to 256 MB is expected to suffice (prototype peak 115 MB). Reserved co
 
 **Grant flow.** Every Tunnel host has its own Session.
 1. An unauthenticated navigation gets a nonce cookie and a redirect to the login host (section 3.2).
-2. After the Allow-list check the login host redirects back to `/_tunnel/grant` on the Tunnel host with an HMAC-signed Grant: email, exact host, nonce hash, `exp` 60 s, `jti`.
+2. After the Allow-list check the login host redirects back to `/_tunnel/grant` on the Tunnel host with an HMAC-signed Grant: email, exact host, nonce hash, `exp` 60 s, `jti`, and the login session's expiry.
 3. `/_tunnel/grant` (GET only) is routed to the Auth Lambda. It verifies the HMAC, `exp`, that the host equals the request host, and that the nonce cookie matches the nonce hash. It consumes the `jti` with a conditional DynamoDB write (TTL 2 min), clears the nonce cookie, sets the Session cookie and redirects to the original path. The nonce prevents login CSRF.
 4. `return_to` must be one DNS label under `t.<parent-domain>`, valid by the name rules and not reserved. It need not be claimed, so the redirect does not reveal which Names exist. Its path and query must start with a single `/` (not `//` or `/\`). Anything else lands on the generic page.
 
