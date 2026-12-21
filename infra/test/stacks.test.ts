@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import { beforeAll, describe, expect, it } from "vitest";
 import { TunnelApp } from "../lib/app.ts";
@@ -159,6 +159,34 @@ describe("stack skeleton", () => {
       const actions = dynamo.flatMap(actionsOf).sort();
       expect(actions).toEqual(["dynamodb:BatchGetItem", "dynamodb:GetItem"]);
       expect(JSON.stringify(tunnel.toJSON())).not.toMatch(/dynamodb:(Scan|Query|PutItem|\*)/);
+    });
+
+    it("passes OWNER_EMAIL to the bridge", () => {
+      tunnel.hasResourceProperties("AWS::Lambda::Function", {
+        Environment: { Variables: Match.objectLike({ OWNER_EMAIL: "owner@example.test" }) },
+      });
+    });
+
+    it("generates a `current` secret of at least 32 characters", () => {
+      const secret = Object.values(tunnel.findResources("AWS::SecretsManager::Secret"))[0];
+      expect(secret?.Properties.GenerateSecretString.PasswordLength).toBeGreaterThanOrEqual(32);
+    });
+
+    it("lets the bridge read the ingress secret value", () => {
+      expect(bridgeStatements().flatMap(actionsOf)).toContain("secretsmanager:GetSecretValue");
+    });
+
+    it("ships every page object the bridge reads, at the bucket root", () => {
+      for (const name of [
+        "nothing-serving.html",
+        "no-access.html",
+        "busy.html",
+        "timeout.html",
+        "update-cli.html",
+        "error.html",
+      ]) {
+        expect(existsSync(new URL(`../../pages/${name}`, import.meta.url))).toBe(true);
+      }
     });
 
     it("gives the bridge s3:GetObject only on the pages bucket", () => {

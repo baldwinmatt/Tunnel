@@ -265,6 +265,7 @@ export class TunnelStack extends Stack {
         PAGES_BUCKET: deps.pagesBucket.bucketName,
         INGRESS_SECRET_ARN: deps.ingressSecret.secretArn,
         INGRESS_HEADER,
+        OWNER_EMAIL: deps.config.ownerEmail,
         IOT_ENDPOINT: deps.iotEndpoint,
       },
     };
