@@ -47,7 +47,7 @@ function sessionToken(email: string, host: string, expiry: number, key: string):
 
 const validToken = () => sessionToken("visitor@example.test", HOST, NOW + 600, auth.keys.current);
 
-const withSession = (overrides: Partial<EdgeRequest> = {}) =>
+const withSession = (overrides: Parameters<typeof request>[0] = {}) =>
   request({ cookies: { [SESSION]: { value: validToken() } }, ...overrides });
 
 const run = (req: EdgeRequest, store: FakeStore = keyStore()) =>
@@ -319,7 +319,11 @@ describe("cross-origin check", () => {
   );
 
   it("accepts same-origin, none, and requests with neither header", async () => {
-    for (const headers of [{ "sec-fetch-site": "same-origin" }, { "sec-fetch-site": "none" }, {}]) {
+    for (const headers of [
+      { "sec-fetch-site": "same-origin" },
+      { "sec-fetch-site": "none" },
+      {} as Record<string, string>,
+    ]) {
       expect(asRequest(await state("POST", headers)).headers["x-tunnel-user"]).toBeDefined();
     }
   });
@@ -338,7 +342,7 @@ describe("cross-origin check", () => {
 
   it("checks the Session before the origin", async () => {
     const response = asResponse(
-      await run(request({ method: "POST", headers: { origin: "https://evil.test" } })),
+      await run(request({ method: "POST", headers: { origin: { value: "https://evil.test" } } })),
     );
     expect(response.statusCode).toBe(401);
   });
