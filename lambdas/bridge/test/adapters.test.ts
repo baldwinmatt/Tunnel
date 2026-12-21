@@ -248,6 +248,37 @@ describe("MQTT transport", () => {
     expect(onClosed).toHaveBeenCalledTimes(1);
   });
 
+  it("handles client errors without throwing and recovers through close", async () => {
+    const { client, handlers } = stubClient();
+    const onClosed = vi.fn();
+    const transport = await createMqttTransport({
+      endpoint: "iot.example.test",
+      region: "r-1",
+      credentials,
+      clientId: "br_abc",
+      onClosed,
+      now,
+      connect: vi.fn().mockResolvedValue(client),
+    });
+    const listener = { onMessage: vi.fn(), onLost: vi.fn() };
+    await transport.subscribe("t/v1/demo/s/aa", listener);
+
+    const logged = vi.spyOn(console, "log");
+    const warned = vi.spyOn(console, "error");
+    expect(() =>
+      (handlers.error as (error: Error) => void)(
+        new Error("wss://iot.example.test/mqtt?X-Amz-Signature=abc"),
+      ),
+    ).not.toThrow();
+    expect(logged).not.toHaveBeenCalled();
+    expect(warned).not.toHaveBeenCalled();
+    expect(listener.onLost).not.toHaveBeenCalled();
+
+    (handlers.close as () => void)();
+    expect(listener.onLost).toHaveBeenCalledTimes(1);
+    expect(onClosed).toHaveBeenCalledTimes(1);
+  });
+
   it("forgets a subscription whose SUBACK failed", async () => {
     const { client, handlers, mocks } = stubClient();
     mocks.subscribeAsync.mockRejectedValue(new Error("denied"));

@@ -18,6 +18,7 @@ import {
   MIN_PUBLISH_INTERVAL_MS,
   PACING_BYTES_PER_SEC,
   PING_INTERVAL_MS,
+  RECEIVE_BUFFER_FRAMES,
   REQUEST_BODY_DEADLINE_MS,
   RESPONSE_HEAD_DEADLINE_MS,
   SEND_WINDOW,
@@ -50,6 +51,7 @@ export type CloseReason =
   | "declared_too_large"
   | "size_limit"
   | "slow_viewer"
+  | "inbox_overflow"
   | "viewer_closed"
   | "cli_cancel"
   | "cli_error"
@@ -86,13 +88,19 @@ interface ContentItem {
   payload: Uint8Array;
 }
 
-const CLI_ERROR_RESPONSES: Record<string, PageResponse> = {
-  busy: RESPONSES.busy,
-  too_large: RESPONSES.tooLarge,
-  bad_head: RESPONSES.badRequest,
-  timeout: RESPONSES.timeout,
-  internal: RESPONSES.badGateway,
-};
+const CLI_ERROR_RESPONSES: ReadonlyMap<string, PageResponse> = new Map<string, PageResponse>([
+  ["busy", RESPONSES.busy],
+  ["too_large", RESPONSES.tooLarge],
+  ["bad_head", RESPONSES.badRequest],
+  ["timeout", RESPONSES.timeout],
+  ["internal", RESPONSES.badGateway],
+]);
+
+/** Frames the sequencer may hold plus the CLI's window: more than this undrained means it ignores ACKs. */
+const MAX_UNDRAINED_FRAMES = RECEIVE_BUFFER_FRAMES + SEND_WINDOW;
+
+/** Status codes below this are interim responses, which a Function URL response cannot carry. */
+const MIN_FINAL_STATUS = 200;
 
 /**
  * One Visitor request's conversation with the CLI. Ends exactly once, through `finish`; every path that
@@ -147,6 +155,7 @@ export class BridgeStream {
     if (!this.finished) this.begin();
     await this.settled;
     this.timers.stopAll();
+    // Best effort: the subscription dies with the connection, and the stream id is never reused.
     await this.unsubscribe?.().catch(() => undefined);
     return this.outcome;
   }
@@ -190,6 +199,7 @@ export class BridgeStream {
 
   private schedulePing(): void {
     this.timers.start("ping", PING_INTERVAL_MS, () => {
+      // A lost PING only risks the CLI's lease; the next one is 15 s away and the lease is 45 s.
       void this.publishControl(FrameType.PING).catch(() => undefined);
       this.schedulePing();
     });
@@ -248,7 +258,7 @@ export class BridgeStream {
       void this.finish("bad_frame", RESPONSES.badGateway);
       return;
     }
-    const response = CLI_ERROR_RESPONSES[code] ?? RESPONSES.badGateway;
+    const response = CLI_ERROR_RESPONSES.get(code) ?? RESPONSES.badGateway;
     void this.finish("cli_error", response, { notifyCli: false });
   }
 
@@ -259,6 +269,10 @@ export class BridgeStream {
       if (arrival.kind === "duplicate") this.outcome.duplicatesDropped += 1;
       if (arrival.kind === "delivered") {
         this.inbox.push(...arrival.items);
+        if (this.inbox.length > MAX_UNDRAINED_FRAMES) {
+          void this.finish("inbox_overflow", RESPONSES.badGateway);
+          return;
+        }
         void this.drainInbox();
       }
     } catch (error) {
@@ -326,6 +340,10 @@ export class BridgeStream {
       await this.finish("bad_head", RESPONSES.badGateway);
       return;
     }
+    if (head.status < MIN_FINAL_STATUS) {
+      await this.finish("bad_head", RESPONSES.badGateway);
+      return;
+    }
     const length = declaredLength(head);
     if (length !== undefined && length > MAX_RESPONSE_BYTES) {
       await this.finish("declared_too_large", RESPONSES.badGateway);
@@ -343,6 +361,8 @@ export class BridgeStream {
       await this.finish("size_limit", RESPONSES.badGateway);
       return;
     }
+    // The CLI is legitimately quiet while the bridge withholds ACKs for a viewer that is still draining.
+    this.timers.stop("silence");
     this.timers.start(
       "write",
       SLOW_VIEWER_TIMEOUT_MS,
@@ -356,6 +376,7 @@ export class BridgeStream {
     }
     this.timers.stop("write");
     if (this.finished) return;
+    this.startSilenceTimer();
     this.responseBytes += item.payload.length;
     this.outcome.bytes = this.responseBytes;
     await this.countDrained(item.seq);
@@ -432,19 +453,25 @@ export class BridgeStream {
     this.outcome.closeReason = reason;
 
     const { sink, pages } = this.params;
-    if (options.clean && this.committed) {
-      sink.end();
-    } else if (this.committed) {
-      sink.destroy();
-    } else {
-      this.outcome.status = failurePage.status;
-      await respondWithPage(sink, pages, failurePage, this.params.requestId).catch(() => {
+    try {
+      if (options.clean && this.committed) {
+        sink.end();
+      } else if (this.committed) {
         sink.destroy();
-      });
+      } else {
+        this.outcome.status = failurePage.status;
+        await respondWithPage(sink, pages, failurePage, this.params.requestId);
+      }
+    } catch {
+      // The Visitor's connection is already unusable; destroying it is all that is left to do for them.
+      sink.destroy();
     }
 
     const completedByCli = reason === "complete" || options.notifyCli === false;
-    if (!completedByCli) await this.publishControl(FrameType.CANCEL).catch(() => undefined);
+    if (!completedByCli) {
+      // Best effort: if CANCEL is lost, the CLI's 45 s lease on our ACKs and PINGs ends the request anyway.
+      await this.publishControl(FrameType.CANCEL).catch(() => undefined);
+    }
     this.settle();
   }
 }

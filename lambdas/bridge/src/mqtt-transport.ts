@@ -9,6 +9,7 @@ import type { BridgeTransport, MessageListener } from "./ports.ts";
 export interface MqttClientLike {
   on(event: "message", handler: (topic: string, payload: Uint8Array) => void): unknown;
   on(event: "close", handler: () => void): unknown;
+  on(event: "error", handler: (error: Error) => void): unknown;
   publishAsync(topic: string, message: Buffer, options: { qos: 1 }): Promise<unknown>;
   subscribeAsync(topic: string, options: { qos: 1 }): Promise<unknown>;
   unsubscribeAsync(topic: string): Promise<unknown>;
@@ -81,6 +82,9 @@ export async function createMqttTransport(options: MqttTransportOptions): Promis
   });
 
   const listeners = new Map<string, MessageListener>();
+  // An unhandled `error` event would crash the execution environment. The failure also ends in `close`,
+  // which is where recovery happens; the error itself can carry the presigned URL, so it is not logged.
+  client.on("error", () => undefined);
   client.on("message", (topic, payload) => listeners.get(topic)?.onMessage(payload));
   client.on("close", () => {
     const lost = [...listeners.values()];

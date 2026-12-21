@@ -37,11 +37,17 @@ export async function handleVisitorRequest(
   const tunnelName = tunnelNameFromHost(tunnelHost);
   const visitor = event.headers["x-tunnel-user"]?.toLowerCase();
 
+  const tracked = trackStart(sink);
   let outcome: StreamOutcome;
   try {
-    outcome = await serve(event, sink, deps, { requestId, tunnelName, tunnelHost, visitor });
+    outcome = await serve(event, tracked.sink, deps, {
+      requestId,
+      tunnelName,
+      tunnelHost,
+      visitor,
+    });
   } catch {
-    outcome = await answerWithPage(sink, deps, RESPONSES.badGateway, requestId, "internal_error");
+    outcome = await recoverFromFailure(tracked, deps, requestId);
   }
 
   deps.log({
@@ -173,4 +179,46 @@ async function answerWithPage(
     duplicatesDropped: 0,
     closeReason,
   };
+}
+
+/** Remembers whether the response was started, since a second `start` is an error in the Lambda runtime. */
+function trackStart(sink: ResponseSink): { sink: ResponseSink; started: () => boolean } {
+  let started = false;
+  const wrapped: ResponseSink = {
+    start: (head) => {
+      started = true;
+      sink.start(head);
+    },
+    write: (chunk) => sink.write(chunk),
+    end: () => sink.end(),
+    destroy: () => sink.destroy(),
+    onClose: (listener) => sink.onClose(listener),
+  };
+  return { sink: wrapped, started: () => started };
+}
+
+/** The last resort: answer with the error page if nothing was sent yet, otherwise abort; always report. */
+async function recoverFromFailure(
+  tracked: { sink: ResponseSink; started: () => boolean },
+  deps: BridgeDeps,
+  requestId: string,
+): Promise<StreamOutcome> {
+  const outcome: StreamOutcome = {
+    status: 0,
+    bytes: 0,
+    framesLost: 0,
+    duplicatesDropped: 0,
+    closeReason: "internal_error",
+  };
+  if (!tracked.started()) {
+    try {
+      await respondWithPage(tracked.sink, deps.pages, RESPONSES.badGateway, requestId);
+      outcome.status = RESPONSES.badGateway.status;
+      return outcome;
+    } catch {
+      // Fall through to aborting the response.
+    }
+  }
+  tracked.sink.destroy();
+  return outcome;
 }
