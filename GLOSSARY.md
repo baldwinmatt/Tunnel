@@ -25,3 +25,5 @@
 **Tunnel domain**: The dedicated domain beneath which every Name and the sign-in page live. A Session is never shared between hosts within it.
 
 **Grant**: A one-time, short-lived pass issued at sign-in that lets a Visitor start a Session on one specific Tunnel.
+
+**Takeover**: The Owner deliberately starts serving a Name that another CLI is already serving, displacing it. The displaced CLI stops and says why.
