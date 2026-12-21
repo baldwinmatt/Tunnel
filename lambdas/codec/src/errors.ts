@@ -9,3 +9,11 @@ export class CodecError extends Error {
     this.name = "CodecError";
   }
 }
+
+export function badHead(message: string): CodecError {
+  return new CodecError("bad_head", message);
+}
+
+export function isU32(value: number): boolean {
+  return Number.isInteger(value) && value >= 0 && value <= 0xffff_ffff;
+}

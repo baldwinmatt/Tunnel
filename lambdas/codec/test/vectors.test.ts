@@ -1,15 +1,23 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
+  FrameType,
+  decodeAck,
   decodeErrorPayload,
   decodeFrame,
   decodeRequestHead,
   decodeResponseHead,
+  encodeAck,
   encodeErrorPayload,
   encodeFrame,
   encodeRequestHead,
   encodeResponseHead,
+  receiveFrame,
   type Direction,
+  type ErrorPayload,
+  type RequestHead,
+  type ResponseHead,
+  type Role,
 } from "../src/index.ts";
 
 interface FrameVector {
@@ -23,15 +31,13 @@ interface FrameVector {
   header_hex?: string;
   payload_repeat?: { byte_hex: string; count: number };
   decode_only?: boolean;
+  expect_error?: string;
 }
 
-interface HeadVector {
-  name: string;
-  kind: "request" | "response" | "error";
-  value: any;
-  cbor_hex: string;
-  decode_only?: boolean;
-}
+type HeadVector =
+  | { name: string; kind: "request"; value: RequestHead; cbor_hex: string; decode_only?: boolean }
+  | { name: string; kind: "response"; value: ResponseHead; cbor_hex: string; decode_only?: boolean }
+  | { name: string; kind: "error"; value: ErrorPayload; cbor_hex: string; decode_only?: boolean };
 
 const load = <T>(file: string): T[] =>
   JSON.parse(readFileSync(new URL(`../../../spec/vectors/${file}`, import.meta.url), "utf8"));
@@ -51,10 +57,17 @@ function expectedFrame(vector: FrameVector): { payload: Uint8Array; bytes: Uint8
   return { payload: hex(vector.payload_hex!), bytes: hex(vector.bytes_hex!) };
 }
 
+const frameVectors = load<FrameVector>("frames.json");
+const acceptedVectors = frameVectors.filter((vector) => !vector.expect_error);
+
 describe("frame vectors", () => {
-  for (const vector of load<FrameVector>("frames.json")) {
+  for (const vector of frameVectors) {
     it(vector.name, () => {
       const { payload, bytes } = expectedFrame(vector);
+      if (vector.expect_error) {
+        expect(() => decodeFrame(bytes)).toThrowError(expect.objectContaining({ code: vector.expect_error }));
+        return;
+      }
       const frame = decodeFrame(bytes);
       expect(frame.type).toBe(vector.type);
       expect(frame.direction).toBe(vector.direction);
@@ -67,32 +80,78 @@ describe("frame vectors", () => {
   }
 });
 
+describe("frame vectors through receiveFrame", () => {
+  const roles: Role[] = ["bridge", "cli"];
+  const ownDirection: Record<Role, Direction> = { bridge: "to_cli", cli: "to_bridge" };
+  const knownTypes: number[] = Object.values(FrameType);
+
+  for (const vector of acceptedVectors) {
+    for (const role of roles) {
+      it(`${vector.name} as ${role}`, () => {
+        const { bytes } = expectedFrame(vector);
+        const received = receiveFrame(bytes, role);
+        const dropped = vector.direction === ownDirection[role] || !knownTypes.includes(vector.type);
+        expect(received === undefined).toBe(dropped);
+        if (received) expect(received.seq).toBe(vector.seq);
+      });
+    }
+  }
+});
+
+describe("ACK and ERROR frame payloads", () => {
+  for (const vector of acceptedVectors.filter((candidate) => candidate.type === FrameType.ACK)) {
+    it(`${vector.name} decodes and re-encodes as a u32`, () => {
+      const { payload } = expectedFrame(vector);
+      expect(Buffer.from(encodeAck(decodeAck(payload))).equals(payload)).toBe(true);
+    });
+  }
+
+  for (const vector of acceptedVectors.filter((candidate) => candidate.type === FrameType.ERROR)) {
+    it(`${vector.name} decodes and re-encodes as an error payload`, () => {
+      const { payload } = expectedFrame(vector);
+      expect(Buffer.from(encodeErrorPayload(decodeErrorPayload(payload))).equals(payload)).toBe(true);
+    });
+  }
+});
+
 describe("head vectors", () => {
   for (const vector of load<HeadVector>("heads.json")) {
     it(vector.name, () => {
       const cbor = hex(vector.cbor_hex);
-      const decode = {
-        request: decodeRequestHead,
-        response: decodeResponseHead,
-        error: decodeErrorPayload,
-      }[vector.kind];
-      const decoded = decode(cbor);
+      const decoded = decodeHead(vector, cbor);
       if (vector.decode_only) {
         expect(decoded).toMatchObject(pickKnownKeys(vector));
         return;
       }
       expect(decoded).toEqual(vector.value);
-      const encode = {
-        request: encodeRequestHead,
-        response: encodeResponseHead,
-        error: encodeErrorPayload,
-      }[vector.kind] as (value: unknown) => Uint8Array;
-      expect(toHex(encode(vector.value))).toBe(vector.cbor_hex);
+      expect(toHex(encodeHead(vector))).toBe(vector.cbor_hex);
     });
   }
 });
 
-const knownKeys = {
+function decodeHead(vector: HeadVector, cbor: Uint8Array) {
+  switch (vector.kind) {
+    case "request":
+      return decodeRequestHead(cbor);
+    case "response":
+      return decodeResponseHead(cbor);
+    case "error":
+      return decodeErrorPayload(cbor);
+  }
+}
+
+function encodeHead(vector: HeadVector): Uint8Array {
+  switch (vector.kind) {
+    case "request":
+      return encodeRequestHead(vector.value);
+    case "response":
+      return encodeResponseHead(vector.value);
+    case "error":
+      return encodeErrorPayload(vector.value);
+  }
+}
+
+const knownKeys: Record<HeadVector["kind"], string[]> = {
   request: ["method", "path", "query", "headers"],
   response: ["status", "headers"],
   error: ["code", "message"],

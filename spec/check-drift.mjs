@@ -31,9 +31,12 @@ function load(file) {
   return parsed;
 }
 
+const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
 function checkUniqueNames(file, vectors) {
   const seen = new Set();
   for (const vector of vectors) {
+    if (!isObject(vector)) continue;
     if (typeof vector.name !== "string" || vector.name === "") fail(file, "(unnamed)", "name must be a non-empty string");
     else if (seen.has(vector.name)) fail(file, vector.name, "duplicate name");
     seen.add(vector.name);
@@ -46,14 +49,23 @@ function checkFrames(frames) {
   const covered = new Set();
   const seqs = new Set();
   let sawEmpty = false;
-  let sawMax = false;
+  let sawLarge = false;
+  let sawExactCap = false;
+  let sawRejection = false;
 
   for (const frame of frames) {
+    if (!isObject(frame)) {
+      fail(file, "(entry)", "must be an object");
+      continue;
+    }
     const { name } = frame;
+    const problemsBefore = problems.length;
     if (!Number.isInteger(frame.type) || frame.type < 0 || frame.type > 255) fail(file, name, "type must be a byte");
     if (!DIRECTIONS.includes(frame.direction)) fail(file, name, `direction must be one of ${DIRECTIONS}`);
     if (!isHex(frame.stream_id_hex) || frame.stream_id_hex.length !== 16) fail(file, name, "stream_id_hex must be 8 bytes of lowercase hex");
     if (!isU32(frame.seq)) fail(file, name, "seq must be a u32");
+    if (frame.expect_error !== undefined && frame.expect_error !== "too_large") fail(file, name, 'expect_error must be "too_large"');
+    if (problems.length > problemsBefore) continue;
 
     let payloadLength;
     let bytesHead;
@@ -64,7 +76,10 @@ function checkFrames(frames) {
         fail(file, name, "payload_repeat needs a one-byte byte_hex and a count");
         continue;
       }
-      if (!isHex(frame.header_hex) || frame.header_hex.length !== HEADER_BYTES * 2) fail(file, name, "header_hex must be the 14 header bytes");
+      if (!isHex(frame.header_hex) || frame.header_hex.length !== HEADER_BYTES * 2) {
+        fail(file, name, "header_hex must be the 14 header bytes");
+        continue;
+      }
       if ("payload_hex" in frame || "bytes_hex" in frame) fail(file, name, "repeat entries carry header_hex, not payload_hex or bytes_hex");
       payloadLength = count;
       bytesHead = frame.header_hex;
@@ -78,7 +93,11 @@ function checkFrames(frames) {
       bytesHead = frame.bytes_hex.slice(0, HEADER_BYTES * 2);
       if (frame.bytes_hex.slice(HEADER_BYTES * 2) !== payloadHex) fail(file, name, "bytes_hex does not end with payload_hex");
     }
-    if (payloadLength > MAX_PAYLOAD_BYTES) fail(file, name, "payload exceeds the 100 KB cap");
+    if (frame.expect_error) {
+      if (!frame.payload_repeat || payloadLength <= MAX_PAYLOAD_BYTES) fail(file, name, "an expect_error vector must be a payload_repeat entry over the 102400 byte cap");
+    } else if (payloadLength > MAX_PAYLOAD_BYTES) {
+      fail(file, name, "payload exceeds the 102400 byte cap without expect_error");
+    }
 
     const expectedType = frame.type.toString(16).padStart(2, "0");
     if (bytesHead.slice(0, 2) !== expectedType) fail(file, name, "type byte disagrees with bytes");
@@ -88,10 +107,15 @@ function checkFrames(frames) {
     if (bytesHead.slice(4, 20) !== frame.stream_id_hex) fail(file, name, "stream id disagrees with bytes");
     if (parseInt(bytesHead.slice(20, 28), 16) !== frame.seq) fail(file, name, "seq disagrees with bytes");
 
+    if (frame.expect_error) {
+      sawRejection = true;
+      continue;
+    }
     covered.add(`${frame.type}/${frame.direction}`);
     seqs.add(frame.seq);
     if (payloadLength === 0) sawEmpty = true;
-    if (payloadLength >= 100_000) sawMax = true;
+    if (payloadLength >= 100_000) sawLarge = true;
+    if (payloadLength === MAX_PAYLOAD_BYTES) sawExactCap = true;
   }
 
   for (const type of FRAME_TYPES) {
@@ -103,7 +127,9 @@ function checkFrames(frames) {
     if (!seqs.has(seq)) fail(file, "(coverage)", `no vector with seq ${seq}`);
   }
   if (!sawEmpty) fail(file, "(coverage)", "no empty-payload vector");
-  if (!sawMax) fail(file, "(coverage)", "no vector with a payload of about 100 KB");
+  if (!sawLarge) fail(file, "(coverage)", "no vector with a payload of about 100 KB");
+  if (!sawExactCap) fail(file, "(coverage)", "no vector with a payload of exactly 102400 bytes");
+  if (!sawRejection) fail(file, "(coverage)", "no expect_error vector over the payload cap");
   if (!frames.some((frame) => frame.decode_only)) fail(file, "(coverage)", "no decode-only vector (reserved flag bits)");
   if (!frames.some((frame) => !FRAME_TYPES.includes(frame.type))) fail(file, "(coverage)", "no unknown-type vector");
 }
@@ -136,7 +162,7 @@ function readCbor(bytes) {
     const value = argument(additional);
     if (major === 0) return value;
     if (major === 1) return -1 - value;
-    if (major === 3) return new TextDecoder("utf-8", { fatal: true }).decode(take(value));
+    if (major === 3) return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(take(value));
     if (major === 4) return Array.from({ length: value }, item);
     if (major === 5) {
       const map = {};
@@ -176,12 +202,19 @@ const REQUIRED_KEYS = {
   error: ["code"],
 };
 
+const isHeaderPairs = (value) =>
+  Array.isArray(value) && value.every((pair) => Array.isArray(pair) && pair.length === 2 && pair.every((text) => typeof text === "string"));
+
 function checkHeads(heads) {
   const file = "heads.json";
   checkUniqueNames(file, heads);
   const features = new Set();
 
   for (const head of heads) {
+    if (!isObject(head)) {
+      fail(file, "(entry)", "must be an object");
+      continue;
+    }
     const { name } = head;
     if (!HEAD_KINDS.includes(head.kind)) {
       fail(file, name, `kind must be one of ${HEAD_KINDS}`);
@@ -191,8 +224,16 @@ function checkHeads(heads) {
       fail(file, name, "cbor_hex must be lowercase hex");
       continue;
     }
-    for (const key of REQUIRED_KEYS[head.kind]) {
-      if (!(key in head.value)) fail(file, name, `value is missing ${key}`);
+    if (!isObject(head.value)) {
+      fail(file, name, "value must be an object");
+      continue;
+    }
+    const missing = REQUIRED_KEYS[head.kind].filter((key) => !(key in head.value));
+    for (const key of missing) fail(file, name, `value is missing ${key}`);
+    if (missing.length > 0) continue;
+    if ("headers" in head.value && !isHeaderPairs(head.value.headers)) {
+      fail(file, name, "headers must be an array of [name, value] string pairs");
+      continue;
     }
 
     let decoded;

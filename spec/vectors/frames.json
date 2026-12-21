@@ -228,6 +228,31 @@
     "bytes_hex": "0401ffeeddccbbaa009900000004"
   },
   {
+    "name": "data_payload_exactly_102400_bytes",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 8,
+    "payload_repeat": {
+      "byte_hex": "cd",
+      "count": 102400
+    },
+    "header_hex": "0300010203040506070800000008"
+  },
+  {
+    "name": "data_payload_102401_bytes_rejected",
+    "type": 3,
+    "direction": "to_cli",
+    "stream_id_hex": "0102030405060708",
+    "seq": 8,
+    "payload_repeat": {
+      "byte_hex": "cd",
+      "count": 102401
+    },
+    "header_hex": "0300010203040506070800000008",
+    "expect_error": "too_large"
+  },
+  {
     "name": "reserved_flag_bits_set",
     "type": 3,
     "direction": "to_cli",

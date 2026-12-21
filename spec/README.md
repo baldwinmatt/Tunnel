@@ -16,8 +16,9 @@ Array of objects:
 | `payload_hex`, `bytes_hex` | Payload and the whole frame (14-byte header + payload), lowercase hex. |
 | `payload_repeat`, `header_hex` | Replace the two fields above for large payloads: payload is `byte_hex` repeated `count` times, and `header_hex` is the 14 header bytes. |
 | `decode_only` | Optional. Bytes carry reserved flag bits, so re-encoding writes them as 0 and will not match. |
+| `expect_error` | Optional, currently only `"too_large"`. Decoding the frame must fail with that error; the entry has no expected fields beyond the bytes. Always a `payload_repeat` entry. |
 
-The payload cap used by the vectors is "at most 100 KB". The TypeScript codec enforces 102400 bytes. The large vector is 100000 bytes so it is valid under either reading.
+The payload cap is 102400 bytes (100 KiB). `data_payload_exactly_102400_bytes` must decode and re-encode; `data_payload_102401_bytes_rejected` must be rejected with `too_large`. A receiver applies the direction and unknown-type drops from the header alone, before this length check.
 
 ## `vectors/heads.json`
 
@@ -28,15 +29,16 @@ Array of `{name, kind, value, cbor_hex}` with `kind` one of `request`, `response
 - `decode_only` vectors are not canonical (extra keys, other key order); the decoder must produce the known fields of `value`.
 - Negative cases (truncated head, non-UTF-8 text, trailing bytes, missing keys) are asserted in each codec's own tests, not here.
 
-## How the vectors were produced and cross-checked
+## Provenance
 
-1. Frame bytes were assembled with Python `struct` (`>BB8sI`) from the spec layout, not by the TypeScript codec. The `ACK` and boundary-seq entries were also checked by hand against the layout table.
-2. Head CBOR was encoded with Python `cbor2` from dicts in the key order above, and hand-checked for the minimal cases (`request_minimal` is `a3` map(3), `66 "method"`, `63 "GET"`, `64 "path"`, `61 "/"`, `67 "headers"`, `80`).
-3. A second implementation, the `cborg` npm library run from a throwaway script outside the repo, decoded every head vector to `value` and re-encoded every non-`decode_only` vector to identical hex (with map keys left in insertion order).
-4. The TypeScript codec was then run against the vectors and agreed without any vector being adjusted to fit it.
+Vector bytes must come from a tool independent of both codecs: frame headers assembled from the layout table with a general-purpose binary packer, and head CBOR encoded by a third-party CBOR library from dicts in the key order above. Never generate or "fix" a vector from a codec's own output. Cross-check head CBOR with a second CBOR implementation before committing.
+
+## Why the TypeScript codec hand-rolls CBOR
+
+Heads use only unsigned integers, text, arrays and maps, in definite, shortest form, plus skipping of unknown items to ignore unknown keys. That is under 200 lines, keeps the bridge Lambda free of a dependency, and gives exact control over the bytes the vectors pin, including rejection of indefinite lengths and of 64-bit arguments above the safe integer range.
 
 ## Drift rule
 
-`node spec/check-drift.mjs` validates both files without importing either codec: schema, internal consistency (the header bytes agree with `type`, `direction`, `stream_id_hex` and `seq`), canonical CBOR (it carries its own small encoder and decoder), and coverage (every frame type in both directions, seq 0, 1, 2 and 2^32-1, empty and about 100 KB payloads, unknown types, reserved flag bits, optional `query`, empty headers, duplicate header names, non-ASCII text, error with and without message). It exits non-zero on any problem and runs in CI.
+`node spec/check-drift.mjs` validates both files without importing either codec: schema, internal consistency (the header bytes agree with `type`, `direction`, `stream_id_hex` and `seq`), canonical CBOR (it carries its own small encoder and decoder), and coverage (every frame type in both directions, seq 0, 1, 2 and 2^32-1, empty, about 100 KB and exactly-at-cap payloads, an over-cap `expect_error` vector, unknown types, reserved flag bits, optional `query`, empty headers, duplicate header names, non-ASCII text including a leading U+FEFF, error with and without message). It exits non-zero on any problem and runs in CI.
 
 A change to the wire format changes these files in the same commit as both codecs. Vectors are edited by regenerating them with an independent tool, never from a codec's own output.

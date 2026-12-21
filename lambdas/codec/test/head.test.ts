@@ -63,6 +63,48 @@ describe("head decoding rejects", () => {
   });
 });
 
+describe("head decoding bounds", () => {
+  const responseWithStatus = (statusCbor: string) =>
+    hex("a2" + "66737461747573" + statusCbor + "67686561646572" + "73" + "80");
+
+  it.each([["99", "1863"], ["600", "190258"], ["0", "00"], ["65535", "19ffff"]])(
+    "rejects status %s",
+    (_label, cbor) => {
+      expect(() => decodeResponseHead(responseWithStatus(cbor))).toThrowError(badHead);
+    },
+  );
+
+  it.each([["100", "1864"], ["599", "190257"]])("accepts status %s", (_label, cbor) => {
+    expect(decodeResponseHead(responseWithStatus(cbor)).status).toBe(Number(_label));
+  });
+
+  it("rejects a 64-bit argument above the safe integer range, even in an ignored key", () => {
+    const unknownKeyWithHugeInt = hex(
+      "a3" + "66737461747573" + "18c8" + "67686561646572" + "73" + "80" + "6178" + "1b0020000000000000",
+    );
+    expect(() => decodeResponseHead(unknownKeyWithHugeInt)).toThrowError(badHead);
+  });
+
+  it("accepts a 64-bit argument at the largest safe integer in an ignored key", () => {
+    const unknownKeyWithMaxSafe = hex(
+      "a3" + "66737461747573" + "18c8" + "67686561646572" + "73" + "80" + "6178" + "1b001fffffffffffff",
+    );
+    expect(decodeResponseHead(unknownKeyWithMaxSafe).status).toBe(200);
+  });
+});
+
+describe("head text keeps a leading byte order mark", () => {
+  it("round-trips U+FEFF in the path and a header value", () => {
+    const head = { method: "GET", path: "/\uFEFFp", headers: [["x-bom", "\uFEFFv"]] as const };
+    expect(decodeRequestHead(encodeRequestHead(head))).toEqual(head);
+  });
+
+  it("does not strip a BOM at the start of a text item", () => {
+    const errorBytes = hex("a1" + "64636f6465" + "63efbbbf");
+    expect(decodeErrorPayload(errorBytes).code).toBe("\uFEFF");
+  });
+});
+
 describe("head decoding tolerates", () => {
   it("non-shortest integer encodings", () => {
     const bytes = hex("a2" + "66737461747573" + "1900c8" + "67686561646572" + "73" + "80");

@@ -1,5 +1,8 @@
 import { CborReader, CborWriter } from "./cbor.ts";
-import { CodecError } from "./errors.ts";
+import { badHead } from "./errors.ts";
+
+const MIN_STATUS = 100;
+const MAX_STATUS = 599;
 
 export type HeaderPair = readonly [name: string, value: string];
 
@@ -69,7 +72,7 @@ export function decodeRequestHead(bytes: Uint8Array): RequestHead {
     }
   });
   if (method === undefined || path === undefined || headers === undefined) {
-    throw missingKey("request head needs method, path and headers");
+    throw badHead("request head needs method, path and headers");
   }
   return query === undefined ? { method, path, headers } : { method, path, query, headers };
 }
@@ -90,8 +93,9 @@ export function decodeResponseHead(bytes: Uint8Array): ResponseHead {
     }
   });
   if (status === undefined || headers === undefined) {
-    throw missingKey("response head needs status and headers");
+    throw badHead("response head needs status and headers");
   }
+  if (status < MIN_STATUS || status > MAX_STATUS) throw badHead(`status ${status} is not an HTTP status`);
   return { status, headers };
 }
 
@@ -110,7 +114,7 @@ export function decodeErrorPayload(bytes: Uint8Array): ErrorPayload {
         return false;
     }
   });
-  if (code === undefined) throw missingKey("error payload needs code");
+  if (code === undefined) throw badHead("error payload needs code");
   return message === undefined ? { code } : { code, message };
 }
 
@@ -136,12 +140,8 @@ function readHeaders(reader: CborReader): HeaderPair[] {
   const count = reader.arrayHeader();
   const headers: HeaderPair[] = [];
   for (let index = 0; index < count; index++) {
-    if (reader.arrayHeader() !== 2) throw new CodecError("bad_head", "header pair must have two elements");
+    if (reader.arrayHeader() !== 2) throw badHead("header pair must have two elements");
     headers.push([reader.text(), reader.text()]);
   }
   return headers;
-}
-
-function missingKey(message: string): CodecError {
-  return new CodecError("bad_head", message);
 }

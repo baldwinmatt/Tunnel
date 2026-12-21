@@ -80,6 +80,21 @@
     "cbor_hex": "a4666d6574686f646350555464706174686d2f636166c3a92fe697a5e69cac657175657279676e3dc3bc6265726768656164657273818266782d6e616d6569c3a9c3a820f09f9880"
   },
   {
+    "name": "request_bom_prefixed_strings",
+    "kind": "request",
+    "value": {
+      "method": "GET",
+      "path": "/﻿p",
+      "headers": [
+        [
+          "x-bom",
+          "﻿v"
+        ]
+      ]
+    },
+    "cbor_hex": "a3666d6574686f64634745546470617468652fefbbbf706768656164657273818265782d626f6d64efbbbf76"
+  },
+  {
     "name": "request_long_strings_uint16_length",
     "kind": "request",
     "value": {

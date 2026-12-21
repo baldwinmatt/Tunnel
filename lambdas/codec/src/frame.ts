@@ -1,4 +1,4 @@
-import { CodecError } from "./errors.ts";
+import { CodecError, isU32 } from "./errors.ts";
 
 export const HEADER_BYTES = 14;
 /** Largest payload one frame carries; larger bodies are split across `DATA` frames. */
@@ -38,7 +38,7 @@ export function encodeFrame(frame: Frame): Uint8Array {
   if (frame.streamId.length !== STREAM_ID_BYTES) {
     throw new CodecError("bad_frame", `stream id must be ${STREAM_ID_BYTES} bytes`);
   }
-  if (!Number.isInteger(frame.seq) || frame.seq < 0 || frame.seq > 0xffff_ffff) {
+  if (!isU32(frame.seq)) {
     throw new CodecError("bad_frame", `seq ${frame.seq} is not a u32`);
   }
   if (!Number.isInteger(frame.type) || frame.type < 0 || frame.type > 0xff) {
@@ -55,12 +55,27 @@ export function encodeFrame(frame: Frame): Uint8Array {
 
 /** The returned `streamId` and `payload` are views into `bytes`. */
 export function decodeFrame(bytes: Uint8Array): Frame {
+  const frame = decodeHeader(bytes);
+  assertPayloadFits(frame.payload);
+  return frame;
+}
+
+/**
+ * Decodes a frame as `role`, returning `undefined` for frames the receiver must drop: its own direction, or an
+ * unknown type. Those drops use the header alone, so an oversize frame that is dropped anyway is not an error.
+ */
+export function receiveFrame(bytes: Uint8Array, role: Role): Frame | undefined {
+  const frame = decodeHeader(bytes);
+  const ownDirection: Direction = role === "bridge" ? "to_cli" : "to_bridge";
+  if (frame.direction === ownDirection) return undefined;
+  if (!knownTypes.has(frame.type)) return undefined;
+  assertPayloadFits(frame.payload);
+  return frame;
+}
+
+function decodeHeader(bytes: Uint8Array): Frame {
   if (bytes.length < HEADER_BYTES) {
     throw new CodecError("truncated_frame", `frame of ${bytes.length} bytes is shorter than the ${HEADER_BYTES} byte header`);
-  }
-  const payloadLength = bytes.length - HEADER_BYTES;
-  if (payloadLength > MAX_PAYLOAD_BYTES) {
-    throw new CodecError("too_large", `payload of ${payloadLength} bytes exceeds ${MAX_PAYLOAD_BYTES}`);
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return {
@@ -72,17 +87,14 @@ export function decodeFrame(bytes: Uint8Array): Frame {
   };
 }
 
-/** Decodes a frame as `role`, returning `undefined` for frames the receiver must drop: its own direction, or an unknown type. */
-export function receiveFrame(bytes: Uint8Array, role: Role): Frame | undefined {
-  const frame = decodeFrame(bytes);
-  const ownDirection: Direction = role === "bridge" ? "to_cli" : "to_bridge";
-  if (frame.direction === ownDirection) return undefined;
-  if (!knownTypes.has(frame.type)) return undefined;
-  return frame;
+function assertPayloadFits(payload: Uint8Array): void {
+  if (payload.length > MAX_PAYLOAD_BYTES) {
+    throw new CodecError("too_large", `payload of ${payload.length} bytes exceeds ${MAX_PAYLOAD_BYTES}`);
+  }
 }
 
 export function encodeAck(highestContiguousSeq: number): Uint8Array {
-  if (!Number.isInteger(highestContiguousSeq) || highestContiguousSeq < 0 || highestContiguousSeq > 0xffff_ffff) {
+  if (!isU32(highestContiguousSeq)) {
     throw new CodecError("bad_ack", `ack seq ${highestContiguousSeq} is not a u32`);
   }
   const out = new Uint8Array(4);

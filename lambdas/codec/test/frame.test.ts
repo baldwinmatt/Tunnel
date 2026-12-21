@@ -92,6 +92,22 @@ describe("receiveFrame", () => {
     }
   });
 
+  it("drops oversize own-direction and unknown-type frames before checking length", () => {
+    const oversize = (header: Frame) => {
+      const bytes = new Uint8Array(14 + MAX_PAYLOAD_BYTES + 1);
+      bytes.set(encodeFrame({ ...header, payload: new Uint8Array(0) }));
+      return bytes;
+    };
+    expect(receiveFrame(oversize(frame({ direction: "to_bridge" })), "cli")).toBeUndefined();
+    expect(receiveFrame(oversize(frame({ type: 0x10 })), "cli")).toBeUndefined();
+  });
+
+  it("still rejects an oversize frame that would be accepted", () => {
+    const bytes = new Uint8Array(14 + MAX_PAYLOAD_BYTES + 1);
+    bytes.set(encodeFrame(frame({ payload: new Uint8Array(0) })));
+    expect(() => receiveFrame(bytes, "cli")).toThrowError(expect.objectContaining({ code: "too_large" }));
+  });
+
   it("still rejects a truncated frame", () => {
     expect(() => receiveFrame(new Uint8Array(5), "cli")).toThrowError(CodecError);
   });
