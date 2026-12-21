@@ -39,6 +39,6 @@ Heads use only unsigned integers, text, arrays and maps, in definite, shortest f
 
 ## Drift rule
 
-`node spec/check-drift.mjs` validates both files without importing either codec: schema, internal consistency (the header bytes agree with `type`, `direction`, `stream_id_hex` and `seq`), canonical CBOR (it carries its own small encoder and decoder), and coverage (every frame type in both directions, seq 0, 1, 2 and 2^32-1, empty, about 100 KB and exactly-at-cap payloads, an over-cap `expect_error` vector, unknown types, reserved flag bits, optional `query`, empty headers, duplicate header names, non-ASCII text including a leading U+FEFF, error with and without message). It exits non-zero on any problem and runs in CI.
+`node spec/check-drift.mjs` validates both files without importing either codec: schema, internal consistency (the header bytes agree with `type`, `direction`, `stream_id_hex` and `seq`), canonical CBOR (it carries its own small encoder and decoder), and coverage (every frame type in both directions, seq 0, 1, 2 and 2^32-1, empty, about 100 KB and exactly-at-cap payloads, an over-cap `expect_error` vector, unknown types, reserved flag bits, optional `query`, empty headers, duplicate header names, non-ASCII text, error with and without message). It exits non-zero on any problem and runs in CI.
 
 A change to the wire format changes these files in the same commit as both codecs. Vectors are edited by regenerating them with an independent tool, never from a codec's own output.
