@@ -1,5 +1,7 @@
-//! CBOR heads (spec section 4, `decisions.md`): text-key maps with headers as
-//! an ordered array of `[name, value]` text pairs.
+//! CBOR heads (spec section 4). Each head is a definite-length map with text
+//! keys; `headers` is an ordered array of `[name, value]` text pairs, with
+//! duplicates kept. Keys are written in struct field order. Readers accept any
+//! key order and ignore unknown keys, so heads can gain fields.
 
 use ciborium::{de, ser};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -26,14 +28,52 @@ pub struct ResponseHead {
     pub headers: HeaderPairs,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Peers may send codes this build does not know; they decode as `Other`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum ErrorCode {
     Busy,
     TooLarge,
     BadHead,
     Timeout,
     Internal,
+    Other(String),
+}
+
+impl ErrorCode {
+    /// Treats an unrecognised code as `internal`, for deciding what to do with it.
+    pub fn or_internal(self) -> Self {
+        match self {
+            Self::Other(_) => Self::Internal,
+            known => known,
+        }
+    }
+}
+
+impl From<String> for ErrorCode {
+    fn from(code: String) -> Self {
+        match code.as_str() {
+            "busy" => Self::Busy,
+            "too_large" => Self::TooLarge,
+            "bad_head" => Self::BadHead,
+            "timeout" => Self::Timeout,
+            "internal" => Self::Internal,
+            _ => Self::Other(code),
+        }
+    }
+}
+
+impl From<ErrorCode> for String {
+    fn from(code: ErrorCode) -> Self {
+        match code {
+            ErrorCode::Busy => "busy".to_owned(),
+            ErrorCode::TooLarge => "too_large".to_owned(),
+            ErrorCode::BadHead => "bad_head".to_owned(),
+            ErrorCode::Timeout => "timeout".to_owned(),
+            ErrorCode::Internal => "internal".to_owned(),
+            ErrorCode::Other(raw) => raw,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,12 +91,14 @@ pub enum HeadError {
     Malformed(String),
 }
 
-impl HeadError {
-    /// The code the CLI answers with; both conditions are `bad_head`.
-    pub fn error_code(&self) -> ErrorCode {
+/// Both head failures are answered with `bad_head`.
+impl From<&HeadError> for ErrorCode {
+    fn from(_: &HeadError) -> Self {
         ErrorCode::BadHead
     }
+}
 
+impl HeadError {
     /// The Visitor-facing status: 431 for an oversized head, 400 otherwise.
     pub fn http_status(&self) -> u16 {
         match self {
@@ -227,6 +269,18 @@ mod tests {
     }
 
     #[test]
+    fn unknown_error_code_decodes_and_is_treated_as_internal() {
+        let body = ErrorBody {
+            code: ErrorCode::Other("rate_limited".into()),
+            message: None,
+        };
+        let decoded: ErrorBody = decode(&encode(&body).unwrap()).unwrap();
+        assert_eq!(decoded, body);
+        assert_eq!(decoded.code.or_internal(), ErrorCode::Internal);
+        assert_eq!(ErrorCode::Busy.or_internal(), ErrorCode::Busy);
+    }
+
+    #[test]
     fn every_error_code_has_its_spec_name() {
         let names = [
             (ErrorCode::Busy, "busy"),
@@ -237,7 +291,7 @@ mod tests {
         ];
         for (code, name) in names {
             let bytes = encode(&ErrorBody {
-                code,
+                code: code.clone(),
                 message: None,
             })
             .unwrap();
@@ -257,14 +311,14 @@ mod tests {
         let err = encode(&head).unwrap_err();
         assert!(matches!(err, HeadError::TooLarge(len) if len > MAX_PAYLOAD));
         assert_eq!(err.http_status(), 431);
-        assert_eq!(err.error_code(), ErrorCode::BadHead);
+        assert_eq!(ErrorCode::from(&err), ErrorCode::BadHead);
     }
 
     #[test]
     fn malformed_head_reports_400_bad_head() {
         let err = decode::<RequestHead>(&[0xff, 0x00]).unwrap_err();
         assert_eq!(err.http_status(), 400);
-        assert_eq!(err.error_code(), ErrorCode::BadHead);
+        assert_eq!(ErrorCode::from(&err), ErrorCode::BadHead);
     }
 
     #[test]
@@ -283,6 +337,6 @@ mod tests {
         bytes.extend_from_slice(b"headers");
         bytes.extend_from_slice(&[0x81, 0x82, 0x61, b'x', 0x61, 0xff]);
         let err = decode::<ResponseHead>(&bytes).unwrap_err();
-        assert_eq!(err.error_code(), ErrorCode::BadHead);
+        assert_eq!(ErrorCode::from(&err), ErrorCode::BadHead);
     }
 }

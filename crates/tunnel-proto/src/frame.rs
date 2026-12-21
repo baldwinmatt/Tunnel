@@ -7,7 +7,24 @@ use crate::limits::MAX_PAYLOAD;
 pub const HEADER_LEN: usize = 14;
 const DIRECTION_BIT: u8 = 0b1;
 
-/// Which way a frame travels. The wire bit is the sender's role.
+/// Which end of the tunnel a codec or scheduler runs as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Bridge,
+    Cli,
+}
+
+impl Role {
+    /// The direction of frames this role sends.
+    pub fn sends(self) -> Direction {
+        match self {
+            Self::Bridge => Direction::BridgeToCli,
+            Self::Cli => Direction::CliToBridge,
+        }
+    }
+}
+
+/// Which way a frame travels, carried in flag bit 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     BridgeToCli,
@@ -116,8 +133,8 @@ impl Frame {
     }
 
     /// A receiver drops frames carrying its own role's direction bit.
-    pub fn is_addressed_to(&self, receiver: Direction) -> bool {
-        self.direction != receiver
+    pub fn is_addressed_to(&self, receiver: Role) -> bool {
+        self.direction != receiver.sends()
     }
 }
 
@@ -247,8 +264,8 @@ mod tests {
     #[test]
     fn frames_with_own_direction_bit_are_not_addressed_to_the_receiver() {
         let from_cli = frame(FrameType::Ack, Direction::CliToBridge, 0, b"");
-        assert!(from_cli.is_addressed_to(Direction::BridgeToCli));
-        assert!(!from_cli.is_addressed_to(Direction::CliToBridge));
+        assert!(from_cli.is_addressed_to(Role::Bridge));
+        assert!(!from_cli.is_addressed_to(Role::Cli));
     }
 
     #[test]

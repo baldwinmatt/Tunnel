@@ -5,10 +5,12 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use crate::frame::{ack_payload, Direction, Frame, FrameType, StreamId, HEADER_LEN};
+use crate::frame::{ack_payload, Direction, Frame, FrameType, Role, StreamId, HEADER_LEN};
 use crate::limits::{
     COALESCE_INTERVAL, MAX_PAYLOAD, PACING_BYTES_PER_SEC, PUBLISH_INTERVAL, SEND_WINDOW,
 };
+
+const MICROS_PER_SEC: u64 = 1_000_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Poll {
@@ -122,7 +124,7 @@ impl StreamQueue {
 }
 
 pub struct Scheduler {
-    role: Direction,
+    role: Role,
     /// Round-robin order is insertion order, resuming after the last stream served.
     streams: Vec<StreamQueue>,
     cursor: usize,
@@ -133,7 +135,7 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// `role` is the side this scheduler sends as.
-    pub fn new(role: Direction) -> Self {
+    pub fn new(role: Role) -> Self {
         Self {
             role,
             streams: Vec::new(),
@@ -143,11 +145,19 @@ impl Scheduler {
         }
     }
 
+    /// Starts tracking a stream. Sends to a stream that is not open are
+    /// ignored, so a late `ACK` or `PING` cannot resurrect a finished stream.
+    pub fn open_stream(&mut self, stream: StreamId) {
+        if !self.streams.iter().any(|q| q.id == stream) {
+            self.streams.push(StreamQueue::new(stream));
+        }
+    }
+
     /// Queues this role's head: `REQ_HEAD` from the bridge, `RES_HEAD` from the CLI.
     pub fn send_head(&mut self, stream: StreamId, encoded_head: Vec<u8>) {
         let kind = match self.role {
-            Direction::BridgeToCli => FrameType::ReqHead,
-            Direction::CliToBridge => FrameType::ResHead,
+            Role::Bridge => FrameType::ReqHead,
+            Role::Cli => FrameType::ResHead,
         };
         self.queue_content(stream, kind, encoded_head);
     }
@@ -155,7 +165,9 @@ impl Scheduler {
     /// Adds body bytes; they leave as frames of up to 100 KB, held up to
     /// [`COALESCE_INTERVAL`] so small writes share a publish.
     pub fn send_data(&mut self, stream: StreamId, bytes: &[u8], now: Duration) {
-        let queue = self.stream_mut(stream);
+        let Some(queue) = self.stream_mut(stream) else {
+            return;
+        };
         if queue.coalescing.is_empty() {
             queue.coalescing_since = now;
         }
@@ -182,7 +194,9 @@ impl Scheduler {
     /// Discards everything still queued for the stream: a cancelled stream
     /// has no use for its remaining content.
     pub fn send_cancel(&mut self, stream: StreamId) {
-        let queue = self.stream_mut(stream);
+        let Some(queue) = self.stream_mut(stream) else {
+            return;
+        };
         queue.content.clear();
         queue.coalescing.clear();
         self.queue_unsequenced(stream, FrameType::Cancel, Vec::new());
@@ -200,7 +214,9 @@ impl Scheduler {
         }
     }
 
-    /// Forgets the stream and anything still queued for it.
+    /// Forgets the stream and anything still queued for it. The owner of the
+    /// stream calls this once the stream has ended, failed or been cancelled
+    /// and its last frames (such as `CANCEL`) have been polled out.
     pub fn close_stream(&mut self, stream: StreamId) {
         let Some(position) = self.streams.iter().position(|q| q.id == stream) else {
             return;
@@ -246,11 +262,12 @@ impl Scheduler {
     }
 
     fn publish(&mut self, index: usize, now: Duration) -> Frame {
-        let frame = self.streams[index].pop_frame(self.role);
+        let frame = self.streams[index].pop_frame(self.role.sends());
         self.cursor = index + 1;
         self.next_publish_at = now + PUBLISH_INTERVAL;
         let wire_bytes = (HEADER_LEN + frame.payload.len()) as u64;
-        let transmit_time = Duration::from_micros(wire_bytes * 1_000_000 / PACING_BYTES_PER_SEC);
+        let transmit_time =
+            Duration::from_micros(wire_bytes * MICROS_PER_SEC / PACING_BYTES_PER_SEC);
         self.next_bulk_at = self.next_bulk_at.max(now) + transmit_time;
         frame
     }
@@ -262,26 +279,24 @@ impl Scheduler {
             .find(|&index| ready(&self.streams[index]))
     }
 
-    fn stream_mut(&mut self, id: StreamId) -> &mut StreamQueue {
-        let position = match self.streams.iter().position(|q| q.id == id) {
-            Some(position) => position,
-            None => {
-                self.streams.push(StreamQueue::new(id));
-                self.streams.len() - 1
-            }
-        };
-        &mut self.streams[position]
+    fn stream_mut(&mut self, id: StreamId) -> Option<&mut StreamQueue> {
+        self.streams.iter_mut().find(|q| q.id == id)
     }
 
     fn queue_content(&mut self, stream: StreamId, kind: FrameType, payload: Vec<u8>) {
-        let queue = self.stream_mut(stream);
+        let Some(queue) = self.stream_mut(stream) else {
+            return;
+        };
         queue.cut_remainder();
         queue.content.push_back(QueuedContent { kind, payload });
     }
 
     fn queue_unsequenced(&mut self, stream: StreamId, kind: FrameType, payload: Vec<u8>) {
-        let direction = self.role;
-        self.stream_mut(stream).unsequenced.push_back(Frame {
+        let direction = self.role.sends();
+        let Some(queue) = self.stream_mut(stream) else {
+            return;
+        };
+        queue.unsequenced.push_back(Frame {
             kind,
             direction,
             stream_id: stream,
@@ -305,7 +320,11 @@ mod tests {
     }
 
     fn scheduler() -> Scheduler {
-        Scheduler::new(CLI)
+        let mut scheduler = Scheduler::new(Role::Cli);
+        for stream in [A, B, C] {
+            scheduler.open_stream(stream);
+        }
+        scheduler
     }
 
     fn expect_frame(poll: Poll) -> Frame {
@@ -354,7 +373,8 @@ mod tests {
 
     #[test]
     fn bridge_sends_req_head() {
-        let mut scheduler = Scheduler::new(Direction::BridgeToCli);
+        let mut scheduler = Scheduler::new(Role::Bridge);
+        scheduler.open_stream(A);
         scheduler.send_head(A, vec![0xa0]);
         assert_eq!(expect_frame(scheduler.poll(ms(0))).kind, FrameType::ReqHead);
     }
@@ -521,6 +541,24 @@ mod tests {
         let sent = drain(&mut scheduler, ms(0));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].1.stream_id, B);
+    }
+
+    #[test]
+    fn sends_to_unopened_or_closed_streams_are_ignored() {
+        let mut scheduler = scheduler();
+        let stranger = StreamId([9; 8]);
+        scheduler.send_ack(stranger, 0);
+        scheduler.send_ping(stranger);
+        scheduler.send_error(stranger, vec![0xa0]);
+        scheduler.send_cancel(stranger);
+        scheduler.send_head(stranger, vec![0xa0]);
+        scheduler.send_data(stranger, b"x", ms(0));
+        scheduler.send_end(stranger);
+
+        scheduler.close_stream(A);
+        scheduler.send_ping(A);
+
+        assert_eq!(scheduler.poll(ms(1_000)), Poll::Idle);
     }
 
     #[test]

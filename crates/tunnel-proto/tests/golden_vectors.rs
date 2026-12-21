@@ -1,25 +1,27 @@
 //! Contract layer: every vector under `spec/vectors/` must decode and re-encode
 //! byte-identically. The vectors come from the TypeScript codec package; when
-//! they are absent the tests report that and pass.
-//! Negative cases (truncated, over-limit, non-UTF-8 head) are in the unit tests,
-//! since the vectors carry none.
+//! they are absent the tests fail.
+//! Other negative cases (truncated, non-UTF-8 head) are in the unit tests.
 
 use std::path::PathBuf;
 
 use serde_json::Value;
-use tunnel_proto::frame::{Direction, Frame, FrameError, FrameType, StreamId};
+use tunnel_proto::frame::{Direction, Frame, FrameError, FrameType, StreamId, HEADER_LEN};
 use tunnel_proto::head::{self, ErrorBody, RequestHead, ResponseHead};
 
-fn vector_file(name: &str) -> Option<Vec<Value>> {
+fn vector_file(name: &str) -> Vec<Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../spec/vectors")
         .join(name);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        eprintln!("SKIPPED: {} not present", path.display());
-        return None;
-    };
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "golden vectors missing at {}: {e}. They live under spec/ (package P2); \
+             this test must not pass without them.",
+            path.display()
+        )
+    });
     let vectors: Value = serde_json::from_str(&text).expect("vector file is JSON");
-    Some(vectors.as_array().expect("vector file is an array").clone())
+    vectors.as_array().expect("vector file is an array").clone()
 }
 
 fn hex_decode(text: &str) -> Vec<u8> {
@@ -63,12 +65,18 @@ fn frame_bytes(vector: &Value) -> Vec<u8> {
 
 #[test]
 fn frame_vectors_decode_and_reencode_identically() {
-    let Some(vectors) = vector_file("frames.json") else {
-        return;
-    };
-    for vector in vectors {
+    for vector in vector_file("frames.json") {
         let name = text(&vector, "name");
         let bytes = frame_bytes(&vector);
+        if let Some(expected) = vector["expect_error"].as_str() {
+            assert_eq!(expected, "too_large", "{name}: unrecognised expect_error");
+            assert_eq!(
+                Frame::decode(&bytes),
+                Err(FrameError::PayloadTooLarge(bytes.len() - HEADER_LEN)),
+                "{name}"
+            );
+            continue;
+        }
         let wire_type = vector["type"].as_u64().expect("integer type") as u8;
         let seq = vector["seq"].as_u64().expect("seq");
         let stream_id: [u8; 8] = hex_decode(text(&vector, "stream_id_hex"))
@@ -121,10 +129,7 @@ where
 
 #[test]
 fn head_vectors_decode_and_reencode_identically() {
-    let Some(vectors) = vector_file("heads.json") else {
-        return;
-    };
-    for vector in vectors {
+    for vector in vector_file("heads.json") {
         let name = text(&vector, "name");
         let cbor = hex_decode(text(&vector, "cbor_hex"));
         match text(&vector, "kind") {

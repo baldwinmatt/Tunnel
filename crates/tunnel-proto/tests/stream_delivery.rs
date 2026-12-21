@@ -1,10 +1,13 @@
-//! A stream crosses a faulty link: it is delivered intact or fails cleanly,
-//! and it never hangs or delivers corrupt data.
+//! A stream crosses a faulty link under reorder, drop and duplicate faults:
+//! whatever is delivered is an exact prefix of what was sent, and a missing
+//! frame behind a later one fails the stream by gap timeout. Losing the tail of
+//! a stream leaves no gap to detect; that case is ended by the 45 s silence
+//! and lease timeouts, which are outside this crate and not tested here.
 
 use std::time::Duration;
 
 use proptest::prelude::*;
-use tunnel_proto::frame::{Direction, Frame, FrameType, StreamId};
+use tunnel_proto::frame::{Frame, FrameType, Role, StreamId};
 use tunnel_proto::head::{self, ResponseHead};
 use tunnel_proto::limits::GAP_TIMEOUT;
 use tunnel_proto::scheduler::{Poll, Scheduler};
@@ -23,7 +26,8 @@ enum Fault {
 /// Sends head, body chunks and END through a real scheduler and returns the
 /// frames as they would be published.
 fn send_stream(chunks: &[Vec<u8>]) -> Vec<Frame> {
-    let mut scheduler = Scheduler::new(Direction::CliToBridge);
+    let mut scheduler = Scheduler::new(Role::Cli);
+    scheduler.open_stream(STREAM);
     let head = ResponseHead {
         status: 200,
         headers: vec![],

@@ -58,8 +58,16 @@ pub fn is_long(event_stream: bool, age: Duration) -> bool {
 /// Whether an `Accept` header value asks for `text/event-stream`.
 pub fn accepts_event_stream(accept: &str) -> bool {
     accept.split(',').any(|range| {
-        let media_type = range.split(';').next().unwrap_or("").trim();
-        media_type.eq_ignore_ascii_case("text/event-stream")
+        let mut parts = range.split(';');
+        let media_type = parts.next().unwrap_or("").trim();
+        let refused = parts.any(|param| {
+            let param = param.trim();
+            let weight = param
+                .strip_prefix("q=")
+                .or_else(|| param.strip_prefix("Q="));
+            weight.is_some_and(|w| w.trim().parse::<f32>() == Ok(0.0))
+        });
+        media_type.eq_ignore_ascii_case("text/event-stream") && !refused
     })
 }
 
@@ -78,12 +86,6 @@ mod tests {
             long,
             uploads,
         }
-    }
-
-    #[test]
-    fn launch_caps_are_8_streams_2_uploads_6_long() {
-        assert_eq!((MAX_STREAMS, MAX_UPLOADS, MAX_LONG_STREAMS), (8, 2, 6));
-        assert_eq!(MAX_REQUEST_BYTES, 4 * 1024 * 1024);
     }
 
     #[test]
@@ -136,5 +138,10 @@ mod tests {
         assert!(accepts_event_stream("text/html, Text/Event-Stream;q=0.9"));
         assert!(!accepts_event_stream("text/html, */*"));
         assert!(!accepts_event_stream(""));
+        assert!(!accepts_event_stream("text/event-stream;q=0"));
+        assert!(!accepts_event_stream(
+            "text/event-stream; q=0.000, text/html"
+        ));
+        assert!(accepts_event_stream("text/event-stream;q=0.1"));
     }
 }

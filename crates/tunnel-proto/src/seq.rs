@@ -73,11 +73,11 @@ impl<T> Receiver<T> {
             delivered.push(ready);
             self.next_expected += 1;
         }
-        self.gap_opened_at = match (self.buffered.is_empty(), self.gap_opened_at) {
-            (true, _) => None,
-            (false, Some(opened)) if delivered.is_empty() => Some(opened),
-            (false, _) => Some(now),
-        };
+        if self.buffered.is_empty() {
+            self.gap_opened_at = None;
+        } else if !delivered.is_empty() || self.gap_opened_at.is_none() {
+            self.gap_opened_at = Some(now);
+        }
 
         if delivered.is_empty() {
             Ok(Arrival::Buffered)
