@@ -16,7 +16,10 @@ spec/      golden vectors shared by the Rust and TypeScript codecs
 
 ```
 cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-npm install && npm test
+npm install
+npm run format:check
+npm run typecheck
+npm test
 ```
 
 ## Deploy
@@ -25,5 +28,3 @@ Deploys are local only; CI has no AWS credentials.
 
 1. Copy `deploy.config.example.json` to `infra/deploy.config.json` and fill in your own values. The file is gitignored.
 2. Bootstrap both regions, create the Google OAuth secret, then `cdk deploy --all`.
-
-_Detailed steps and the secret-rotation runbook are added with the infra package._

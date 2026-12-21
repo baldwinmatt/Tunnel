@@ -5,4 +5,4 @@ package-lock.json
 .scratch/
 *.md
 docs/
-.claude/worktrees/
+.claude/
