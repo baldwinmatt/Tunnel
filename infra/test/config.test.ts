@@ -49,4 +49,41 @@ describe("parseDeployConfig", () => {
   it("rejects an empty string value as missing", () => {
     expect(() => parseDeployConfig({ ...exampleConfig, ownerEmail: "" }, {})).toThrow(/ownerEmail/);
   });
+
+  it("trims and lowercases domains", () => {
+    const config = parseDeployConfig(
+      { ...exampleConfig, parentDomain: " Sub.Example.TEST ", parentZoneName: "EXAMPLE.test" },
+      {},
+    );
+    expect(config.parentDomain).toBe("sub.example.test");
+    expect(config.parentZoneName).toBe("example.test");
+  });
+
+  it("rejects a trailing dot", () => {
+    expect(() =>
+      parseDeployConfig({ ...exampleConfig, parentDomain: "example.test." }, {}),
+    ).toThrow(/parentDomain.*dot/);
+    expect(() =>
+      parseDeployConfig({ ...exampleConfig, parentZoneName: "example.test." }, {}),
+    ).toThrow(/parentZoneName.*dot/);
+  });
+
+  it("requires parentDomain to equal or sit under parentZoneName", () => {
+    expect(() => parseDeployConfig({ ...exampleConfig, parentDomain: "other.test" }, {})).toThrow(
+      /parentDomain/,
+    );
+    expect(() =>
+      parseDeployConfig({ ...exampleConfig, parentDomain: "badexample.test" }, {}),
+    ).toThrow(/parentDomain/);
+  });
+
+  it("accepts an optional ingressSecretVersion and rejects odd characters", () => {
+    expect(parseDeployConfig(exampleConfig, {}).ingressSecretVersion).toBeUndefined();
+    expect(
+      parseDeployConfig(exampleConfig, { ingressSecretVersion: "v2" }).ingressSecretVersion,
+    ).toBe("v2");
+    expect(() => parseDeployConfig(exampleConfig, { ingressSecretVersion: "a}}b" })).toThrow(
+      /ingressSecretVersion/,
+    );
+  });
 });

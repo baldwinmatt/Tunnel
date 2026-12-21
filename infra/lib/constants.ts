@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+
 export const EDGE_STACK_NAME = "TunnelEdgeCert";
 export const TUNNEL_STACK_NAME = "Tunnel";
 
@@ -14,3 +16,10 @@ export const REGISTRY_PARTITION_KEY = "pk";
 export const REGISTRY_TTL_ATTRIBUTE = "ttl";
 
 export const tunnelDomain = (parentDomain: string): string => `t.${parentDomain}`;
+
+export const BRIDGE_ENTRY = fileURLToPath(
+  new URL("../../lambdas/bridge/src/handler.ts", import.meta.url),
+);
+
+/** Bridge MQTT client ids start with this; Tunnel names are [a-z0-9-], so a CLI id can never match. */
+export const BRIDGE_CLIENT_PREFIX = "br_";

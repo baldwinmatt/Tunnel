@@ -63,6 +63,20 @@ describe("viewer-request STUB (insecure, replaced by P9)", () => {
     expect(result.headers["x-tunnel-host"]).toEqual({ value: "demo.t.example.test" });
   });
 
+  it.each([
+    ["whitespace", "a b@example.test"],
+    ["angle brackets", "<a>@example.test"],
+    ["no at sign", "plain"],
+    ["empty", ""],
+    ["too long", `${"a".repeat(250)}@example.test`],
+    ["not a string", 42],
+  ])("rejects an email that is invalid: %s", (_label, email) => {
+    const result = run(
+      baseRequest({ cookies: { "__Host-tunnel-session": { value: sessionValue({ email }) } } }),
+    );
+    expect(result).toMatchObject({ statusCode: 401 });
+  });
+
   it("overwrites an inbound X-Tunnel-User and X-Tunnel-Host", () => {
     const result = run(
       baseRequest({

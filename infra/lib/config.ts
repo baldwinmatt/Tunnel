@@ -6,6 +6,8 @@ export interface DeployConfig {
   budgetAmountUsd: number;
   budgetRecipient: string;
   bridgeReservedConcurrency: number;
+  /** Changing it makes CloudFormation re-resolve the ingress secret reference. */
+  ingressSecretVersion?: string;
 }
 
 const REQUIRED_TEXT_KEYS = [
@@ -20,6 +22,7 @@ export const DEPLOY_CONFIG_KEYS = [
   ...REQUIRED_TEXT_KEYS,
   "budgetAmountUsd",
   "bridgeReservedConcurrency",
+  "ingressSecretVersion",
 ] as const;
 
 const DEFAULT_BUDGET_AMOUNT_USD = 20;
@@ -39,8 +42,17 @@ export function parseDeployConfig(
     REQUIRED_TEXT_KEYS.map((key) => [key, requireText(merged, key)]),
   ) as Record<(typeof REQUIRED_TEXT_KEYS)[number], string>;
 
+  const parentDomain = normalizeDomain(text.parentDomain, "parentDomain");
+  const parentZoneName = normalizeDomain(text.parentZoneName, "parentZoneName");
+  if (parentDomain !== parentZoneName && !parentDomain.endsWith(`.${parentZoneName}`)) {
+    throw new Error('deploy config: "parentDomain" must equal or be under "parentZoneName"');
+  }
+
   return {
     ...text,
+    parentDomain,
+    parentZoneName,
+    ingressSecretVersion: optionalText(merged, "ingressSecretVersion"),
     budgetAmountUsd: positiveNumber(merged, "budgetAmountUsd", DEFAULT_BUDGET_AMOUNT_USD, false),
     bridgeReservedConcurrency: positiveNumber(
       merged,
@@ -83,4 +95,21 @@ function positiveNumber(
     );
   }
   return parsed;
+}
+
+function normalizeDomain(value: string, key: string): string {
+  const domain = value.toLowerCase();
+  if (domain.endsWith(".")) {
+    throw new Error(`deploy config: "${key}" must not end with a dot`);
+  }
+  return domain;
+}
+
+function optionalText(values: Record<string, unknown>, key: string): string | undefined {
+  const value = values[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(value)) {
+    throw new Error(`deploy config: "${key}" must be 1-64 letters, digits or hyphens`);
+  }
+  return value;
 }

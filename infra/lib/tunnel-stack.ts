@@ -4,6 +4,7 @@ import {
   Annotations,
   CfnOutput,
   Duration,
+  Fn,
   RemovalPolicy,
   Stack,
   type StackProps,
@@ -26,6 +27,8 @@ import * as cr from "aws-cdk-lib/custom-resources";
 import type { Construct } from "constructs";
 import type { DeployConfig } from "./config.ts";
 import {
+  BRIDGE_CLIENT_PREFIX,
+  BRIDGE_ENTRY,
   INGRESS_HEADER,
   REGISTRY_PARTITION_KEY,
   REGISTRY_TTL_ATTRIBUTE,
@@ -33,7 +36,6 @@ import {
   tunnelDomain,
 } from "./constants.ts";
 
-const BRIDGE_ENTRY = fileURLToPath(new URL("../../lambdas/bridge/src/handler.ts", import.meta.url));
 const REPO_LOCKFILE = fileURLToPath(new URL("../../package-lock.json", import.meta.url));
 const VIEWER_REQUEST_STUB = fileURLToPath(
   new URL("../functions/viewer-request-stub.js", import.meta.url),
@@ -77,10 +79,21 @@ export class TunnelStack extends Stack {
       readTimeout: BRIDGE_ORIGIN_TIMEOUT,
       customHeaders: {
         // CloudFormation resolves this reference at deploy time; the secret value is never in the template.
-        [INGRESS_HEADER]: ingressSecret.secretValueFromJson("current").unsafeUnwrap(),
+        [INGRESS_HEADER]: ingressHeaderValue(ingressSecret, config.ingressSecretVersion),
       },
     });
     const pagesOrigin = origins.S3BucketOrigin.withOriginAccessControl(pagesBucket);
+
+    const securityHeaders = new cloudfront.ResponseHeadersPolicy(this, "SecurityHeaders", {
+      securityHeadersBehavior: {
+        strictTransportSecurity: {
+          accessControlMaxAge: Duration.days(365),
+          includeSubdomains: true,
+          override: true,
+        },
+        contentTypeOptions: { override: true },
+      },
+    });
 
     const viewerRequestStub = new cloudfront.Function(this, "ViewerRequestStub", {
       code: cloudfront.FunctionCode.fromFile({ filePath: VIEWER_REQUEST_STUB }),
@@ -93,7 +106,7 @@ export class TunnelStack extends Stack {
       domainNames: [`*.${domain}`, domain],
       defaultBehavior: {
         origin: bridgeOrigin,
-        ...sharedBehaviorProps(),
+        ...sharedBehaviorProps(securityHeaders),
         allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
         functionAssociations: [
@@ -104,7 +117,7 @@ export class TunnelStack extends Stack {
         ],
       },
       additionalBehaviors: {
-        [ASSETS_PATH]: { origin: pagesOrigin, ...sharedBehaviorProps() },
+        [ASSETS_PATH]: { origin: pagesOrigin, ...sharedBehaviorProps(securityHeaders) },
       },
     });
 
@@ -112,7 +125,8 @@ export class TunnelStack extends Stack {
     const authDistribution = new cloudfront.Distribution(this, "AuthDistribution", {
       ...sharedDistributionProps(props.certificate),
       domainNames: [`auth.${domain}`],
-      defaultBehavior: { origin: pagesOrigin, ...sharedBehaviorProps() },
+      defaultRootObject: "index.html",
+      defaultBehavior: { origin: pagesOrigin, ...sharedBehaviorProps(securityHeaders) },
     });
 
     this.createAliasRecords(props.zone, domain, tunnelDistribution, authDistribution);
@@ -131,6 +145,7 @@ export class TunnelStack extends Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
       timeToLiveAttribute: REGISTRY_TTL_ATTRIBUTE,
+      deletionProtection: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
   }
@@ -144,12 +159,15 @@ export class TunnelStack extends Stack {
     });
   }
 
-  /** Holds `{"current": ..., "previous": ...}`; the bridge accepts both, CloudFront sends `current`. */
+  /**
+   * Seeded with `current` only. Rotation writes the old value into `previous`
+   * and later deletes that key; it is never blank, so the bridge cannot match "".
+   */
   private createIngressSecret(): secretsmanager.Secret {
     return new secretsmanager.Secret(this, "IngressSecret", {
       description: "Origin header secrets for the bridge Function URL (current and previous).",
       generateSecretString: {
-        secretStringTemplate: JSON.stringify({ previous: "" }),
+        secretStringTemplate: "{}",
         generateStringKey: "current",
         passwordLength: 48,
         excludePunctuation: true,
@@ -182,13 +200,18 @@ export class TunnelStack extends Stack {
       policyDocument: {
         Version: "2012-10-17",
         Statement: [
-          { Effect: "Allow", Action: "iot:Connect", Resource: this.iotArn("client/*") },
+          { Effect: "Allow", Action: "iot:Connect", Resource: this.iotArn("client/*-*") },
+          { Effect: "Allow", Action: "iot:Publish", Resource: this.iotArn("topic/t/v1/*/s/*") },
           {
             Effect: "Allow",
-            Action: ["iot:Publish", "iot:Receive"],
-            Resource: this.iotArn("topic/t/v1/*"),
+            Action: "iot:Receive",
+            Resource: this.iotArn("topic/t/v1/*/g/*/req"),
           },
-          { Effect: "Allow", Action: "iot:Subscribe", Resource: this.iotArn("topicfilter/t/v1/*") },
+          {
+            Effect: "Allow",
+            Action: "iot:Subscribe",
+            Resource: this.iotArn("topicfilter/t/v1/*/g/*/req"),
+          },
         ],
       },
     });
@@ -198,7 +221,12 @@ export class TunnelStack extends Stack {
   private createLifecycleRulePlaceholder(): void {
     const sinkTopic = "tunnel-internal/lifecycle";
     const role = new iam.Role(this, "LifecycleRuleRole", {
-      assumedBy: new iam.ServicePrincipal("iot.amazonaws.com"),
+      assumedBy: new iam.ServicePrincipal("iot.amazonaws.com", {
+        conditions: {
+          StringEquals: { "aws:SourceAccount": this.account },
+          ArnLike: { "aws:SourceArn": this.iotArn("rule/*") },
+        },
+      }),
     });
     role.addToPolicy(
       new iam.PolicyStatement({
@@ -262,25 +290,41 @@ export class TunnelStack extends Stack {
       });
     }
 
-    deps.table.grantReadData(bridge);
-    deps.pagesBucket.grantRead(bridge);
-    deps.ingressSecret.grantRead(bridge);
     bridge.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["iot:Connect"],
-        resources: [this.iotArn("client/*")],
+        actions: ["dynamodb:GetItem", "dynamodb:BatchGetItem"],
+        resources: [deps.table.tableArn],
       }),
     );
     bridge.addToRolePolicy(
       new iam.PolicyStatement({
-        actions: ["iot:Publish", "iot:Receive"],
-        resources: [this.iotArn("topic/t/v1/*")],
+        actions: ["s3:GetObject"],
+        resources: [deps.pagesBucket.arnForObjects("*")],
+      }),
+    );
+    deps.ingressSecret.grantRead(bridge);
+    bridge.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["iot:Connect"],
+        resources: [this.iotArn(`client/${BRIDGE_CLIENT_PREFIX}*`)],
+      }),
+    );
+    bridge.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["iot:Publish"],
+        resources: [this.iotArn("topic/t/v1/*/g/*/req")],
       }),
     );
     bridge.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ["iot:Subscribe"],
-        resources: [this.iotArn("topicfilter/t/v1/*")],
+        resources: [this.iotArn("topicfilter/t/v1/*/s/*")],
+      }),
+    );
+    bridge.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["iot:Receive"],
+        resources: [this.iotArn("topic/t/v1/*/s/*")],
       }),
     );
 
@@ -329,10 +373,23 @@ function sharedDistributionProps(certificate: acm.ICertificate) {
   };
 }
 
-function sharedBehaviorProps() {
+function sharedBehaviorProps(responseHeadersPolicy: cloudfront.IResponseHeadersPolicy) {
   return {
+    responseHeadersPolicy,
     viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
     cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
     compress: false,
   };
+}
+
+/**
+ * The version id is part of the reference text, so changing it changes the
+ * template and forces CloudFormation to re-resolve the secret on the next deploy.
+ */
+function ingressHeaderValue(secret: secretsmanager.ISecret, version: string | undefined): string {
+  return Fn.join("", [
+    "{{resolve:secretsmanager:",
+    secret.secretArn,
+    `:SecretString:current::${version ?? ""}}}`,
+  ]);
 }

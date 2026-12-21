@@ -7,6 +7,8 @@ var Buffer = require("buffer").Buffer;
 
 var SESSION_COOKIE = "__Host-tunnel-session";
 var NONCE_COOKIE = "__Host-tunnel-nonce";
+var EMAIL_PATTERN = /^[^\s<>]+@[^\s<>]+$/;
+var MAX_EMAIL_LENGTH = 254;
 
 function reject() {
   return {
@@ -21,7 +23,10 @@ function emailFromSession(cookieValue) {
   try {
     var encoded = cookieValue.split(".")[0].replace(/-/g, "+").replace(/_/g, "/");
     var payload = JSON.parse(Buffer.from(encoded, "base64").toString("utf8"));
-    return typeof payload.email === "string" && payload.email !== "" ? payload.email : null;
+    var email = payload.email;
+    var valid =
+      typeof email === "string" && email.length <= MAX_EMAIL_LENGTH && EMAIL_PATTERN.test(email);
+    return valid ? email : null;
   } catch (err) {
     return null;
   }

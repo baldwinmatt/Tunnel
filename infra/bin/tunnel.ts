@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { App } from "aws-cdk-lib";
-import { buildApp } from "../lib/app.ts";
+import { TunnelApp } from "../lib/app.ts";
 import { DEPLOY_CONFIG_KEYS, parseDeployConfig } from "../lib/config.ts";
+import { isOfflineConfig } from "../lib/offline.ts";
 
 const configUrl = new URL("../deploy.config.json", import.meta.url);
 
@@ -14,6 +15,5 @@ const overrides = Object.fromEntries(
 const fileValues = JSON.parse(readFileSync(configUrl, "utf8")) as Record<string, unknown>;
 const config = parseDeployConfig(fileValues, overrides);
 
-// `.test` is reserved by IANA and can never be deployed, so it marks the credential-free example config.
-const offline = config.parentDomain.endsWith(".test");
-buildApp(config, { offline }).synth();
+const allowInsecureStub = String(probe.node.tryGetContext("allowInsecureStub")) === "true";
+new TunnelApp(config, { offline: isOfflineConfig(config), allowInsecureStub }).synth();

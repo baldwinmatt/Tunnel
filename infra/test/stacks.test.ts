@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import { beforeAll, describe, expect, it } from "vitest";
-import { buildApp } from "../lib/app.ts";
+import { TunnelApp } from "../lib/app.ts";
 import { parseDeployConfig } from "../lib/config.ts";
 import { OFFLINE_ACCOUNT } from "../lib/offline.ts";
 
@@ -11,7 +11,10 @@ const exampleConfig = parseDeployConfig(
 );
 
 function synth(overrides: Partial<typeof exampleConfig> = {}) {
-  const app = buildApp({ ...exampleConfig, ...overrides }, { offline: true, skipBundling: true });
+  const app = new TunnelApp(
+    { ...exampleConfig, ...overrides },
+    { offline: true, skipBundling: true },
+  );
   return {
     app,
     edge: Template.fromStack(app.edgeStack),
@@ -21,6 +24,16 @@ function synth(overrides: Partial<typeof exampleConfig> = {}) {
 
 describe("stack skeleton", () => {
   const { app, edge, tunnel } = synth();
+
+  it("refuses a non-offline build without allowInsecureStub", () => {
+    expect(
+      () =>
+        new TunnelApp(
+          { ...exampleConfig, parentDomain: "example.invalid", parentZoneName: "example.invalid" },
+          { offline: false, skipBundling: true },
+        ),
+    ).toThrow(/INSECURE STUB/);
+  });
 
   it("has the two named stacks with termination protection", () => {
     expect(app.edgeStack.stackName).toBe("TunnelEdgeCert");
@@ -87,6 +100,7 @@ describe("stack skeleton", () => {
         DeletionPolicy: "Retain",
         UpdateReplacePolicy: "Retain",
       });
+      tunnel.hasResourceProperties("AWS::DynamoDB::Table", { DeletionProtectionEnabled: true });
     });
   });
 
@@ -112,18 +126,60 @@ describe("stack skeleton", () => {
       tunnel.hasResourceProperties("AWS::Logs::LogGroup", { RetentionInDays: 14 });
     });
 
+    function bridgeStatements(): Array<{ Action: string | string[]; Resource: unknown }> {
+      const roles = tunnel.findResources("AWS::IAM::Policy");
+      return Object.values(roles)
+        .filter((policy) => JSON.stringify(policy).includes("BridgeServiceRole"))
+        .flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+    }
+    const actionsOf = (statement: { Action: string | string[] }) => [statement.Action].flat();
+
     it("keeps the ingress secret in Secrets Manager, never in the template", () => {
       tunnel.resourceCountIs("AWS::SecretsManager::Secret", 1);
-      const text = JSON.stringify(tunnel.toJSON());
-      expect(text).toContain("{{resolve:secretsmanager:");
+      expect(JSON.stringify(tunnel.toJSON())).toContain("{{resolve:secretsmanager:");
     });
 
-    it("grants the bridge only registry reads, not writes", () => {
-      const text = JSON.stringify(tunnel.toJSON());
-      expect(text).toContain("dynamodb:GetItem");
-      expect(text).toContain("dynamodb:BatchGetItem");
-      expect(text).not.toContain("dynamodb:PutItem");
-      expect(text).not.toContain("dynamodb:*");
+    it("seeds the secret with only `current`, never an empty `previous`", () => {
+      const secret = Object.values(tunnel.findResources("AWS::SecretsManager::Secret"))[0];
+      const generate = secret?.Properties.GenerateSecretString;
+      expect(generate.GenerateStringKey).toBe("current");
+      expect(JSON.parse(generate.SecretStringTemplate)).not.toHaveProperty("previous");
+    });
+
+    it("pins the dynamic reference to ingressSecretVersion when configured", () => {
+      const pinned = synth({ ingressSecretVersion: "v2" }).tunnel;
+      expect(JSON.stringify(pinned.toJSON())).toContain(":SecretString:current::v2}}");
+      expect(JSON.stringify(tunnel.toJSON())).toContain(":SecretString:current::}}");
+    });
+
+    it("gives the bridge GetItem and BatchGetItem on the table and nothing broader", () => {
+      const dynamo = bridgeStatements().filter((s) =>
+        actionsOf(s).some((a) => a.startsWith("dynamodb:")),
+      );
+      const actions = dynamo.flatMap(actionsOf).sort();
+      expect(actions).toEqual(["dynamodb:BatchGetItem", "dynamodb:GetItem"]);
+      expect(JSON.stringify(tunnel.toJSON())).not.toMatch(/dynamodb:(Scan|Query|PutItem|\*)/);
+    });
+
+    it("gives the bridge s3:GetObject only on the pages bucket", () => {
+      const s3Actions = bridgeStatements()
+        .flatMap(actionsOf)
+        .filter((a) => a.startsWith("s3:"));
+      expect(s3Actions).toEqual(["s3:GetObject"]);
+    });
+
+    it("lets the bridge publish requests and read responses, the inverse of the CLI", () => {
+      const iotStatements = bridgeStatements().filter((s) =>
+        actionsOf(s).some((a) => a.startsWith("iot:")),
+      );
+      const text = JSON.stringify(iotStatements);
+      expect(text).toContain("client/br_*");
+      const byAction = (action: string) =>
+        JSON.stringify(iotStatements.filter((s) => actionsOf(s).includes(action)));
+      expect(byAction("iot:Publish")).toContain("topic/t/v1/*/g/*/req");
+      expect(byAction("iot:Subscribe")).toContain("topicfilter/t/v1/*/s/*");
+      expect(byAction("iot:Receive")).toContain("topic/t/v1/*/s/*");
+      expect(byAction("iot:Publish")).not.toContain("/s/*");
     });
   });
 
@@ -216,6 +272,66 @@ describe("stack skeleton", () => {
     });
   });
 
+  describe("Tunnel stack: edge hardening", () => {
+    const distributions = () =>
+      Object.values(tunnel.findResources("AWS::CloudFront::Distribution")).map(
+        (resource) => resource.Properties.DistributionConfig,
+      );
+
+    it("serves index.html at the Auth distribution root", () => {
+      const auth = distributions().find((config) => config.Aliases.includes("auth.t.example.test"));
+      expect(auth.DefaultRootObject).toBe("index.html");
+    });
+
+    it("sends HSTS and nosniff on every behaviour of both distributions", () => {
+      tunnel.hasResourceProperties("AWS::CloudFront::ResponseHeadersPolicy", {
+        ResponseHeadersPolicyConfig: Match.objectLike({
+          SecurityHeadersConfig: Match.objectLike({
+            StrictTransportSecurity: Match.objectLike({ Override: true, IncludeSubdomains: true }),
+            ContentTypeOptions: { Override: true },
+          }),
+        }),
+      });
+      for (const config of distributions()) {
+        for (const behaviour of [config.DefaultCacheBehavior, ...(config.CacheBehaviors ?? [])]) {
+          expect(behaviour.ResponseHeadersPolicyId).toBeDefined();
+        }
+      }
+    });
+
+    it("runs the stub on the default behaviour, overwriting identity headers", () => {
+      const tunnelDistribution = distributions().find((config) =>
+        config.Aliases.includes("t.example.test"),
+      );
+      const stubRef = tunnelDistribution.DefaultCacheBehavior.FunctionAssociations[0].FunctionARN;
+      const [stubId] = Object.entries(tunnel.findResources("AWS::CloudFront::Function")).find(
+        ([id]) => JSON.stringify(stubRef).includes(id),
+      )!;
+      const code = tunnel.toJSON().Resources[stubId].Properties.FunctionCode as string;
+      expect(code).toContain('delete request.headers["x-tunnel-user"]');
+      expect(code).toContain('delete request.headers["x-tunnel-host"]');
+      expect(code).toContain('request.headers["x-tunnel-user"] = ');
+      expect(code).toContain('request.headers["x-tunnel-host"] = ');
+    });
+
+    it("reads the pages bucket only through OAC and never allows a wildcard principal", () => {
+      for (const config of distributions()) {
+        const origins = config.Origins.filter(
+          (o: { S3OriginConfig?: unknown }) => o.S3OriginConfig,
+        );
+        expect(origins.length).toBeGreaterThan(0);
+        for (const origin of origins) expect(origin.OriginAccessControlId).toBeDefined();
+      }
+      const policies = Object.values(tunnel.findResources("AWS::S3::BucketPolicy"));
+      for (const policy of policies) {
+        for (const statement of policy.Properties.PolicyDocument.Statement) {
+          if (statement.Effect !== "Allow") continue;
+          expect(JSON.stringify(statement.Principal)).not.toMatch(/"\*"/);
+        }
+      }
+    });
+  });
+
   describe("Tunnel stack: pages bucket and DNS", () => {
     it("is private, encrypted and TLS-only", () => {
       tunnel.hasResourceProperties("AWS::S3::Bucket", {
@@ -245,12 +361,39 @@ describe("stack skeleton", () => {
   });
 
   describe("Tunnel stack: IoT", () => {
-    it("has a CLI policy limited to the Tunnel topics", () => {
+    it("splits CLI permissions by direction", () => {
       tunnel.resourceCountIs("AWS::IoT::Policy", 1);
       const policy = Object.values(tunnel.findResources("AWS::IoT::Policy"))[0];
-      const text = JSON.stringify(policy);
-      expect(text).toContain("t/v1/");
-      expect(text).not.toMatch(/"iot:\*"/);
+      const statements = policy?.Properties.PolicyDocument.Statement as Array<{
+        Action: string | string[];
+        Resource: string;
+      }>;
+      const resourcesFor = (action: string) =>
+        statements
+          .filter((statement) => [statement.Action].flat().includes(action))
+          .map((statement) => JSON.stringify(statement.Resource));
+      expect(resourcesFor("iot:Connect").join()).toContain("client/*-*");
+      expect(resourcesFor("iot:Publish").join()).toContain("topic/t/v1/*/s/*");
+      expect(resourcesFor("iot:Publish").join()).not.toContain("/req");
+      expect(resourcesFor("iot:Receive").join()).toContain("topic/t/v1/*/g/*/req");
+      expect(resourcesFor("iot:Subscribe").join()).toContain("topicfilter/t/v1/*/g/*/req");
+      expect(JSON.stringify(policy)).not.toMatch(/"iot:\*"/);
+    });
+
+    it("scopes the lifecycle rule role trust to this account and its rules", () => {
+      tunnel.hasResourceProperties("AWS::IAM::Role", {
+        AssumeRolePolicyDocument: {
+          Statement: Match.arrayWith([
+            Match.objectLike({
+              Principal: { Service: "iot.amazonaws.com" },
+              Condition: {
+                StringEquals: { "aws:SourceAccount": Match.anyValue() },
+                ArnLike: { "aws:SourceArn": Match.anyValue() },
+              },
+            }),
+          ]),
+        },
+      });
     });
 
     it("has a disabled lifecycle-event rule placeholder", () => {

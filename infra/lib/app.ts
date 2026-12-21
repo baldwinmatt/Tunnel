@@ -1,7 +1,9 @@
+import { existsSync } from "node:fs";
 import { App, Tags } from "aws-cdk-lib";
 import type { DeployConfig } from "./config.ts";
-import { EDGE_REGION, EDGE_STACK_NAME, TUNNEL_STACK_NAME } from "./constants.ts";
+import { BRIDGE_ENTRY, EDGE_REGION, EDGE_STACK_NAME, TUNNEL_STACK_NAME } from "./constants.ts";
 import { TunnelEdgeCertStack } from "./edge-cert-stack.ts";
+import { assertBuildAllowed } from "./guards.ts";
 import { OFFLINE_ACCOUNT, seedParentZoneLookup } from "./offline.ts";
 import { TunnelStack } from "./tunnel-stack.ts";
 
@@ -10,6 +12,8 @@ export interface BuildOptions {
   offline: boolean;
   /** Skip esbuild bundling of Lambda code (tests). */
   skipBundling?: boolean;
+  /** Acknowledges that the viewer-request Function does not verify the Session (until P9). */
+  allowInsecureStub?: boolean;
 }
 
 export class TunnelApp extends App {
@@ -17,6 +21,11 @@ export class TunnelApp extends App {
   readonly tunnelStack: TunnelStack;
 
   constructor(config: DeployConfig, options: BuildOptions) {
+    assertBuildAllowed({
+      offline: options.offline,
+      allowInsecureStub: options.allowInsecureStub ?? false,
+      bridgeEntryExists: existsSync(BRIDGE_ENTRY),
+    });
     super(options.skipBundling ? { context: { "aws:cdk:bundling-stacks": [] } } : {});
 
     const account = options.offline ? OFFLINE_ACCOUNT : process.env.CDK_DEFAULT_ACCOUNT;
@@ -42,8 +51,4 @@ export class TunnelApp extends App {
     });
     Tags.of(this).add("app", "tunnel");
   }
-}
-
-export function buildApp(config: DeployConfig, options: BuildOptions): TunnelApp {
-  return new TunnelApp(config, options);
 }
