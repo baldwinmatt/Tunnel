@@ -5,4 +5,5 @@ pub mod admission;
 pub mod frame;
 pub mod head;
 pub mod limits;
+pub mod scheduler;
 pub mod seq;

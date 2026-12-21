@@ -1,0 +1,530 @@
+//! Send scheduler for one MQTT connection: assigns seqs, coalesces `DATA`,
+//! enforces the per-stream window and shares one pacing budget across streams.
+//! Time is injected as a monotonic `Duration` from any epoch the caller keeps.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use crate::frame::{ack_payload, Direction, Frame, FrameType, StreamId, HEADER_LEN};
+use crate::limits::{
+    COALESCE_INTERVAL, MAX_PAYLOAD, PACING_BYTES_PER_SEC, PUBLISH_INTERVAL, SEND_WINDOW,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Poll {
+    /// Publish this frame now; poll again right away.
+    Frame(Frame),
+    /// Nothing may be sent before this time; poll again then or on new input.
+    WaitUntil(Duration),
+    /// Nothing is queued, or everything queued is waiting for an `ACK`.
+    Idle,
+}
+
+struct QueuedContent {
+    kind: FrameType,
+    payload: Vec<u8>,
+}
+
+struct StreamQueue {
+    id: StreamId,
+    /// Unsequenced frames: never windowed, always ahead of content.
+    unsequenced: VecDeque<Frame>,
+    content: VecDeque<QueuedContent>,
+    /// Bytes from `send_data` not yet cut into frames.
+    coalescing: Vec<u8>,
+    coalescing_since: Duration,
+    next_seq: u32,
+    acked: Option<u32>,
+}
+
+impl StreamQueue {
+    fn new(id: StreamId) -> Self {
+        Self {
+            id,
+            unsequenced: VecDeque::new(),
+            content: VecDeque::new(),
+            coalescing: Vec::new(),
+            coalescing_since: Duration::ZERO,
+            next_seq: 0,
+            acked: None,
+        }
+    }
+
+    fn in_flight(&self) -> u32 {
+        self.next_seq - self.acked.map_or(0, |acked| acked + 1)
+    }
+
+    fn window_open(&self) -> bool {
+        self.in_flight() < SEND_WINDOW
+    }
+
+    fn cut_full_frames(&mut self) {
+        while self.coalescing.len() >= MAX_PAYLOAD {
+            let rest = self.coalescing.split_off(MAX_PAYLOAD);
+            let payload = std::mem::replace(&mut self.coalescing, rest);
+            self.content.push_back(QueuedContent {
+                kind: FrameType::Data,
+                payload,
+            });
+        }
+    }
+
+    fn cut_remainder(&mut self) {
+        self.cut_full_frames();
+        if !self.coalescing.is_empty() {
+            let payload = std::mem::take(&mut self.coalescing);
+            self.content.push_back(QueuedContent {
+                kind: FrameType::Data,
+                payload,
+            });
+        }
+    }
+
+    fn coalescing_deadline(&self) -> Option<Duration> {
+        (!self.coalescing.is_empty()).then(|| self.coalescing_since + COALESCE_INTERVAL)
+    }
+
+    fn has_small_frame(&self) -> bool {
+        !self.unsequenced.is_empty()
+            || (self.window_open()
+                && self
+                    .content
+                    .front()
+                    .is_some_and(|c| c.kind != FrameType::Data))
+    }
+
+    fn has_bulk_frame(&self) -> bool {
+        self.window_open()
+            && self
+                .content
+                .front()
+                .is_some_and(|c| c.kind == FrameType::Data)
+    }
+
+    fn pop_frame(&mut self, direction: Direction) -> Frame {
+        if let Some(frame) = self.unsequenced.pop_front() {
+            return frame;
+        }
+        let queued = self
+            .content
+            .pop_front()
+            .expect("caller checked a frame is ready");
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        Frame {
+            kind: queued.kind,
+            direction,
+            stream_id: self.id,
+            seq,
+            payload: queued.payload,
+        }
+    }
+}
+
+pub struct Scheduler {
+    role: Direction,
+    /// Round-robin order is insertion order, resuming after the last stream served.
+    streams: Vec<StreamQueue>,
+    cursor: usize,
+    next_publish_at: Duration,
+    /// Byte pacing gates only bulk `DATA`, so small frames overtake it.
+    next_bulk_at: Duration,
+}
+
+impl Scheduler {
+    /// `role` is the side this scheduler sends as.
+    pub fn new(role: Direction) -> Self {
+        Self {
+            role,
+            streams: Vec::new(),
+            cursor: 0,
+            next_publish_at: Duration::ZERO,
+            next_bulk_at: Duration::ZERO,
+        }
+    }
+
+    /// Queues this role's head: `REQ_HEAD` from the bridge, `RES_HEAD` from the CLI.
+    pub fn send_head(&mut self, stream: StreamId, encoded_head: Vec<u8>) {
+        let kind = match self.role {
+            Direction::BridgeToCli => FrameType::ReqHead,
+            Direction::CliToBridge => FrameType::ResHead,
+        };
+        self.queue_content(stream, kind, encoded_head);
+    }
+
+    /// Adds body bytes; they leave as frames of up to 100 KB, held up to
+    /// [`COALESCE_INTERVAL`] so small writes share a publish.
+    pub fn send_data(&mut self, stream: StreamId, bytes: &[u8], now: Duration) {
+        let queue = self.stream_mut(stream);
+        if queue.coalescing.is_empty() {
+            queue.coalescing_since = now;
+        }
+        queue.coalescing.extend_from_slice(bytes);
+        queue.cut_full_frames();
+    }
+
+    pub fn send_end(&mut self, stream: StreamId) {
+        self.queue_content(stream, FrameType::End, Vec::new());
+    }
+
+    pub fn send_ack(&mut self, stream: StreamId, cumulative_seq: u32) {
+        self.queue_unsequenced(stream, FrameType::Ack, ack_payload(cumulative_seq));
+    }
+
+    pub fn send_ping(&mut self, stream: StreamId) {
+        self.queue_unsequenced(stream, FrameType::Ping, Vec::new());
+    }
+
+    pub fn send_error(&mut self, stream: StreamId, encoded_error: Vec<u8>) {
+        self.queue_unsequenced(stream, FrameType::Error, encoded_error);
+    }
+
+    /// Discards everything still queued for the stream: a cancelled stream
+    /// has no use for its remaining content.
+    pub fn send_cancel(&mut self, stream: StreamId) {
+        let queue = self.stream_mut(stream);
+        queue.content.clear();
+        queue.coalescing.clear();
+        self.queue_unsequenced(stream, FrameType::Cancel, Vec::new());
+    }
+
+    /// Records the peer's cumulative `ACK`, opening the window. Stale or
+    /// impossible values (beyond what was sent) are ignored.
+    pub fn on_ack(&mut self, stream: StreamId, cumulative_seq: u32) {
+        let Some(queue) = self.streams.iter_mut().find(|q| q.id == stream) else {
+            return;
+        };
+        let newer = queue.acked.is_none_or(|acked| cumulative_seq > acked);
+        if newer && cumulative_seq < queue.next_seq {
+            queue.acked = Some(cumulative_seq);
+        }
+    }
+
+    /// Forgets the stream and anything still queued for it.
+    pub fn close_stream(&mut self, stream: StreamId) {
+        let Some(position) = self.streams.iter().position(|q| q.id == stream) else {
+            return;
+        };
+        self.streams.remove(position);
+        if position < self.cursor {
+            self.cursor -= 1;
+        }
+    }
+
+    pub fn poll(&mut self, now: Duration) -> Poll {
+        for queue in &mut self.streams {
+            if queue.coalescing_deadline().is_some_and(|due| due <= now) {
+                queue.cut_remainder();
+            }
+        }
+
+        let small = self.next_stream_where(StreamQueue::has_small_frame);
+        let bulk = self.next_stream_where(StreamQueue::has_bulk_frame);
+        let bulk_ready_at = self.next_publish_at.max(self.next_bulk_at);
+
+        let chosen = match (small, bulk) {
+            (Some(index), _) if now >= self.next_publish_at => Some(index),
+            (None, Some(index)) if now >= bulk_ready_at => Some(index),
+            _ => None,
+        };
+        if let Some(index) = chosen {
+            return Poll::Frame(self.publish(index, now));
+        }
+
+        let wake_times = [
+            small.map(|_| self.next_publish_at),
+            bulk.map(|_| bulk_ready_at),
+            self.streams
+                .iter()
+                .filter_map(StreamQueue::coalescing_deadline)
+                .min(),
+        ];
+        match wake_times.into_iter().flatten().min() {
+            Some(at) => Poll::WaitUntil(at),
+            None => Poll::Idle,
+        }
+    }
+
+    fn publish(&mut self, index: usize, now: Duration) -> Frame {
+        let frame = self.streams[index].pop_frame(self.role);
+        self.cursor = index + 1;
+        self.next_publish_at = now + PUBLISH_INTERVAL;
+        let wire_bytes = (HEADER_LEN + frame.payload.len()) as u64;
+        let transmit_time = Duration::from_micros(wire_bytes * 1_000_000 / PACING_BYTES_PER_SEC);
+        self.next_bulk_at = self.next_bulk_at.max(now) + transmit_time;
+        frame
+    }
+
+    fn next_stream_where(&self, ready: impl Fn(&StreamQueue) -> bool) -> Option<usize> {
+        let count = self.streams.len();
+        (0..count)
+            .map(|offset| (self.cursor + offset) % count)
+            .find(|&index| ready(&self.streams[index]))
+    }
+
+    fn stream_mut(&mut self, id: StreamId) -> &mut StreamQueue {
+        let position = match self.streams.iter().position(|q| q.id == id) {
+            Some(position) => position,
+            None => {
+                self.streams.push(StreamQueue::new(id));
+                self.streams.len() - 1
+            }
+        };
+        &mut self.streams[position]
+    }
+
+    fn queue_content(&mut self, stream: StreamId, kind: FrameType, payload: Vec<u8>) {
+        let queue = self.stream_mut(stream);
+        queue.cut_remainder();
+        queue.content.push_back(QueuedContent { kind, payload });
+    }
+
+    fn queue_unsequenced(&mut self, stream: StreamId, kind: FrameType, payload: Vec<u8>) {
+        let direction = self.role;
+        self.stream_mut(stream).unsequenced.push_back(Frame {
+            kind,
+            direction,
+            stream_id: stream,
+            seq: 0,
+            payload,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLI: Direction = Direction::CliToBridge;
+    const A: StreamId = StreamId([1; 8]);
+    const B: StreamId = StreamId([2; 8]);
+    const C: StreamId = StreamId([3; 8]);
+
+    fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn scheduler() -> Scheduler {
+        Scheduler::new(CLI)
+    }
+
+    fn expect_frame(poll: Poll) -> Frame {
+        match poll {
+            Poll::Frame(frame) => frame,
+            other => panic!("expected a frame, got {other:?}"),
+        }
+    }
+
+    /// Polls at each successive allowed time until idle; returns (time, frame) pairs.
+    fn drain(scheduler: &mut Scheduler, start: Duration) -> Vec<(Duration, Frame)> {
+        let mut now = start;
+        let mut sent = Vec::new();
+        loop {
+            match scheduler.poll(now) {
+                Poll::Frame(frame) => sent.push((now, frame)),
+                Poll::WaitUntil(at) => now = at,
+                Poll::Idle => return sent,
+            }
+        }
+    }
+
+    #[test]
+    fn content_seqs_start_at_zero_and_unsequenced_frames_carry_zero() {
+        let mut scheduler = scheduler();
+        scheduler.send_head(A, vec![0xa0]);
+        scheduler.send_end(A);
+        scheduler.send_ping(A);
+        scheduler.send_ack(A, 5);
+        let sent: Vec<_> = drain(&mut scheduler, ms(0))
+            .into_iter()
+            .map(|(_, f)| f)
+            .collect();
+        let summary: Vec<_> = sent.iter().map(|f| (f.kind, f.seq)).collect();
+        assert_eq!(
+            summary,
+            [
+                (FrameType::Ping, 0),
+                (FrameType::Ack, 0),
+                (FrameType::ResHead, 0),
+                (FrameType::End, 1),
+            ]
+        );
+        assert!(sent.iter().all(|f| f.direction == CLI));
+    }
+
+    #[test]
+    fn bridge_sends_req_head() {
+        let mut scheduler = Scheduler::new(Direction::BridgeToCli);
+        scheduler.send_head(A, vec![0xa0]);
+        assert_eq!(expect_frame(scheduler.poll(ms(0))).kind, FrameType::ReqHead);
+    }
+
+    #[test]
+    fn small_data_writes_are_held_for_twenty_milliseconds_and_merged() {
+        let mut scheduler = scheduler();
+        scheduler.send_data(A, b"ab", ms(100));
+        scheduler.send_data(A, b"cd", ms(110));
+        assert_eq!(scheduler.poll(ms(119)), Poll::WaitUntil(ms(120)));
+        let frame = expect_frame(scheduler.poll(ms(120)));
+        assert_eq!(
+            (frame.kind, frame.payload),
+            (FrameType::Data, b"abcd".to_vec())
+        );
+        assert_eq!(scheduler.poll(ms(120)), Poll::Idle);
+    }
+
+    #[test]
+    fn end_flushes_pending_data_ahead_of_itself() {
+        let mut scheduler = scheduler();
+        scheduler.send_data(A, b"tail", ms(0));
+        scheduler.send_end(A);
+        let sent = drain(&mut scheduler, ms(0));
+        let kinds: Vec<_> = sent.iter().map(|(_, f)| f.kind).collect();
+        assert_eq!(kinds, [FrameType::Data, FrameType::End]);
+    }
+
+    #[test]
+    fn full_frames_leave_without_waiting_and_are_capped_at_100_kb() {
+        let mut scheduler = scheduler();
+        scheduler.send_data(A, &vec![7; MAX_PAYLOAD * 2 + 10], ms(0));
+        let first = expect_frame(scheduler.poll(ms(0)));
+        assert_eq!(first.payload.len(), MAX_PAYLOAD);
+        let rest = drain(&mut scheduler, ms(0));
+        let sizes: Vec<_> = rest.iter().map(|(_, f)| f.payload.len()).collect();
+        assert_eq!(sizes, [MAX_PAYLOAD, 10]);
+    }
+
+    #[test]
+    fn bulk_data_is_paced_to_about_400_kb_per_second() {
+        let mut scheduler = scheduler();
+        scheduler.send_data(A, &vec![0; MAX_PAYLOAD * 3], ms(0));
+        let sent = drain(&mut scheduler, ms(0));
+        let times: Vec<_> = sent.iter().map(|(at, _)| *at).collect();
+        // 100 KB at 400 KB/s is 250 ms per frame (plus the 14-byte header).
+        assert_eq!(times.len(), 3);
+        assert_eq!(times[0], ms(0));
+        let gap = times[1] - times[0];
+        assert!(gap >= ms(250) && gap < ms(251), "{gap:?}");
+        assert!(times[2] - times[1] >= ms(250));
+    }
+
+    #[test]
+    fn publishes_are_spaced_to_at_most_fifty_per_second() {
+        let mut scheduler = scheduler();
+        for _ in 0..10 {
+            scheduler.send_ping(A);
+        }
+        let times: Vec<_> = drain(&mut scheduler, ms(0))
+            .iter()
+            .map(|(at, _)| *at)
+            .collect();
+        assert_eq!(times.len(), 10);
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= ms(20)));
+        assert_eq!(times[9], ms(180));
+    }
+
+    #[test]
+    fn window_of_four_blocks_content_until_an_ack_arrives() {
+        let mut scheduler = scheduler();
+        for _ in 0..6 {
+            scheduler.send_data(A, &vec![0; MAX_PAYLOAD], ms(0));
+        }
+        let first_round = drain(&mut scheduler, ms(0));
+        let seqs: Vec<_> = first_round.iter().map(|(_, f)| f.seq).collect();
+        assert_eq!(seqs, [0, 1, 2, 3]);
+        assert_eq!(scheduler.poll(ms(10_000)), Poll::Idle);
+
+        scheduler.on_ack(A, 1);
+        let second_round = drain(&mut scheduler, ms(10_000));
+        let seqs: Vec<_> = second_round.iter().map(|(_, f)| f.seq).collect();
+        assert_eq!(seqs, [4, 5]);
+    }
+
+    #[test]
+    fn stale_and_impossible_acks_are_ignored() {
+        let mut scheduler = scheduler();
+        for _ in 0..5 {
+            scheduler.send_data(A, &vec![0; MAX_PAYLOAD], ms(0));
+        }
+        let sent = drain(&mut scheduler, ms(0)).len();
+        assert_eq!(sent, 4);
+        scheduler.on_ack(A, 99);
+        assert_eq!(scheduler.poll(ms(10_000)), Poll::Idle);
+        scheduler.on_ack(A, 2);
+        scheduler.on_ack(A, 0);
+        let next = expect_frame(scheduler.poll(ms(10_000)));
+        assert_eq!(next.seq, 4);
+        assert_eq!(scheduler.poll(ms(10_000)), Poll::Idle);
+    }
+
+    #[test]
+    fn unsequenced_frames_pass_a_closed_window() {
+        let mut scheduler = scheduler();
+        for _ in 0..5 {
+            scheduler.send_data(A, &vec![0; MAX_PAYLOAD], ms(0));
+        }
+        drain(&mut scheduler, ms(0));
+        scheduler.send_ping(A);
+        assert_eq!(
+            expect_frame(scheduler.poll(ms(10_000))).kind,
+            FrameType::Ping
+        );
+    }
+
+    #[test]
+    fn streams_share_the_connection_round_robin() {
+        let mut scheduler = scheduler();
+        for stream in [A, B, C] {
+            scheduler.send_data(stream, &vec![0; MAX_PAYLOAD * 2], ms(0));
+        }
+        let order: Vec<_> = drain(&mut scheduler, ms(0))
+            .iter()
+            .map(|(_, f)| f.stream_id)
+            .collect();
+        assert_eq!(order, [A, B, C, A, B, C]);
+    }
+
+    #[test]
+    fn small_frames_overtake_queued_bulk_data() {
+        let mut scheduler = scheduler();
+        scheduler.send_data(A, &vec![0; MAX_PAYLOAD * 3], ms(0));
+        expect_frame(scheduler.poll(ms(0)));
+
+        scheduler.send_head(B, vec![0xa0]);
+        scheduler.send_ack(C, 0);
+        let sent = drain(&mut scheduler, ms(20));
+        let order: Vec<_> = sent.iter().map(|(_, f)| (f.stream_id, f.kind)).collect();
+        assert_eq!(&order[..2], [(B, FrameType::ResHead), (C, FrameType::Ack)]);
+        // The small frames did not wait out the bulk pacing delay.
+        assert!(sent[0].0 < ms(250));
+    }
+
+    #[test]
+    fn cancel_discards_queued_content_and_sends_only_cancel() {
+        let mut scheduler = scheduler();
+        scheduler.send_head(A, vec![0xa0]);
+        scheduler.send_data(A, b"body", ms(0));
+        scheduler.send_cancel(A);
+        let kinds: Vec<_> = drain(&mut scheduler, ms(0))
+            .iter()
+            .map(|(_, f)| f.kind)
+            .collect();
+        assert_eq!(kinds, [FrameType::Cancel]);
+    }
+
+    #[test]
+    fn closing_a_stream_drops_its_queue() {
+        let mut scheduler = scheduler();
+        scheduler.send_head(A, vec![0xa0]);
+        scheduler.send_head(B, vec![0xa0]);
+        scheduler.close_stream(A);
+        let sent = drain(&mut scheduler, ms(0));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.stream_id, B);
+    }
+
+    #[test]
+    fn empty_scheduler_is_idle() {
+        assert_eq!(scheduler().poll(ms(0)), Poll::Idle);
+    }
+}
