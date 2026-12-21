@@ -3295,6 +3295,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-dynamodb",
  "aws-sigv4",
+ "aws-smithy-types",
  "bytes",
  "clap",
  "http 1.6.0",

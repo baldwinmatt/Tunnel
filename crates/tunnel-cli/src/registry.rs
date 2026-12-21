@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aws_sdk_dynamodb::error::SdkError;
 use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
 use aws_sdk_dynamodb::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
+use aws_smithy_types::date_time::Format;
+use aws_smithy_types::DateTime;
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -48,29 +50,45 @@ pub trait Registry: Send + Sync {
     ) -> impl Future<Output = Result<(), PresenceError>> + Send;
 }
 
-/// DynamoDB expressions for the two presence writes, kept apart from the SDK
-/// calls so the conditions can be read and tested.
-pub struct PresenceExpressions {
+/// One conditional presence write. DynamoDB rejects a request whose names or
+/// values are not all used by the expressions, so each write carries exactly
+/// what it references.
+pub struct PresenceWrite {
     pub update: &'static str,
     pub condition: String,
+    pub names: Vec<(&'static str, &'static str)>,
+    pub values: HashMap<String, AttributeValue>,
 }
 
-pub fn claim_expressions(has_previous: bool) -> PresenceExpressions {
+pub fn claim_write(now: u64, generation: &str, previous: Option<&str>) -> PresenceWrite {
     let mut condition = "attribute_not_exists(generation) OR leaseExpiresAt < :now".to_owned();
-    if has_previous {
+    let mut values = lease_values(now);
+    values.insert(":now".into(), number(now));
+    values.insert(":generation".into(), text(generation));
+    values.insert(":claimedAt".into(), text(&iso8601(now)));
+    values.insert(":connecting".into(), text("connecting"));
+    if let Some(previous) = previous {
         condition.push_str(" OR generation = :previous");
+        values.insert(":previous".into(), text(previous));
     }
-    PresenceExpressions {
+    PresenceWrite {
         update: "SET claimedAt = if_not_exists(claimedAt, :claimedAt), generation = :generation, \
                  #state = :connecting, leaseExpiresAt = :lease, protocolVersion = :protocol",
         condition,
+        names: vec![("#state", "state")],
+        values,
     }
 }
 
-pub fn renew_expressions() -> PresenceExpressions {
-    PresenceExpressions {
+pub fn renew_write(now: u64, generation: &str) -> PresenceWrite {
+    let mut values = lease_values(now);
+    values.insert(":generation".into(), text(generation));
+    values.insert(":ready".into(), text("ready"));
+    PresenceWrite {
         update: "SET #state = :ready, leaseExpiresAt = :lease, protocolVersion = :protocol",
         condition: "generation = :generation".to_owned(),
+        names: vec![("#state", "state")],
+        values,
     }
 }
 
@@ -84,21 +102,20 @@ impl DynamoRegistry {
         Self { client, table }
     }
 
-    async fn write(
-        &self,
-        name: &str,
-        expressions: PresenceExpressions,
-        values: HashMap<String, AttributeValue>,
-    ) -> Result<(), UpdateItemError> {
-        self.client
+    async fn write(&self, name: &str, write: PresenceWrite) -> Result<(), UpdateItemError> {
+        let mut request = self
+            .client
             .update_item()
             .table_name(&self.table)
             .key("pk", AttributeValue::S(format!("TUNNEL#{name}")))
-            .update_expression(expressions.update)
-            .condition_expression(expressions.condition)
-            .expression_attribute_names("#state", "state")
-            .set_expression_attribute_values(Some(values))
-            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld)
+            .update_expression(write.update)
+            .condition_expression(write.condition)
+            .set_expression_attribute_values(Some(write.values))
+            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld);
+        for (placeholder, attribute) in write.names {
+            request = request.expression_attribute_names(placeholder, attribute);
+        }
+        request
             .send()
             .await
             .map(|_| ())
@@ -117,15 +134,8 @@ impl Registry for DynamoRegistry {
         previous: Option<&str>,
     ) -> Result<(), PresenceError> {
         let now = epoch_seconds(SystemTime::now());
-        let mut values = common_values(now);
-        values.insert(":generation".into(), text(generation));
-        values.insert(":claimedAt".into(), text(&iso8601(now)));
-        values.insert(":connecting".into(), text("connecting"));
-        if let Some(previous) = previous {
-            values.insert(":previous".into(), text(previous));
-        }
         match self
-            .write(name, claim_expressions(previous.is_some()), values)
+            .write(name, claim_write(now, generation, previous))
             .await
         {
             Ok(()) => Ok(()),
@@ -138,10 +148,7 @@ impl Registry for DynamoRegistry {
 
     async fn renew(&self, name: &str, generation: &str) -> Result<(), PresenceError> {
         let now = epoch_seconds(SystemTime::now());
-        let mut values = common_values(now);
-        values.insert(":generation".into(), text(generation));
-        values.insert(":ready".into(), text("ready"));
-        match self.write(name, renew_expressions(), values).await {
+        match self.write(name, renew_write(now, generation)).await {
             Ok(()) => Ok(()),
             Err(UpdateItemError::ConditionalCheckFailedException(failed)) => {
                 // With ALL_OLD, a missing item means the name was released.
@@ -156,9 +163,8 @@ impl Registry for DynamoRegistry {
     }
 }
 
-fn common_values(now: u64) -> HashMap<String, AttributeValue> {
+fn lease_values(now: u64) -> HashMap<String, AttributeValue> {
     HashMap::from([
-        (":now".to_owned(), number(now)),
         (":lease".to_owned(), number(now + LEASE.as_secs())),
         (":protocol".to_owned(), number(u64::from(PROTOCOL_VERSION))),
     ])
@@ -176,36 +182,11 @@ fn epoch_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// `YYYY-MM-DDTHH:MM:SSZ` for epoch seconds (proleptic Gregorian, UTC).
-pub fn iso8601(epoch_seconds: u64) -> String {
-    let days = epoch_seconds / 86_400;
-    let seconds_of_day = epoch_seconds % 86_400;
-    let (year, month, day) = civil_from_days(days as i64);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        seconds_of_day / 3600,
-        seconds_of_day % 3600 / 60,
-        seconds_of_day % 60
-    )
-}
-
-/// Howard Hinnant's days-to-civil conversion.
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let shifted = days_since_epoch + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
-    let month = if month_index < 10 {
-        month_index + 3
-    } else {
-        month_index - 9
-    } as u32;
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
+fn iso8601(epoch_seconds: u64) -> String {
+    let seconds = i64::try_from(epoch_seconds).unwrap_or(i64::MAX);
+    DateTime::from_secs(seconds)
+        .fmt(Format::DateTime)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -214,20 +195,50 @@ mod tests {
 
     #[test]
     fn heartbeat_is_conditioned_on_the_held_generation() {
-        let renew = renew_expressions();
+        let renew = renew_write(1000, "g1");
         assert_eq!(renew.condition, "generation = :generation");
         assert!(renew.update.contains("leaseExpiresAt = :lease"));
     }
 
     #[test]
     fn claim_needs_no_live_lease_unless_it_continues_the_previous_generation() {
-        let first = claim_expressions(false);
+        let first = claim_write(1000, "g2", None);
         assert_eq!(
             first.condition,
             "attribute_not_exists(generation) OR leaseExpiresAt < :now"
         );
-        let reconnect = claim_expressions(true);
+        let reconnect = claim_write(1000, "g2", Some("g1"));
         assert!(reconnect.condition.ends_with("OR generation = :previous"));
+    }
+
+    fn placeholders(text: &str, prefix: char) -> std::collections::BTreeSet<String> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == prefix))
+            .filter(|word| word.starts_with(prefix) && word.len() > 1)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn every_write_uses_exactly_the_names_and_values_it_carries() {
+        let writes = [
+            claim_write(1000, "g2", None),
+            claim_write(1000, "g2", Some("g1")),
+            renew_write(1000, "g2"),
+        ];
+        for write in writes {
+            let expression = format!("{} {}", write.update, write.condition);
+            let used_values = placeholders(&expression, ':');
+            let carried_values: std::collections::BTreeSet<String> =
+                write.values.keys().cloned().collect();
+            assert_eq!(used_values, carried_values, "{expression}");
+            let used_names = placeholders(&expression, '#');
+            let carried_names: std::collections::BTreeSet<String> = write
+                .names
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect();
+            assert_eq!(used_names, carried_names, "{expression}");
+        }
     }
 
     #[test]
