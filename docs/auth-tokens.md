@@ -17,15 +17,16 @@ Shared contract between the Auth Lambda (`lambdas/auth`, signs and verifies Gran
 Payload keys in order: `e` (verified email, lowercase), `h` (exact Tunnel host the cookie was issued for, lowercase, no port), `x` (expiry).
 
 - Cookie attributes: `Path=/; Secure; HttpOnly; SameSite=Lax`, no `Domain`. `Max-Age` is `x - now`.
-- `x` is at most the login-host session's expiry, itself at most 12 hours after the Google login. No sliding refresh.
+- `x` equals the Grant's `l`, the login-host session's expiry, which is 12 hours after the Google login. No sliding refresh.
 - The Function accepts the cookie only when the MAC is valid, `x` is in the future and `h` equals the request `Host` header (lowercased).
 
 ## Grant (query parameter `g` on `GET /_tunnel/grant`)
 
-Payload keys in order: `e` (email), `h` (exact Tunnel host), `n` (nonce hash, see below), `x` (expiry, at most 60 s after issue), `j` (`jti`, 16 random bytes base64url, unique per Grant).
+Payload keys in order: `e` (email), `h` (exact Tunnel host), `n` (nonce hash, see below), `x` (expiry, at most 60 s after issue), `j` (`jti`, 16 random bytes base64url, unique per Grant), `l` (expiry of the login-host session that authorised this Grant, Unix seconds).
 
 - The Auth Lambda consumes `j` with a conditional DynamoDB write (`JTI#<jti>`, TTL 2 minutes after `x`). A second use fails the condition.
-- Accepted only when the MAC is valid, `x` is in the future, `h` equals the request host, the `__Host-tunnel-nonce` cookie hashes to `n`, and `j` is consumed.
+- Accepted only when the MAC is valid, `x` is in the future, `l` is in the future, `h` equals the request host, the `__Host-tunnel-nonce` cookie hashes to `n`, and `j` is consumed.
+- The Session issued from a Grant has `x = l`, so every Session ends when the Google login's 12 hours end (the login-host session itself is issued with `x = now + 12 h` at the callback and never extended).
 
 ## Nonce
 
