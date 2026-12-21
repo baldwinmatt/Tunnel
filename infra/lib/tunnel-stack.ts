@@ -38,6 +38,7 @@ import {
   SCHEMA_VERSION,
   tunnelDomain,
 } from "./constants.ts";
+import { Identity } from "./identity.ts";
 
 const REPO_LOCKFILE = fileURLToPath(new URL("../../package-lock.json", import.meta.url));
 const PAGES_DIR = fileURLToPath(new URL("../../pages", import.meta.url));
@@ -66,6 +67,7 @@ export class TunnelStack extends Stack {
     const ingressSecret = this.createIngressSecret();
     const iotEndpoint = this.lookUpIotEndpoint();
     this.createCliIotPolicy();
+    new Identity(this, "Identity", { ownerEmail: config.ownerEmail, tunnelDomain: domain, table });
     this.createLifecycleRulePlaceholder();
 
     const signingKeys = new SigningKeyStore(this, "SigningKeys", {
