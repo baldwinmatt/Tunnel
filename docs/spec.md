@@ -117,8 +117,8 @@ Both: HTTP redirects to HTTPS, minimum TLS 1.2, HTTP/2 and HTTP/3 on.
 
 **Static pages** (private S3 bucket with OAC, filled by `BucketDeployment` from `pages/`)
 - The Edge serves from S3 directly where the Function can decide from the host alone: the apex, reserved names, the `auth` host's error pages, and the shared `/_tunnel/assets/*` path.
-- The bridge returns the registry-dependent pages itself, with the right status: "nothing is serving here" (404), "you don't have access" (403), "busy, try again shortly" (503 with `Retry-After: 2`), Origin timeout (504), "update your CLI" (503). It reads each page from the bucket once per cold start and caches it in memory.
-- Wording is deliberately non-revealing. "Offline", "unclaimed", "reserved", "apex", "connecting" and "Origin down" all read "nothing is serving here right now". "Not on allow-list" and "not on this Tunnel's list" both read "you don't have access". Only a signed-in Visitor on a Tunnel's visitor list sees that Tunnel's offline state; unauthenticated requests redirect to login.
+- The bridge returns the registry-dependent pages itself, with the right status: "not active" (404), "busy, try again shortly" (503 with `Retry-After: 2`), Origin timeout (504), "update your CLI" (503). It reads each page from the bucket once per cold start and caches it in memory.
+- Wording is deliberately non-revealing. "Offline", "unclaimed", "reserved", "apex", "connecting", "Origin down" and "not on this Tunnel's visitor list" all return the same 404 "Not Active" page, so a signed-in Visitor cannot tell which Tunnel names exist. Unauthenticated requests redirect to login.
 
 ### 3.3 Bridge Lambda (`lambdas/`)
 
@@ -127,10 +127,10 @@ Node (streaming responses are Node-only), bundled by `NodejsFunction`/esbuild, s
 Per request:
 1. Reject any request without a current or previous secret origin header.
 2. Generate a request id; send it to the Origin as `X-Tunnel-Request-Id`.
-3. Strongly consistent `GetItem` on the Tunnel item: visitor list (the Owner always passes), state, generation and supported protocol version. No caching, so removal is seen as soon as the update commits. Unclaimed, `connecting` or offline returns the "nothing is serving here" page; a protocol version the bridge does not speak returns the "update your CLI" page.
+3. Strongly consistent `GetItem` on the Tunnel item: visitor list (the Owner always passes), state, generation and supported protocol version. No caching, so removal is seen as soon as the update commits. Unclaimed, `connecting` or offline returns the "Not Active" page; a protocol version the bridge does not speak returns the "update your CLI" page.
 4. Reject request bodies over 4 MB with 413 before touching MQTT. The cap is below Lambda's 6 MB invocation limit because the event body is base64-encoded.
 5. Generate a `stream_id`, subscribe to `t/v1/{name}/s/{stream_id}`, then publish `REQ_HEAD` and body `DATA` to `t/v1/{name}/g/{gen}/req`.
-6. Wait up to 3 s for the CLI's `ACK` or `ERROR`. No `ACK` sends `CANCEL` and returns the "nothing is serving here" 504. A CLI `ERROR` maps to its status and page.
+6. Wait up to 3 s for the CLI's `ACK` or `ERROR`. No `ACK` sends `CANCEL` and returns the "Not Active" 504. A CLI `ERROR` maps to its status and page.
 7. Reassemble response frames by seq and stream them to the Visitor. The `ACK` is sent only after bytes drain to the response stream.
 8. While the stream is open, re-read the Tunnel item and the kill flag every 30 s (one strongly consistent `BatchGetItem`). Send `CANCEL` and close the stream if the Visitor was removed, the Tunnel was released, the generation changed, or the kill flag is set.
 9. Deadlines: 50 s from request start to `RES_HEAD`, after which the bridge returns its own 504; 30 s for a request body to complete; 2 s for a missing seq; 45 s of silence.
