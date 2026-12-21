@@ -6,9 +6,10 @@ import { fromEnv } from "@aws-sdk/credential-provider-env";
 import { createDynamoRegistry } from "./dynamo-registry.ts";
 import { createMqttTransport } from "./mqtt-transport.ts";
 import { createPageStore } from "./pages.ts";
-import type { BridgeDeps, BridgeTransport, Scheduler } from "./ports.ts";
+import type { BridgeDeps, Scheduler } from "./ports.ts";
 import { createBucketPageLoader } from "./s3-pages.ts";
 import { createSecretsLoader } from "./secrets-manager.ts";
+import { createTransportCache } from "./transport-cache.ts";
 
 const DEFAULT_INGRESS_HEADER = "x-tunnel-ingress";
 
@@ -35,22 +36,14 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
   const iotEndpoint = required(env, "IOT_ENDPOINT");
   const credentials = fromEnv();
 
-  let transport: Promise<BridgeTransport> | undefined;
-  const connect = (): Promise<BridgeTransport> => {
-    transport ??= createMqttTransport({
+  const connect = createTransportCache(() =>
+    createMqttTransport({
       endpoint: iotEndpoint,
       region,
       credentials,
       clientId: `br_${randomBytes(8).toString("hex")}`,
-      onClosed: () => {
-        transport = undefined;
-      },
-    }).catch((error: unknown) => {
-      transport = undefined;
-      throw error;
-    });
-    return transport;
-  };
+    }),
+  );
 
   return {
     secretHeader: (env.INGRESS_HEADER ?? DEFAULT_INGRESS_HEADER).toLowerCase(),

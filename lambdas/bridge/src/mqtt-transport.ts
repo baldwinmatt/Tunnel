@@ -7,6 +7,7 @@ import type { BridgeTransport, MessageListener } from "./ports.ts";
 
 /** The slice of mqtt.js's client the transport uses, so tests can stub it. */
 export interface MqttClientLike {
+  readonly connected: boolean;
   on(event: "message", handler: (topic: string, payload: Uint8Array) => void): unknown;
   on(event: "close", handler: () => void): unknown;
   on(event: "error", handler: (error: Error) => void): unknown;
@@ -23,8 +24,6 @@ export interface MqttTransportOptions {
   credentials: AwsCredentialIdentityProvider;
   /** Must start with `br_`: the bridge role's `iot:Connect` is scoped to `client/br_*`. */
   clientId: string;
-  /** Runs once when the connection ends, whatever the cause. */
-  onClosed?: () => void;
   now?: () => Date;
   connect?: (url: string, options: mqtt.IClientOptions) => Promise<MqttClientLike>;
 }
@@ -82,15 +81,16 @@ export async function createMqttTransport(options: MqttTransportOptions): Promis
   });
 
   const listeners = new Map<string, MessageListener>();
+  let closed = false;
   // An unhandled `error` event would crash the execution environment. The failure also ends in `close`,
   // which is where recovery happens; the error itself can carry the presigned URL, so it is not logged.
   client.on("error", () => undefined);
   client.on("message", (topic, payload) => listeners.get(topic)?.onMessage(payload));
   client.on("close", () => {
+    closed = true;
     const lost = [...listeners.values()];
     listeners.clear();
     lost.forEach((listener) => listener.onLost());
-    options.onClosed?.();
   });
 
   return {
@@ -114,6 +114,7 @@ export async function createMqttTransport(options: MqttTransportOptions): Promis
     async close() {
       await client.endAsync();
     },
+    isConnected: () => !closed && client.connected,
   };
 }
 

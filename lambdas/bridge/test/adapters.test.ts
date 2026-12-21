@@ -179,6 +179,7 @@ describe("MQTT transport", () => {
   function stubClient() {
     const handlers: Record<string, (...args: never[]) => void> = {};
     const client = {
+      connected: true,
       on: vi.fn((event: string, handler: (...args: never[]) => void) => {
         handlers[event] = handler;
       }),
@@ -229,34 +230,45 @@ describe("MQTT transport", () => {
     expect(mocks.endAsync).toHaveBeenCalled();
   });
 
-  it("tells every subscriber and the owner of the transport when the connection closes", async () => {
+  it("tells every subscriber, and reports itself disconnected, when the connection closes", async () => {
     const { client, handlers } = stubClient();
-    const onClosed = vi.fn();
     const transport = await createMqttTransport({
       endpoint: "iot.example.test",
       region: "r-1",
       credentials,
       clientId: "br_abc",
-      onClosed,
       now,
       connect: vi.fn().mockResolvedValue(client),
     });
     const listener = { onMessage: vi.fn(), onLost: vi.fn() };
     await transport.subscribe("t/v1/demo/s/aa", listener);
+    expect(transport.isConnected()).toBe(true);
     (handlers.close as () => void)();
     expect(listener.onLost).toHaveBeenCalledTimes(1);
-    expect(onClosed).toHaveBeenCalledTimes(1);
+    expect(transport.isConnected()).toBe(false);
   });
 
-  it("handles client errors without throwing and recovers through close", async () => {
-    const { client, handlers } = stubClient();
-    const onClosed = vi.fn();
+  it("reports a client the library already knows is disconnected", async () => {
+    const { client } = stubClient();
     const transport = await createMqttTransport({
       endpoint: "iot.example.test",
       region: "r-1",
       credentials,
       clientId: "br_abc",
-      onClosed,
+      now,
+      connect: vi.fn().mockResolvedValue(client),
+    });
+    (client as { connected: boolean }).connected = false;
+    expect(transport.isConnected()).toBe(false);
+  });
+
+  it("handles client errors without throwing and recovers through close", async () => {
+    const { client, handlers } = stubClient();
+    const transport = await createMqttTransport({
+      endpoint: "iot.example.test",
+      region: "r-1",
+      credentials,
+      clientId: "br_abc",
       now,
       connect: vi.fn().mockResolvedValue(client),
     });
@@ -276,7 +288,6 @@ describe("MQTT transport", () => {
 
     (handlers.close as () => void)();
     expect(listener.onLost).toHaveBeenCalledTimes(1);
-    expect(onClosed).toHaveBeenCalledTimes(1);
   });
 
   it("forgets a subscription whose SUBACK failed", async () => {

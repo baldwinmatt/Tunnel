@@ -54,6 +54,10 @@ class BrokerTransport implements BridgeTransport {
   ) {}
 
   publish(topic: string, payload: Uint8Array): Promise<void> {
+    if (this.world.publishFailures > 0) {
+      this.world.publishFailures -= 1;
+      return Promise.reject(new Error("publish failed"));
+    }
     this.world.transportEvents.push(`publish ${topic}`);
     const outcome = this.world.broker.publish(
       this.connection,
@@ -68,6 +72,10 @@ class BrokerTransport implements BridgeTransport {
   }
 
   subscribe(topic: string, listener: MessageListener): Promise<() => Promise<void>> {
+    if (this.world.subscribeFailures > 0) {
+      this.world.subscribeFailures -= 1;
+      return Promise.reject(new Error("subscribe failed"));
+    }
     this.world.transportEvents.push(`subscribe ${topic}`);
     this.world.broker.subscribe(this.connection, topic);
     const entry = { topic, listener };
@@ -80,6 +88,10 @@ class BrokerTransport implements BridgeTransport {
 
   close(): Promise<void> {
     return Promise.resolve();
+  }
+
+  isConnected(): boolean {
+    return this.world.transportConnected;
   }
 }
 
@@ -220,6 +232,12 @@ export class World {
   readonly transportEvents: string[] = [];
   registryReads: string[] = [];
   connects = 0;
+  /** One entry per `connect` call: whether a fresh connection was demanded. */
+  readonly connectCalls: boolean[] = [];
+  connectDelayMs = 0;
+  subscribeFailures = 0;
+  publishFailures = 0;
+  transportConnected = true;
   pageReads: string[] = [];
   secretLoads = 0;
   private idCounter = 0;
@@ -262,9 +280,13 @@ export class World {
           error: "PAGE:error",
         });
       }),
-      connect: () => {
+      connect: async (fresh = false) => {
         this.connects += 1;
-        return Promise.resolve(transport);
+        this.connectCalls.push(fresh);
+        if (this.connectDelayMs > 0) {
+          await new Promise<void>((resolve) => this.scheduler.after(this.connectDelayMs, resolve));
+        }
+        return transport;
       },
       scheduler: this.scheduler,
       randomBytes: (length) => {

@@ -37,14 +37,15 @@ export async function handleVisitorRequest(
   const tunnelName = tunnelNameFromHost(tunnelHost);
   const visitor = event.headers["x-tunnel-user"]?.toLowerCase();
 
-  const tracked = trackStart(sink);
+  const tracked = trackSink(sink);
   let outcome: StreamOutcome;
   try {
-    outcome = await serve(event, tracked.sink, deps, {
+    outcome = await serve(event, tracked, deps, {
       requestId,
       tunnelName,
       tunnelHost,
       visitor,
+      startedAt,
     });
   } catch {
     outcome = await recoverFromFailure(tracked, deps, requestId);
@@ -90,11 +91,12 @@ interface RequestContext {
   tunnelName: string | undefined;
   tunnelHost: string;
   visitor: string | undefined;
+  startedAt: number;
 }
 
 async function serve(
   event: FunctionUrlEvent,
-  sink: ResponseSink,
+  sink: TrackedSink,
   deps: BridgeDeps,
   context: RequestContext,
 ): Promise<StreamOutcome> {
@@ -113,28 +115,44 @@ async function serve(
   if (decodedBodySize(event) > MAX_REQUEST_BODY_BYTES)
     return answer(RESPONSES.tooLarge, "too_large");
 
-  const streamId = deps.randomBytes(STREAM_ID_BYTES);
   const head = buildRequestHead(event, {
     requestId,
     secretHeader: deps.secretHeader,
     tunnelHost: context.tunnelHost,
   });
-  const requestFrames = buildRequestFrames(streamId, head, decodeBody(event));
-  if (!requestFrames) return answer(RESPONSES.headTooLarge, "head_too_large");
+  const body = decodeBody(event);
 
-  const transport = await deps.connect();
-  const stream = new BridgeStream({
-    tunnelName,
-    generation: verdict.generation,
-    requestId,
-    streamId,
-    requestFrames,
-    transport,
-    sink,
-    pages: deps.pages,
-    scheduler: deps.scheduler,
-  });
-  return stream.run();
+  // A connection that proved unusable before any request byte was sent is replaced once. After REQ_HEAD
+  // is out the request is never replayed: it may not be safe to repeat.
+  for (const fresh of [false, true]) {
+    if (sink.closed()) return viewerGone();
+    const streamId = deps.randomBytes(STREAM_ID_BYTES);
+    const requestFrames = buildRequestFrames(streamId, head, body);
+    if (!requestFrames) return answer(RESPONSES.headTooLarge, "head_too_large");
+
+    const transport = await deps.connect(fresh).catch(() => undefined);
+    if (sink.closed()) return viewerGone();
+    if (!transport) continue;
+
+    const outcome = await new BridgeStream({
+      tunnelName,
+      generation: verdict.generation,
+      requestId,
+      startedAt: context.startedAt,
+      streamId,
+      requestFrames,
+      transport,
+      sink,
+      pages: deps.pages,
+      scheduler: deps.scheduler,
+    }).run();
+    if (outcome) return outcome;
+  }
+  return answer(RESPONSES.badGateway, "publish_failed");
+}
+
+function viewerGone(): StreamOutcome {
+  return { status: 0, bytes: 0, framesLost: 0, duplicatesDropped: 0, closeReason: "viewer_closed" };
 }
 
 /**
@@ -181,10 +199,26 @@ async function answerWithPage(
   };
 }
 
-/** Remembers whether the response was started, since a second `start` is an error in the Lambda runtime. */
-function trackStart(sink: ResponseSink): { sink: ResponseSink; started: () => boolean } {
+interface TrackedSink extends ResponseSink {
+  started(): boolean;
+  /** True once the Visitor's connection has closed, however long ago. */
+  closed(): boolean;
+}
+
+/**
+ * Registered at request start so a Visitor who leaves during setup is noticed. A listener added after the
+ * close is told at once. Also remembers whether the response was started, since a second `start` is an
+ * error in the Lambda runtime.
+ */
+function trackSink(sink: ResponseSink): TrackedSink {
   let started = false;
-  const wrapped: ResponseSink = {
+  let closed = false;
+  const listeners: (() => void)[] = [];
+  sink.onClose(() => {
+    closed = true;
+    listeners.splice(0).forEach((listener) => listener());
+  });
+  return {
     start: (head) => {
       started = true;
       sink.start(head);
@@ -192,14 +226,18 @@ function trackStart(sink: ResponseSink): { sink: ResponseSink; started: () => bo
     write: (chunk) => sink.write(chunk),
     end: () => sink.end(),
     destroy: () => sink.destroy(),
-    onClose: (listener) => sink.onClose(listener),
+    onClose: (listener) => {
+      if (closed) listener();
+      else listeners.push(listener);
+    },
+    started: () => started,
+    closed: () => closed,
   };
-  return { sink: wrapped, started: () => started };
 }
 
 /** The last resort: answer with the error page if nothing was sent yet, otherwise abort; always report. */
 async function recoverFromFailure(
-  tracked: { sink: ResponseSink; started: () => boolean },
+  tracked: TrackedSink,
   deps: BridgeDeps,
   requestId: string,
 ): Promise<StreamOutcome> {
@@ -212,13 +250,13 @@ async function recoverFromFailure(
   };
   if (!tracked.started()) {
     try {
-      await respondWithPage(tracked.sink, deps.pages, RESPONSES.badGateway, requestId);
+      await respondWithPage(tracked, deps.pages, RESPONSES.badGateway, requestId);
       outcome.status = RESPONSES.badGateway.status;
       return outcome;
     } catch {
       // Fall through to aborting the response.
     }
   }
-  tracked.sink.destroy();
+  tracked.destroy();
   return outcome;
 }

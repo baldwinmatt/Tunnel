@@ -73,6 +73,8 @@ export interface StreamParams {
   tunnelName: string;
   generation: string;
   requestId: string;
+  /** When the Visitor's request arrived; the response deadlines run from here, not from when setup ended. */
+  startedAt: number;
   streamId: Uint8Array;
   /** Encoded request frames in seq order. */
   requestFrames: readonly Uint8Array[];
@@ -98,6 +100,9 @@ const CLI_ERROR_RESPONSES: ReadonlyMap<string, PageResponse> = new Map<string, P
 
 /** Frames the sequencer may hold plus the CLI's window: more than this undrained means it ignores ACKs. */
 const MAX_UNDRAINED_FRAMES = RECEIVE_BUFFER_FRAMES + SEND_WINDOW;
+
+/** Node timers can fire a millisecond before their deadline; that must not lose the deadline. */
+const TIMER_EARLY_TOLERANCE_MS = 1;
 
 /** Status codes below this are interim responses, which a Function URL response cannot carry. */
 const MIN_FINAL_STATUS = 200;
@@ -130,6 +135,7 @@ export class BridgeStream {
   private publishingRequestFrame = false;
   private nextPublishAt = 0;
 
+  private nothingSent = false;
   private readonly inbox: ContentItem[] = [];
   private draining = false;
   private framesSinceAck = 0;
@@ -142,7 +148,11 @@ export class BridgeStream {
     this.streamTopic = `t/v1/${params.tunnelName}/s/${streamHex}`;
   }
 
-  async run(): Promise<StreamOutcome> {
+  /**
+   * Resolves with the outcome, or `undefined` when the transport failed before any byte of the request was
+   * sent. Nothing has been written to the Visitor then, so the caller may retry on a fresh connection.
+   */
+  async run(): Promise<StreamOutcome | undefined> {
     try {
       this.unsubscribe = await this.params.transport.subscribe(this.streamTopic, {
         onMessage: (payload) => this.onMessage(payload),
@@ -150,14 +160,14 @@ export class BridgeStream {
           void this.finish("transport_lost", RESPONSES.badGateway, { notifyCli: false }),
       });
     } catch {
-      await this.finish("publish_failed", RESPONSES.badGateway, { notifyCli: false });
+      return undefined;
     }
-    if (!this.finished) this.begin();
+    this.begin();
     await this.settled;
     this.timers.stopAll();
     // Best effort: the subscription dies with the connection, and the stream id is never reused.
     await this.unsubscribe?.().catch(() => undefined);
-    return this.outcome;
+    return this.nothingSent ? undefined : this.outcome;
   }
 
   /** Ends the stream from outside, for the re-check loop and kill switch to come. */
@@ -168,25 +178,30 @@ export class BridgeStream {
   private begin(): void {
     const { sink } = this.params;
     sink.onClose(() => void this.finish("viewer_closed", RESPONSES.badGateway));
+    if (this.finished) return;
     this.timers.start("ack", ACK_WAIT_MS, () => void this.finish("no_ack", RESPONSES.noAck));
     this.timers.start(
       "head",
-      RESPONSE_HEAD_DEADLINE_MS,
+      this.remaining(RESPONSE_HEAD_DEADLINE_MS),
       () => void this.finish("head_timeout", RESPONSES.timeout),
     );
     this.timers.start(
       "body",
-      REQUEST_BODY_DEADLINE_MS,
+      this.remaining(REQUEST_BODY_DEADLINE_MS),
       () => void this.finish("request_body_timeout", RESPONSES.timeout),
     );
     this.timers.start(
       "duration",
-      MAX_STREAM_DURATION_MS,
+      this.remaining(MAX_STREAM_DURATION_MS),
       () => void this.finish("max_duration", RESPONSES.timeout, { clean: true }),
     );
     this.startSilenceTimer();
     this.schedulePing();
     this.pumpRequest();
+  }
+
+  private remaining(limitMs: number): number {
+    return Math.max(0, limitMs - (this.params.scheduler.now() - this.params.startedAt));
   }
 
   private startSilenceTimer(): void {
@@ -292,12 +307,13 @@ export class BridgeStream {
       return;
     }
     this.timers.start("gap", Math.max(0, deadline - this.params.scheduler.now()), () => {
-      try {
-        this.sequencer.checkGap(this.params.scheduler.now());
-      } catch {
-        this.outcome.framesLost = Math.max(1, this.sequencer.missingCount());
-        void this.finish("gap_timeout", RESPONSES.badGateway);
+      const early = deadline - this.params.scheduler.now();
+      if (early > TIMER_EARLY_TOLERANCE_MS) {
+        this.watchGap();
+        return;
       }
+      this.outcome.framesLost = Math.max(1, this.sequencer.missingCount());
+      void this.finish("gap_timeout", RESPONSES.badGateway);
     });
   }
 
@@ -414,6 +430,10 @@ export class BridgeStream {
     try {
       await this.params.transport.publish(this.requestTopic, frame);
     } catch {
+      if (this.nextRequestSeq === 0) {
+        this.abandonBeforeSending();
+        return;
+      }
       await this.finish("publish_failed", RESPONSES.badGateway, { notifyCli: false });
       return;
     }
@@ -429,6 +449,15 @@ export class BridgeStream {
       return;
     }
     this.pumpRequest();
+  }
+
+  /** Ends the stream without touching the Visitor's response, so the request can be retried elsewhere. */
+  private abandonBeforeSending(): void {
+    if (this.finished) return;
+    this.finished = true;
+    this.nothingSent = true;
+    this.timers.stopAll();
+    this.settle();
   }
 
   private publishControl(type: number, payload: Uint8Array = new Uint8Array()): Promise<void> {

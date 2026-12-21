@@ -8,6 +8,8 @@ interface Timer {
 
 /** A hand-advanced clock whose timers fire in due order; nothing here sleeps. */
 export class ManualScheduler implements Scheduler {
+  /** Makes every timer fire this many ms before its deadline, as a real event loop sometimes does. */
+  earlyByMs = 0;
   private current = 1_800_000_000_000;
   private timers: Timer[] = [];
   private nextOrder = 0;
@@ -17,7 +19,11 @@ export class ManualScheduler implements Scheduler {
   }
 
   after(delayMs: number, callback: () => void): () => void {
-    const timer: Timer = { at: this.current + delayMs, order: this.nextOrder++, callback };
+    const timer: Timer = {
+      at: this.current + Math.max(0, delayMs - this.earlyByMs),
+      order: this.nextOrder++,
+      callback,
+    };
     this.timers.push(timer);
     return () => {
       this.timers = this.timers.filter((candidate) => candidate !== timer);

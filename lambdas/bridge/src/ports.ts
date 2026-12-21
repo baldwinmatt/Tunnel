@@ -12,6 +12,8 @@ export interface BridgeTransport {
   /** Resolves once the subscription is active, so a publish that follows cannot race its reply. */
   subscribe(topic: string, listener: MessageListener): Promise<Unsubscribe>;
   close(): Promise<void>;
+  /** False once the connection has dropped, including drops nobody has noticed yet. */
+  isConnected(): boolean;
 }
 
 export type Unsubscribe = () => Promise<void>;
@@ -72,7 +74,8 @@ export interface BridgeDeps {
   loadSecrets(): Promise<IngressSecrets>;
   registry: Registry;
   pages: PageStore;
-  connect(): Promise<BridgeTransport>;
+  /** `fresh` discards any cached connection first, for a retry after one proved unusable. */
+  connect(fresh?: boolean): Promise<BridgeTransport>;
   scheduler: Scheduler;
   randomBytes(length: number): Uint8Array;
   log(line: LogLine): void;
