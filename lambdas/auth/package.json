@@ -1,0 +1,25 @@
+{
+  "name": "@tunnel/auth",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Auth Lambda: login host, Grants and Sessions for Tunnel hosts.",
+  "main": "./src/handler.ts",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "gate": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-cloudfront-keyvaluestore": "^3.1195.0",
+    "@aws-sdk/client-dynamodb": "^3.1195.0",
+    "@aws-sdk/client-secrets-manager": "^3.1195.0",
+    "@aws-sdk/signature-v4a": "^3.972.0"
+  }
+}
