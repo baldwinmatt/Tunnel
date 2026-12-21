@@ -712,3 +712,70 @@ describe("generic errors and logs", () => {
     }
   });
 });
+
+describe("login-host routes ignore Tunnel-host headers", () => {
+  const forged = { "x-tunnel-host": "other.t.example.test", "x-tunnel-user": "owner@example.test" };
+
+  it("changes nothing on /login, /callback and /logout", async () => {
+    const plain = new World();
+    const spoofed = new World();
+    const query = { return_to: RETURN_TO, nh: NONCE_HASH };
+
+    const [loginPlain, loginSpoofed] = [
+      await plain.handle({ path: "/login", query }),
+      await spoofed.handle({ path: "/login", query, headers: forged }),
+    ];
+    expect(loginSpoofed).toEqual(loginPlain);
+
+    const state = plain.identity.authorizeCalls[0]!.state;
+    const callbackRequest = {
+      path: "/callback",
+      query: { code: "code-1", state },
+      cookies: [cookiePair(loginPlain, STATE_COOKIE)!],
+    };
+    const [callbackPlain, callbackSpoofed] = [
+      await plain.handle(callbackRequest),
+      await spoofed.handle({ ...callbackRequest, headers: forged }),
+    ];
+    expect(callbackSpoofed).toEqual(callbackPlain);
+
+    const logoutRequest = { path: "/logout", query: { return_to: RETURN_TO } };
+    expect(await spoofed.handle({ ...logoutRequest, headers: forged })).toEqual(
+      await plain.handle(logoutRequest),
+    );
+  });
+});
+
+describe("callback failures clear the login state cookie", () => {
+  it("also when an unexpected error reaches the outer handler", async () => {
+    const world = new World();
+    const login = await startLogin(world);
+    world.keysFail = true;
+    const response = await world.handle({
+      path: "/callback",
+      query: { code: "c", state: world.identity.authorizeCalls[0]!.state },
+      cookies: [cookiePair(login, STATE_COOKIE)!],
+    });
+    expect(response.statusCode).toBe(500);
+    expect(response.cookies).toEqual([
+      `${STATE_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`,
+    ]);
+  });
+
+  it("also when the identity provider throws", async () => {
+    const world = new World();
+    const login = await startLogin(world);
+    world.identity.exchange = async () => {
+      throw new Error("timeout");
+    };
+    const response = await world.handle({
+      path: "/callback",
+      query: { code: "c", state: world.identity.authorizeCalls[0]!.state },
+      cookies: [cookiePair(login, STATE_COOKIE)!],
+    });
+    expect(response.statusCode).toBe(500);
+    expect(response.cookies).toContain(
+      `${STATE_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`,
+    );
+  });
+});

@@ -36,16 +36,16 @@ const SESSION_SECONDS = 12 * 60 * 60;
 const GRANT_SECONDS = 60;
 const JTI_RETENTION_SECONDS = 2 * 60;
 const LOGIN_STATE_SECONDS = 10 * 60;
-const NONCE_NAME_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const NONCE_HASH_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 type Route = (event: AuthEvent, deps: AuthDeps) => Promise<AuthResponse>;
 
-const ROUTES: Record<string, { name: string; handle: Route }> = {
-  "/login": { name: "login", handle: login },
-  "/callback": { name: "callback", handle: callback },
-  "/logout": { name: "logout", handle: loginHostLogout },
-  "/_tunnel/grant": { name: "grant", handle: grant },
-  "/_tunnel/logout": { name: "tunnel_logout", handle: tunnelLogout },
+const ROUTES: Record<string, Route> = {
+  "/login": login,
+  "/callback": callback,
+  "/logout": loginHostLogout,
+  "/_tunnel/grant": grant,
+  "/_tunnel/logout": tunnelLogout,
 };
 
 /**
@@ -67,10 +67,11 @@ export async function handleAuthRequest(event: AuthEvent, deps: AuthDeps): Promi
     }
     const route = ROUTES[event.rawPath];
     if (!route) return denied(deps, "unknown", "no_route", 404);
-    return await route.handle(event, deps);
+    return await route(event, deps);
   } catch (error) {
     deps.log({ outcome: "error", error: error instanceof Error ? error.name : "unknown" });
-    return respond(500, "text/html; charset=utf-8", GENERIC_PAGE);
+    const cookies = event.rawPath === "/callback" ? [clearCookie(LOGIN_STATE_COOKIE)] : [];
+    return { ...respond(500, "text/html; charset=utf-8", GENERIC_PAGE), cookies };
   }
 }
 
@@ -78,7 +79,7 @@ async function login(event: AuthEvent, deps: AuthDeps): Promise<AuthResponse> {
   const params = new URLSearchParams(event.rawQueryString);
   const target = parseReturnTo(single(params, "return_to") ?? "", deps.parentDomain);
   const nonceHash = single(params, "nh");
-  if (!target || !nonceHash || !NONCE_NAME_PATTERN.test(nonceHash)) {
+  if (!target || !nonceHash || !NONCE_HASH_PATTERN.test(nonceHash)) {
     return denied(deps, "login", "bad_target");
   }
 
@@ -90,7 +91,10 @@ async function login(event: AuthEvent, deps: AuthDeps): Promise<AuthResponse> {
     deps.clock.nowSeconds(),
   );
   if (loginSession?.h === deps.loginHost) {
-    return grantRedirect(deps, "login", loginSession.e, loginSession.x, target, nonceHash, []);
+    return grantRedirect(deps, "login", loginSession.e, loginSession.x, target, nonceHash, {
+      clearing: [],
+      setting: [],
+    });
   }
 
   const state = randomToken(deps);
@@ -142,10 +146,10 @@ async function callback(event: AuthEvent, deps: AuthDeps): Promise<AuthResponse>
     { e: email, h: deps.loginHost, x: loginExpiry },
     await deps.keys.current(),
   );
-  return grantRedirect(deps, "callback", email, loginExpiry, stored.target, stored.nonceHash, [
-    ...clearState,
-    setCookie(LOGIN_SESSION_COOKIE, loginSession, SESSION_SECONDS),
-  ]);
+  return grantRedirect(deps, "callback", email, loginExpiry, stored.target, stored.nonceHash, {
+    clearing: clearState,
+    setting: [setCookie(LOGIN_SESSION_COOKIE, loginSession, SESSION_SECONDS)],
+  });
 }
 
 async function grant(event: AuthEvent, deps: AuthDeps): Promise<AuthResponse> {
@@ -202,11 +206,11 @@ async function grantRedirect(
   loginExpiry: number,
   target: ReturnTarget,
   nonceHash: string,
-  cookies: string[],
+  cookies: { clearing: string[]; setting: string[] },
 ): Promise<AuthResponse> {
   const allowed =
     email === deps.registry.ownerEmail.toLowerCase() || (await deps.registry.isAllowed(email));
-  if (!allowed) return denied(deps, route, "not_allowed", 403, cookies.filter(isClearing));
+  if (!allowed) return denied(deps, route, "not_allowed", 403, cookies.clearing);
 
   const grantToken = signToken(
     "grant",
@@ -222,7 +226,7 @@ async function grantRedirect(
   );
   deps.log({ route, outcome: "grant_issued" });
   const location = `https://${target.host}/_tunnel/grant?g=${grantToken}&to=${encodeURIComponent(target.pathAndQuery)}`;
-  return redirect(location, cookies);
+  return redirect(location, [...cookies.clearing, ...cookies.setting]);
 }
 
 interface LoginState {
@@ -251,7 +255,7 @@ function parseLoginState(cookie: string | undefined, deps: AuthDeps): LoginState
     return undefined;
   }
   const target = parseReturnTo(r, deps.parentDomain);
-  if (!target || !NONCE_NAME_PATTERN.test(n)) return undefined;
+  if (!target || !NONCE_HASH_PATTERN.test(n)) return undefined;
   return { state: s, codeVerifier: v, nonceHash: n, target };
 }
 
@@ -270,10 +274,6 @@ function randomToken(deps: AuthDeps, bytes = 32): string {
 function single(params: URLSearchParams, name: string): string | undefined {
   const values = params.getAll(name);
   return values.length === 1 ? values[0] : undefined;
-}
-
-function isClearing(cookie: string): boolean {
-  return cookie.endsWith("Max-Age=0");
 }
 
 function denied(

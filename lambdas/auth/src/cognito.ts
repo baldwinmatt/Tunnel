@@ -1,5 +1,10 @@
 import type { Clock, IdentityProvider } from "./ports.ts";
 
+const REQUEST_TIMEOUT_MS = 5000;
+const MAX_RESPONSE_BYTES = 64 * 1024;
+/** Printable ASCII only, checked before any case folding: U+212A lowercases to an ASCII `k`. */
+const EMAIL_PATTERN = /^[\x21-\x7e]+$/;
+
 interface CognitoOptions {
   /** Hostname of the Cognito domain, without scheme. */
   domain: string;
@@ -11,8 +16,8 @@ interface CognitoOptions {
 }
 
 /**
- * The ID token comes straight from the token endpoint over TLS in exchange for a PKCE-bound code, so its
- * signature is not re-verified (OpenID Connect Core 3.1.3.7); issuer, audience, expiry and `email_verified` are. No nonce is sent, so none is checked.
+ * The ID token arrives straight from the token endpoint over TLS, so its signature is not re-verified
+ * (OpenID Connect Core 3.1.3.7). Its claims are.
  */
 export function createCognitoIdentity(options: CognitoOptions): IdentityProvider {
   const { domain, clientId } = options;
@@ -42,10 +47,13 @@ export function createCognitoIdentity(options: CognitoOptions): IdentityProvider
           code_verifier: codeVerifier,
           redirect_uri: redirectUri,
         }).toString(),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
       if (!response.ok) return undefined;
 
-      const { id_token: idToken } = (await response.json()) as { id_token?: unknown };
+      const body = await readBounded(response);
+      if (body === undefined) return undefined;
+      const { id_token: idToken } = JSON.parse(body) as { id_token?: unknown };
       return typeof idToken === "string" ? verifiedEmail(idToken, options) : undefined;
     },
   };
@@ -62,8 +70,33 @@ function verifiedEmail(idToken: string, options: CognitoOptions): string | undef
   }
   const verified = claims.email_verified === true || claims.email_verified === "true";
   const current = typeof claims.exp === "number" && claims.exp > options.clock.nowSeconds();
-  if (!verified || !current || claims.aud !== options.clientId || claims.iss !== options.issuer) {
+  if (
+    claims.token_use !== "id" ||
+    !verified ||
+    !current ||
+    claims.aud !== options.clientId ||
+    claims.iss !== options.issuer
+  ) {
     return undefined;
   }
-  return typeof claims.email === "string" && claims.email !== "" ? claims.email : undefined;
+  return typeof claims.email === "string" && EMAIL_PATTERN.test(claims.email)
+    ? claims.email
+    : undefined;
+}
+
+/** `undefined` once the body passes the size limit; the rest of it is never read. */
+async function readBounded(response: Response): Promise<string | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (let part = await reader.read(); !part.done; part = await reader.read()) {
+    total += part.value.length;
+    if (total > MAX_RESPONSE_BYTES) {
+      await reader.cancel();
+      return undefined;
+    }
+    chunks.push(part.value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }

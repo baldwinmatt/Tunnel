@@ -38,6 +38,19 @@ describe("nonceHash", () => {
   }
 });
 
+describe("verifyToken key hygiene", () => {
+  it("ignores keys shorter than 32 bytes", () => {
+    const short = Buffer.alloc(16, 1);
+    const token = signToken(
+      "session",
+      { e: "a@example.test", h: "demo.t.example.test", x: 2_000_000_000 },
+      short,
+    );
+    expect(verifyToken("session", token, [short], 1_800_000_000)).toBeUndefined();
+    expect(verifyToken("session", token, [Buffer.alloc(0)], 1_800_000_000)).toBeUndefined();
+  });
+});
+
 describe("verifyToken", () => {
   it("accepts only keys it is given", () => {
     const vector = tokenVectors.find((candidate) => candidate.name === "session_valid")!;

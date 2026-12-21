@@ -139,6 +139,40 @@ describe("KeyValueStore signing keys", () => {
     }
   });
 
+  it("treats an empty, short or non-canonical previous key as absent", async () => {
+    const bad = [
+      "",
+      Buffer.alloc(31, 2).toString("base64"),
+      `${PREVIOUS.toString("base64")}\n`,
+      "!!!!".repeat(12),
+    ];
+    for (const previous of bad) {
+      const send = store({ current: CURRENT.toString("base64"), previous });
+      const keys = createKvsSigningKeys({ send }, "arn:example", clock().clock);
+      expect(await keys.previous()).toBeUndefined();
+    }
+  });
+
+  it("keeps an empty, short or non-canonical current key fatal", async () => {
+    const bad = [
+      "",
+      Buffer.alloc(31, 1).toString("base64"),
+      `${CURRENT.toString("base64")}\n`,
+      CURRENT.toString("base64url"),
+      "!!!!".repeat(12),
+    ];
+    for (const current of bad) {
+      const keys = createKvsSigningKeys({ send: store({ current }) }, "arn:example", clock().clock);
+      await expect(keys.current()).rejects.toThrow(/signing key current/);
+    }
+  });
+
+  it("never puts key material in an error message", async () => {
+    const current = Buffer.alloc(16, 9).toString("base64");
+    const keys = createKvsSigningKeys({ send: store({ current }) }, "arn:example", clock().clock);
+    await expect(keys.current()).rejects.not.toThrow(current);
+  });
+
   it("does not hide a failure to read previous", async () => {
     const send = store({ current: CURRENT.toString("base64"), previous: new Error("kvs down") });
     const keys = createKvsSigningKeys({ send }, "arn:example", clock().clock);
@@ -215,6 +249,7 @@ describe("Cognito identity provider", () => {
         aud: "client-1",
         iss: ISSUER,
         exp,
+        token_use: "id",
       }),
     });
     const email = await createCognitoIdentity({ ...options, fetch }).exchange({
@@ -247,6 +282,7 @@ describe("Cognito identity provider", () => {
         aud: "client-1",
         iss: ISSUER,
         exp,
+        token_use: "id",
       }),
     });
     expect(await createCognitoIdentity({ ...options, fetch }).exchange(exchangeParams)).toBe(
@@ -254,7 +290,15 @@ describe("Cognito identity provider", () => {
     );
   });
 
-  const good = { email: "a@example.test", email_verified: true, aud: "client-1", iss: ISSUER, exp };
+  const good = {
+    email: "a@example.test",
+    email_verified: true,
+    aud: "client-1",
+    iss: ISSUER,
+    exp,
+    token_use: "id",
+  };
+  const { token_use: _omitted, ...withoutTokenUse } = good;
   const exchangeParams = {
     code: "c",
     codeVerifier: "v",
@@ -265,13 +309,28 @@ describe("Cognito identity provider", () => {
     [
       "unverified email",
       200,
-      { email: "a@example.test", email_verified: false, aud: "client-1", iss: ISSUER, exp },
+      {
+        email: "a@example.test",
+        email_verified: false,
+        aud: "client-1",
+        iss: ISSUER,
+        exp,
+        token_use: "id",
+      },
     ],
-    ["no email_verified", 200, { email: "a@example.test", aud: "client-1", iss: ISSUER, exp }],
-    ["no email", 200, { email_verified: true, aud: "client-1", iss: ISSUER, exp }],
+    [
+      "no email_verified",
+      200,
+      { email: "a@example.test", aud: "client-1", iss: ISSUER, exp, token_use: "id" },
+    ],
+    ["no email", 200, { email_verified: true, aud: "client-1", iss: ISSUER, exp, token_use: "id" }],
     ["wrong audience", 200, { ...good, aud: "other" }],
     ["wrong issuer", 200, { ...good, iss: "https://evil.example.test/pool-1" }],
-    ["no issuer", 200, { email: "a@example.test", email_verified: true, aud: "client-1", exp }],
+    [
+      "no issuer",
+      200,
+      { email: "a@example.test", email_verified: true, aud: "client-1", exp, token_use: "id" },
+    ],
     ["expired", 200, { ...good, exp: 1_800_000_000 }],
     [
       "no exp",
@@ -281,13 +340,25 @@ describe("Cognito identity provider", () => {
     [
       "non-string email",
       200,
-      { email: 7, email_verified: true, aud: "client-1", iss: ISSUER, exp },
+      { email: 7, email_verified: true, aud: "client-1", iss: ISSUER, exp, token_use: "id" },
     ],
   ])("returns nothing for %s", async (_label, status, claims) => {
     const fetch = respondingWith(status, { id_token: idToken(claims) });
     expect(
       await createCognitoIdentity({ ...options, fetch }).exchange(exchangeParams),
     ).toBeUndefined();
+  });
+
+  it("bounds the token request in time and the response in size", async () => {
+    const fetch = respondingWith(200, {
+      id_token: idToken(good),
+      padding: "x".repeat(200_000),
+    });
+    expect(
+      await createCognitoIdentity({ ...options, fetch }).exchange(exchangeParams),
+    ).toBeUndefined();
+    const [, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("returns nothing for a rejected code or a response without an ID token", async () => {

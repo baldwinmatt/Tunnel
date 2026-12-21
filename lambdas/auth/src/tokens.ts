@@ -38,6 +38,13 @@ const CLAIM_SHAPES: Record<Kind, Record<string, "string" | "integer">> = {
 
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const MAC_BYTES = 32;
+const MIN_KEY_BYTES = 32;
+
+/** Every instant a token must still be before. */
+const EXPIRIES: { [K in Kind]: (claims: ClaimsByKind[K]) => number[] } = {
+  session: (claims) => [claims.x],
+  grant: (claims) => [claims.x, claims.l],
+};
 
 export function signToken<K extends Kind>(
   kind: K,
@@ -70,14 +77,14 @@ export function verifyToken<K extends Kind>(
     return undefined;
   }
   const matches = keys
-    .filter((key): key is Uint8Array => key !== undefined)
+    .filter((key): key is Uint8Array => key !== undefined && key.length >= MIN_KEY_BYTES)
     .map((key) => constantTimeEqual(presentedMac, mac(kind, payload, key)));
   if (!matches.some(Boolean)) return undefined;
 
   const claims = parseClaims(kind, payload);
-  if (!claims || nowSeconds >= claims.x) return undefined;
-  if ("l" in claims && nowSeconds >= (claims as GrantClaims).l) return undefined;
-  return claims;
+  if (!claims) return undefined;
+  const expiries = EXPIRIES[kind] as (claims: ClaimsByKind[K]) => number[];
+  return expiries(claims).every((expiry) => nowSeconds < expiry) ? claims : undefined;
 }
 
 export function nonceHash(cookieValue: string): string {
