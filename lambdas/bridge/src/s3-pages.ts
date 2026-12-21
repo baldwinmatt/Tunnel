@@ -5,16 +5,17 @@ export interface PageReader {
   send(command: GetObjectCommand): Promise<GetObjectCommandOutput>;
 }
 
-const PAGE_KEYS: readonly PageKey[] = [
-  "offline",
-  "forbidden",
-  "busy",
-  "timeout",
-  "update",
-  "error",
-];
+/** Object names the pages bucket ships, at its root. */
+export const PAGE_OBJECTS: Readonly<Record<PageKey, string>> = {
+  offline: "nothing-serving.html",
+  forbidden: "no-access.html",
+  busy: "busy.html",
+  timeout: "timeout.html",
+  update: "update-cli.html",
+  error: "error.html",
+};
 
-/** Reads `<key>.html` for each page; a page that cannot be read is left out for the store to replace. */
+/** Reads each page's object from `PAGE_OBJECTS`; a page that cannot be read is left out for the store to replace. */
 export function createBucketPageLoader(
   client: PageReader,
   bucket: string,
@@ -22,11 +23,9 @@ export function createBucketPageLoader(
   return async () => {
     const pages: Partial<Record<PageKey, string>> = {};
     await Promise.all(
-      PAGE_KEYS.map(async (key) => {
+      (Object.entries(PAGE_OBJECTS) as [PageKey, string][]).map(async ([key, object]) => {
         try {
-          const { Body } = await client.send(
-            new GetObjectCommand({ Bucket: bucket, Key: `${key}.html` }),
-          );
+          const { Body } = await client.send(new GetObjectCommand({ Bucket: bucket, Key: object }));
           const html = await Body?.transformToString();
           if (html) pages[key] = html;
         } catch {

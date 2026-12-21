@@ -82,7 +82,7 @@ describe("secrets loader", () => {
 describe("page loading", () => {
   it("loads each page once per cold start and falls back to placeholders for missing ones", async () => {
     const send = vi.fn(async (command: GetObjectCommand) => {
-      if (command.input.Key === "offline.html") {
+      if (command.input.Key === "nothing-serving.html") {
         return { Body: { transformToString: async () => "<p>real offline</p>" } };
       }
       throw new Error("NoSuchKey");
@@ -93,6 +93,43 @@ describe("page loading", () => {
     await pages.get("offline");
     expect(send).toHaveBeenCalledTimes(6);
     expect((send.mock.calls[0]![0] as GetObjectCommand).input.Bucket).toBe("pages-bucket");
+  });
+});
+
+describe("page object names", () => {
+  it("reads the object names the pages bucket ships", async () => {
+    const send = vi.fn(async () => ({ Body: { transformToString: async () => "x" } }));
+    await createBucketPageLoader({ send } as never, "b")();
+    const keys = send.mock.calls.map(([command]) => (command as GetObjectCommand).input.Key).sort();
+    expect(keys).toEqual(
+      [
+        "nothing-serving.html",
+        "no-access.html",
+        "busy.html",
+        "timeout.html",
+        "update-cli.html",
+        "error.html",
+      ].sort(),
+    );
+  });
+
+  it("maps each logical page to its object", async () => {
+    const loaded = await createBucketPageLoader(
+      {
+        send: async (command: GetObjectCommand) => ({
+          Body: { transformToString: async () => String(command.input.Key) },
+        }),
+      } as never,
+      "b",
+    )();
+    expect(loaded).toEqual({
+      offline: "nothing-serving.html",
+      forbidden: "no-access.html",
+      busy: "busy.html",
+      timeout: "timeout.html",
+      update: "update-cli.html",
+      error: "error.html",
+    });
   });
 });
 
