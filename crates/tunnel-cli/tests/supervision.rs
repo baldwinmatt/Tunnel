@@ -31,7 +31,12 @@ async fn reconnect_attempts_back_off_from_one_second_doubling_to_thirty() {
     }
 
     let lines = rig.drain_lines();
-    assert!(lines.iter().any(|l| l.starts_with("state: reconnecting in")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("state: reconnecting in")),
+        "{lines:?}"
+    );
     assert_eq!(lines.last().map(String::as_str), Some("state: online"));
 }
 
@@ -49,7 +54,10 @@ async fn every_attempt_uses_a_fresh_generation_and_continues_the_previous_one() 
         .unwrap()
         .iter()
         .filter_map(|write| match write {
-            Write::Claim { generation, previous } => Some((generation.clone(), previous.clone())),
+            Write::Claim {
+                generation,
+                previous,
+            } => Some((generation.clone(), previous.clone())),
             Write::Renew { .. } => None,
         })
         .collect();
@@ -77,13 +85,16 @@ async fn lost_connection_reconnects_with_a_new_generation_on_a_new_topic() {
 
     let second_generation = rig.registry.generation().unwrap();
     assert_ne!(first_generation, second_generation);
-    rig.bridge.req_head(stream(1), &get("/after", None, &[("host", "demo.t.example.test")]));
+    rig.bridge.req_head(
+        stream(1),
+        &get("/after", None, &[("host", "demo.t.example.test")]),
+    );
     assert_eq!(rig.bridge.recv_for(stream(1)).await.kind, FrameType::Ack);
 }
 
 #[tokio::test(start_paused = true)]
 async fn heartbeats_every_thirty_seconds_carry_the_held_generation() {
-    let mut rig = Rig::start(1).await;
+    let rig = Rig::start(1).await;
     let generation = rig.registry.generation().unwrap();
 
     advance(HEARTBEAT * 3 + Duration::from_secs(1)).await;
@@ -93,7 +104,11 @@ async fn heartbeats_every_thirty_seconds_carry_the_held_generation() {
     assert!(renews.iter().all(|(held, _)| *held == generation));
     for pair in renews.windows(2) {
         let gap = pair[1].1 - pair[0].1;
-        assert!(gap >= HEARTBEAT - Duration::from_millis(300) && gap <= HEARTBEAT + Duration::from_millis(300), "{gap:?}");
+        assert!(
+            gap >= HEARTBEAT - Duration::from_millis(300)
+                && gap <= HEARTBEAT + Duration::from_millis(300),
+            "{gap:?}"
+        );
     }
 }
 

@@ -28,7 +28,8 @@ impl Received {
     }
 }
 
-type Handler = Arc<dyn Fn(&Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes) + Send + Sync>;
+type Handler =
+    Arc<dyn Fn(&Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes) + Send + Sync>;
 
 /// A real HTTP server on an ephemeral loopback port.
 pub struct TestOrigin {
@@ -37,14 +38,21 @@ pub struct TestOrigin {
 }
 
 impl TestOrigin {
-    pub async fn start(handler: impl Fn(&Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes) + Send + Sync + 'static) -> Self {
+    pub async fn start(
+        handler: impl Fn(&Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes)
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen_tx, requests) = mpsc::unbounded_channel();
         let handler: Handler = Arc::new(handler);
         tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { return };
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
                 let handler = handler.clone();
                 let seen_tx = seen_tx.clone();
                 tokio::spawn(async move {
@@ -53,14 +61,20 @@ impl TestOrigin {
                         let seen_tx = seen_tx.clone();
                         async move {
                             let (parts, body) = request.into_parts();
-                            let body = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+                            let body = body
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
                             let received = Received {
                                 method: parts.method.to_string(),
                                 target: parts.uri.to_string(),
                                 headers: parts
                                     .headers
                                     .iter()
-                                    .map(|(n, v)| (n.to_string(), v.to_str().unwrap_or("").to_owned()))
+                                    .map(|(n, v)| {
+                                        (n.to_string(), v.to_str().unwrap_or("").to_owned())
+                                    })
                                     .collect(),
                                 body,
                             };
@@ -103,7 +117,9 @@ impl HangingOrigin {
         let (events_tx, events) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else { return };
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
                 let events_tx = events_tx.clone();
                 tokio::spawn(async move {
                     let mut seen = Vec::new();

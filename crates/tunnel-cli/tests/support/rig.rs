@@ -95,7 +95,12 @@ impl Bridge {
     }
 
     pub fn ack(&self, stream: StreamId, cumulative: u32) {
-        self.send_frame(&Self::frame(FrameType::Ack, stream, 0, ack_payload(cumulative)));
+        self.send_frame(&Self::frame(
+            FrameType::Ack,
+            stream,
+            0,
+            ack_payload(cumulative),
+        ));
     }
 
     pub fn ping(&self, stream: StreamId) {
@@ -108,11 +113,9 @@ impl Bridge {
 
     /// The next frame from the CLI, `PING`s included.
     pub async fn recv_any(&mut self) -> Frame {
-        loop {
-            match self.endpoint.recv().await {
-                Event::Message { payload, .. } => return Frame::decode(&payload).unwrap(),
-                Event::Lost => panic!("bridge connection lost"),
-            }
+        match self.endpoint.recv().await {
+            Event::Message { payload, .. } => Frame::decode(&payload).unwrap(),
+            Event::Lost => panic!("bridge connection lost"),
         }
     }
 

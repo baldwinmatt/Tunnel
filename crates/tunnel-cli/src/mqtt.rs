@@ -10,7 +10,10 @@ use aws_sigv4::http_request::{
     sign, SessionTokenMode, SignableBody, SignableRequest, SignatureLocation, SigningSettings,
 };
 use aws_sigv4::sign::v4;
-use rumqttc::{AsyncClient, Event as MqttEvent, EventLoop, MqttOptions, Packet, QoS, Transport as MqttTransportKind};
+use rumqttc::{
+    AsyncClient, Event as MqttEvent, EventLoop, MqttOptions, Packet, QoS,
+    Transport as MqttTransportKind,
+};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -64,8 +67,13 @@ pub fn presign_url(
         .into();
 
     let https_url = format!("https://{host}/mqtt");
-    let signable = SignableRequest::new("GET", https_url.as_str(), std::iter::empty(), SignableBody::Bytes(&[]))
-        .map_err(|e| PresignError::Signing(e.to_string()))?;
+    let signable = SignableRequest::new(
+        "GET",
+        https_url.as_str(),
+        std::iter::empty(),
+        SignableBody::Bytes(&[]),
+    )
+    .map_err(|e| PresignError::Signing(e.to_string()))?;
     let (instructions, _signature) = sign(signable, &params)
         .map_err(|e| PresignError::Signing(e.to_string()))?
         .into_parts();
@@ -106,7 +114,8 @@ impl MqttConnector {
 
     fn options(&self, client_id: &str) -> MqttOptions {
         let scheme = if self.tls { "wss" } else { "ws" };
-        let mut options = MqttOptions::new(client_id, format!("{scheme}://{}/mqtt", self.host), 443);
+        let mut options =
+            MqttOptions::new(client_id, format!("{scheme}://{}/mqtt", self.host), 443);
         options
             .set_clean_session(true)
             .set_keep_alive(KEEP_ALIVE)
@@ -232,7 +241,8 @@ impl Transport for MqttTransport {
                 match self.events.recv().await {
                     Some(Driven::SubscribeAcknowledged) => return Ok(()),
                     Some(Driven::Message { topic, payload }) => {
-                        self.ready_events.push_back(Event::Message { topic, payload });
+                        self.ready_events
+                            .push_back(Event::Message { topic, payload });
                     }
                     Some(Driven::Lost) | None => return Err(TransportError::Lost),
                 }
@@ -256,7 +266,9 @@ impl Transport for MqttTransport {
         }
         loop {
             match self.events.recv().await {
-                Some(Driven::Message { topic, payload }) => return Event::Message { topic, payload },
+                Some(Driven::Message { topic, payload }) => {
+                    return Event::Message { topic, payload }
+                }
                 Some(Driven::SubscribeAcknowledged) => {}
                 Some(Driven::Lost) | None => return Event::Lost,
             }
@@ -282,7 +294,11 @@ mod tests {
         let query = url.split_once('?').expect("url has a query").1;
         query
             .split('&')
-            .map(|pair| pair.split_once('=').map_or(pair, |(name, _)| name).to_owned())
+            .map(|pair| {
+                pair.split_once('=')
+                    .map_or(pair, |(name, _)| name)
+                    .to_owned()
+            })
             .collect()
     }
 
@@ -315,10 +331,16 @@ mod tests {
         )
         .unwrap();
         let names = query_parameter_names(&url);
-        let tokens: Vec<_> = names.iter().filter(|n| *n == "X-Amz-Security-Token").collect();
+        let tokens: Vec<_> = names
+            .iter()
+            .filter(|n| *n == "X-Amz-Security-Token")
+            .collect();
         assert_eq!(tokens.len(), 1);
         let signature_at = names.iter().position(|n| n == "X-Amz-Signature").unwrap();
-        let token_at = names.iter().position(|n| n == "X-Amz-Security-Token").unwrap();
+        let token_at = names
+            .iter()
+            .position(|n| n == "X-Amz-Security-Token")
+            .unwrap();
         assert!(token_at > signature_at);
     }
 

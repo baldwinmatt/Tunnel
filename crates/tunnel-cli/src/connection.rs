@@ -123,7 +123,12 @@ pub struct Connection<T: Transport> {
 }
 
 impl<T: Transport> Connection<T> {
-    pub fn new(transport: T, name: String, origin: Origin, reporter: Reporter) -> (Self, mpsc::Receiver<(StreamId, StreamOut)>) {
+    pub fn new(
+        transport: T,
+        name: String,
+        origin: Origin,
+        reporter: Reporter,
+    ) -> (Self, mpsc::Receiver<(StreamId, StreamOut)>) {
         let (out_tx, out_rx) = mpsc::channel(SHARED_QUEUE_FRAMES);
         let connection = Self {
             transport,
@@ -197,12 +202,16 @@ impl<T: Transport> Connection<T> {
 
     async fn publish(&mut self, frame: Frame) -> Result<(), ()> {
         let topic = stream_topic(&self.name, frame.stream_id);
-        let (stream, kind, seq, len) = (frame.stream_id, frame.kind, frame.seq, frame.payload.len());
+        let (stream, kind, seq, len) =
+            (frame.stream_id, frame.kind, frame.seq, frame.payload.len());
         let Ok(bytes) = frame.encode() else {
             return Ok(());
         };
         trace!(stream = ?stream, ?kind, seq, len, "publish");
-        self.transport.publish(&topic, bytes).await.map_err(|_| ())?;
+        self.transport
+            .publish(&topic, bytes)
+            .await
+            .map_err(|_| ())?;
         self.after_publish(stream, kind, len);
         Ok(())
     }
@@ -334,10 +343,19 @@ impl<T: Transport> Connection<T> {
             .and_then(|(_, value)| value.trim().parse::<usize>().ok())
             .is_some_and(|length| length > MAX_PAYLOAD);
 
-        if admit(self.load(now), NewRequest { event_stream, upload }).is_err() {
+        if admit(
+            self.load(now),
+            NewRequest {
+                event_stream,
+                upload,
+            },
+        )
+        .is_err()
+        {
             warn!(stream = ?stream, "rejected a request: no capacity");
             self.reject(stream, ErrorCode::Busy, "no capacity");
-            self.reporter.warning("rejected a request with busy: all stream slots are in use");
+            self.reporter
+                .warning("rejected a request with busy: all stream slots are in use");
             return;
         }
 
@@ -497,7 +515,13 @@ impl<T: Transport> Connection<T> {
         self.tombstones.insert(stream, now);
         match live.terminal {
             Some(terminal) => {
-                self.closing.insert(stream, Closing { terminal, since: now });
+                self.closing.insert(
+                    stream,
+                    Closing {
+                        terminal,
+                        since: now,
+                    },
+                );
             }
             None => self.scheduler.close_stream(stream),
         }

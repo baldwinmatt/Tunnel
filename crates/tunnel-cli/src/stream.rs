@@ -90,7 +90,10 @@ impl StreamTask {
         match served.failure {
             None | Some(Failure::Cancelled) => {}
             Some(Failure::Rejected(code, message)) => {
-                warnings.push(format!("rejected with {}: {message}", String::from(code.clone())));
+                warnings.push(format!(
+                    "rejected with {}: {message}",
+                    String::from(code.clone())
+                ));
                 self.send(StreamOut::Error(ErrorBody {
                     code,
                     message: Some(message),
@@ -98,7 +101,10 @@ impl StreamTask {
                 .await;
             }
             Some(Failure::Aborted(code, message)) => {
-                warnings.push(format!("aborted ({}): {message}", String::from(code.clone())));
+                warnings.push(format!(
+                    "aborted ({}): {message}",
+                    String::from(code.clone())
+                ));
                 self.send(StreamOut::Error(ErrorBody {
                     code,
                     message: Some(message),
@@ -114,8 +120,13 @@ impl StreamTask {
                 self.send(StreamOut::Cancel).await;
             }
         }
-        self.reporter
-            .request(&method, &path, served.status, started.elapsed(), visitor.as_deref());
+        self.reporter.request(
+            &method,
+            &path,
+            served.status,
+            started.elapsed(),
+            visitor.as_deref(),
+        );
         for warning in warnings {
             self.reporter.warning(&warning);
         }
@@ -255,9 +266,8 @@ impl StreamTask {
         mut response: OriginResponse,
         mut lease: Instant,
     ) -> Result<(), Failure> {
-        let head = response_head(&response).map_err(|e| {
-            Failure::Rejected(ErrorCode::BadHead, e.to_string())
-        })?;
+        let head = response_head(&response)
+            .map_err(|e| Failure::Rejected(ErrorCode::BadHead, e.to_string()))?;
         self.wait_writable(&mut lease).await?;
         self.send(StreamOut::Head(head)).await;
 

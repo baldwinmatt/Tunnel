@@ -11,8 +11,15 @@ use tunnel_proto::frame::{parse_ack_payload, FrameType};
 use tunnel_proto::head::{self, ErrorBody, ErrorCode, ResponseHead};
 use tunnel_proto::limits::MAX_PAYLOAD;
 
-fn hello_origin() -> impl Fn(&support::origin::Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes) {
-    |_| (200, vec![("content-type", "text/plain")], Bytes::from_static(b"hello"))
+fn hello_origin(
+) -> impl Fn(&support::origin::Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes) {
+    |_| {
+        (
+            200,
+            vec![("content-type", "text/plain")],
+            Bytes::from_static(b"hello"),
+        )
+    }
 }
 
 #[tokio::test]
@@ -49,7 +56,10 @@ async fn get_round_trip_reaches_the_origin_and_streams_the_answer_back() {
         .contains(&("content-type".to_owned(), "text/plain".to_owned())));
 
     let body = rig.bridge.recv_for(id).await;
-    assert_eq!((body.kind, body.seq, body.payload.as_slice()), (FrameType::Data, 1, &b"hello"[..]));
+    assert_eq!(
+        (body.kind, body.seq, body.payload.as_slice()),
+        (FrameType::Data, 1, &b"hello"[..])
+    );
     let end = rig.bridge.recv_for(id).await;
     assert_eq!((end.kind, end.seq), (FrameType::End, 2));
 
@@ -65,7 +75,10 @@ async fn get_round_trip_reaches_the_origin_and_streams_the_answer_back() {
     let lines = rig.drain_lines();
     let request_line = lines.iter().find(|l| l.starts_with("GET /hello")).unwrap();
     assert!(request_line.contains(" 200 "), "{request_line}");
-    assert!(request_line.contains("visitor@example.test"), "{request_line}");
+    assert!(
+        request_line.contains("visitor@example.test"),
+        "{request_line}"
+    );
     assert!(lines.iter().all(|l| !l.contains("SECRET")), "{lines:?}");
 }
 
@@ -76,7 +89,14 @@ async fn upload_is_acked_every_four_frames_and_dispatched_only_after_end() {
     let id = stream(2);
     let chunk = vec![7u8; 50_000];
 
-    let mut head = get("/upload", None, &[("host", "demo.t.example.test"), ("content-length", "250000")]);
+    let mut head = get(
+        "/upload",
+        None,
+        &[
+            ("host", "demo.t.example.test"),
+            ("content-length", "250000"),
+        ],
+    );
     head.method = "POST".into();
     rig.bridge.req_head(id, &head);
     for _ in 0..5 {
@@ -86,7 +106,10 @@ async fn upload_is_acked_every_four_frames_and_dispatched_only_after_end() {
     let first = rig.bridge.recv_for(id).await;
     assert_eq!(parse_ack_payload(&first.payload), Some(0));
     let second = rig.bridge.recv_for(id).await;
-    assert_eq!((second.kind, parse_ack_payload(&second.payload)), (FrameType::Ack, Some(4)));
+    assert_eq!(
+        (second.kind, parse_ack_payload(&second.payload)),
+        (FrameType::Ack, Some(4))
+    );
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(origin.requests.try_recv().is_err(), "dispatched before END");
@@ -97,7 +120,12 @@ async fn upload_is_acked_every_four_frames_and_dispatched_only_after_end() {
     assert_eq!(seen.body.len(), 250_000);
     assert_eq!(seen.header("content-length"), Some("250000"));
     let res_head = rig.bridge.recv_for(id).await;
-    assert_eq!(head::decode::<ResponseHead>(&res_head.payload).unwrap().status, 204);
+    assert_eq!(
+        head::decode::<ResponseHead>(&res_head.payload)
+            .unwrap()
+            .status,
+        204
+    );
 }
 
 #[tokio::test]
@@ -108,7 +136,8 @@ async fn download_stops_at_the_window_until_the_bridge_acks() {
     let mut rig = Rig::start(origin.port).await;
     let id = stream(3);
 
-    rig.bridge.req_head(id, &get("/big", None, &[("host", "demo.t.example.test")]));
+    rig.bridge
+        .req_head(id, &get("/big", None, &[("host", "demo.t.example.test")]));
     rig.bridge.end(id);
 
     let mut total = 0usize;
@@ -128,7 +157,10 @@ async fn download_stops_at_the_window_until_the_bridge_acks() {
             content_frames += 1;
             highest = Some(frame.seq);
         }
-        assert!(content_frames <= 4, "sent {content_frames} frames without an ACK");
+        assert!(
+            content_frames <= 4,
+            "sent {content_frames} frames without an ACK"
+        );
         bursts += 1;
         if let Some(seq) = highest {
             rig.bridge.ack(id, seq);
@@ -167,7 +199,10 @@ async fn duplicate_req_head_is_dropped_live_and_after_completion() {
     let leftovers = rig.bridge.drain_for(Duration::from_millis(300)).await;
     assert!(leftovers.iter().all(|f| f.stream_id != id), "{leftovers:?}");
     assert!(origin.requests.recv().await.is_some());
-    assert!(origin.requests.try_recv().is_err(), "origin saw the request twice");
+    assert!(
+        origin.requests.try_recv().is_err(),
+        "origin saw the request twice"
+    );
 }
 
 #[tokio::test]
@@ -198,11 +233,16 @@ async fn exact_duplicate_content_frames_are_dropped_without_failing_the_stream()
 async fn incomplete_request_is_answered_with_error_timeout_after_30_seconds() {
     let mut rig = Rig::start(1).await;
     let id = stream(6);
-    rig.bridge.req_head(id, &get("/slow", None, &[("host", "demo.t.example.test")]));
+    rig.bridge
+        .req_head(id, &get("/slow", None, &[("host", "demo.t.example.test")]));
     assert_eq!(rig.bridge.recv_for(id).await.kind, FrameType::Ack);
 
     support::rig::advance(Duration::from_secs(29)).await;
-    assert!(rig.bridge.drain_for(Duration::from_millis(1)).await.is_empty());
+    assert!(rig
+        .bridge
+        .drain_for(Duration::from_millis(1))
+        .await
+        .is_empty());
 
     support::rig::advance(Duration::from_secs(2)).await;
     let error = rig.bridge.recv_for(id).await;
@@ -216,19 +256,29 @@ async fn lease_expiry_aborts_the_origin_request_after_45_seconds_of_silence() {
     let mut origin = HangingOrigin::start().await;
     let mut rig = Rig::start(origin.port).await;
     let id = stream(7);
-    rig.bridge.req_head(id, &get("/hang", None, &[("host", "demo.t.example.test")]));
+    rig.bridge
+        .req_head(id, &get("/hang", None, &[("host", "demo.t.example.test")]));
     rig.bridge.end(id);
-    assert_eq!(origin.events.recv().await, Some(HangingEvent::RequestHeadersSeen));
+    assert_eq!(
+        origin.events.recv().await,
+        Some(HangingEvent::RequestHeadersSeen)
+    );
 
     tokio::time::pause();
     support::rig::advance(Duration::from_secs(40)).await;
     // A PING from the bridge renews the lease for another 45 s.
     rig.bridge.ping(id);
     support::rig::advance(Duration::from_secs(40)).await;
-    assert!(origin.events.try_recv().is_err(), "aborted while the lease was fresh");
+    assert!(
+        origin.events.try_recv().is_err(),
+        "aborted while the lease was fresh"
+    );
     rig.bridge.ack(id, 0);
     support::rig::advance(Duration::from_secs(40)).await;
-    assert!(origin.events.try_recv().is_err(), "ACK did not renew the lease");
+    assert!(
+        origin.events.try_recv().is_err(),
+        "ACK did not renew the lease"
+    );
 
     support::rig::advance(Duration::from_secs(10)).await;
     assert_eq!(origin.events.recv().await, Some(HangingEvent::ClientClosed));
@@ -237,7 +287,10 @@ async fn lease_expiry_aborts_the_origin_request_after_45_seconds_of_silence() {
         saw_cancel |= frame.kind == FrameType::Cancel && frame.stream_id == id;
     }
     assert!(saw_cancel);
-    assert!(rig.drain_lines().iter().any(|l| l.contains("lease expired")));
+    assert!(rig
+        .drain_lines()
+        .iter()
+        .any(|l| l.contains("lease expired")));
 }
 
 #[tokio::test]
@@ -245,9 +298,13 @@ async fn bridge_cancel_aborts_the_origin_request_quietly() {
     let mut origin = HangingOrigin::start().await;
     let mut rig = Rig::start(origin.port).await;
     let id = stream(8);
-    rig.bridge.req_head(id, &get("/hang", None, &[("host", "demo.t.example.test")]));
+    rig.bridge
+        .req_head(id, &get("/hang", None, &[("host", "demo.t.example.test")]));
     rig.bridge.end(id);
-    assert_eq!(origin.events.recv().await, Some(HangingEvent::RequestHeadersSeen));
+    assert_eq!(
+        origin.events.recv().await,
+        Some(HangingEvent::RequestHeadersSeen)
+    );
 
     rig.bridge.cancel(id);
     assert_eq!(origin.events.recv().await, Some(HangingEvent::ClientClosed));
@@ -261,12 +318,18 @@ async fn unreachable_origin_gets_error_internal() {
     };
     let mut rig = Rig::start(unused_port).await;
     let id = stream(9);
-    rig.bridge.req_head(id, &get("/x", Some("a=1"), &[("host", "demo.t.example.test")]));
+    rig.bridge.req_head(
+        id,
+        &get("/x", Some("a=1"), &[("host", "demo.t.example.test")]),
+    );
     rig.bridge.end(id);
     assert_eq!(rig.bridge.recv_for(id).await.kind, FrameType::Ack);
     let error = rig.bridge.recv_for(id).await;
     assert_eq!(error.kind, FrameType::Error);
-    assert_eq!(head::decode::<ErrorBody>(&error.payload).unwrap().code, ErrorCode::Internal);
+    assert_eq!(
+        head::decode::<ErrorBody>(&error.payload).unwrap().code,
+        ErrorCode::Internal
+    );
 }
 
 #[tokio::test]
@@ -317,5 +380,8 @@ async fn request_heads_are_the_only_frames_that_can_start_a_stream() {
     let frame = rig.bridge.recv().await;
     assert_eq!(frame.stream_id, stream(12));
     assert_eq!(frame.kind, FrameType::Error);
-    assert_eq!(head::decode::<ErrorBody>(&frame.payload).unwrap().code, ErrorCode::BadHead);
+    assert_eq!(
+        head::decode::<ErrorBody>(&frame.payload).unwrap().code,
+        ErrorCode::BadHead
+    );
 }

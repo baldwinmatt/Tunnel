@@ -33,9 +33,7 @@ mod tests {
     #[test]
     fn full_jitter_gives_one_two_four_to_thirty_seconds() {
         let mut backoff = Backoff::default();
-        let delays: Vec<u64> = (0..8)
-            .map(|_| backoff.next_delay(1.0).as_secs())
-            .collect();
+        let delays: Vec<u64> = (0..8).map(|_| backoff.next_delay(1.0).as_secs()).collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30]);
     }
 

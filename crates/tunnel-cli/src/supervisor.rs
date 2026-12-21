@@ -47,7 +47,9 @@ pub fn new_generation() -> String {
 enum Attempt {
     Ended(Exit),
     /// The attempt failed before or while serving; reconnect after a backoff.
-    Retry { was_online: bool },
+    Retry {
+        was_online: bool,
+    },
 }
 
 impl<C: Connector, R: Registry> Supervisor<C, R> {
@@ -70,7 +72,8 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                 backoff.reset();
             }
             let retry_in = backoff.next_delay(rand::rng().random());
-            self.reporter.state(ConnectionState::Reconnecting { retry_in });
+            self.reporter
+                .state(ConnectionState::Reconnecting { retry_in });
             tokio::select! {
                 () = sleep(retry_in) => {}
                 () = shutdown.requested() => return Ok(Exit::Shutdown),
@@ -95,7 +98,11 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                 return Ok(Attempt::Retry { was_online: false });
             }
         }
-        let mut transport = match self.connector.connect(&client_id(&self.name, generation)).await {
+        let mut transport = match self
+            .connector
+            .connect(&client_id(&self.name, generation))
+            .await
+        {
             Ok(transport) => transport,
             Err(error) => {
                 warn!(%error, "connect failed");
@@ -103,7 +110,15 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
             }
         };
         let topic = request_topic(&self.name, generation);
-        if let Err(error) = subscribe_and_mark_ready(&mut transport, &self.registry, &self.name, &topic, generation).await {
+        if let Err(error) = subscribe_and_mark_ready(
+            &mut transport,
+            &self.registry,
+            &self.name,
+            &topic,
+            generation,
+        )
+        .await
+        {
             return Ok(match error {
                 ReadyError::Presence(PresenceError::Displaced) => Attempt::Ended(Exit::Displaced),
                 ReadyError::Presence(PresenceError::Released) => Attempt::Ended(Exit::Released),

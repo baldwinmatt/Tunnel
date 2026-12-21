@@ -31,7 +31,10 @@ async fn upgrade_request_of_one_connect(session_token: Option<&str>) -> (String,
         let mut chunk = [0u8; 2048];
         while !request.windows(4).any(|w| w == b"\r\n\r\n") {
             let read = socket.read(&mut chunk).await.unwrap();
-            assert!(read > 0, "client closed before finishing the upgrade request");
+            assert!(
+                read > 0,
+                "client closed before finishing the upgrade request"
+            );
             request.extend_from_slice(&chunk[..read]);
         }
         // Refuse the upgrade; the connect attempt must fail cleanly.
@@ -51,12 +54,22 @@ async fn upgrade_request_of_one_connect(session_token: Option<&str>) -> (String,
 async fn upgrade_request_carries_a_presigned_query_for_the_connected_host() {
     let (request, host) = upgrade_request_of_one_connect(Some("session-token-value")).await;
     let request_line = request.lines().next().unwrap();
-    assert!(request_line.starts_with("GET /mqtt?X-Amz-Algorithm=AWS4-HMAC-SHA256"), "{request_line}");
+    assert!(
+        request_line.starts_with("GET /mqtt?X-Amz-Algorithm=AWS4-HMAC-SHA256"),
+        "{request_line}"
+    );
     assert!(request_line.contains("iotdevicegateway"), "{request_line}");
     assert!(request_line.contains("X-Amz-Signature="), "{request_line}");
-    assert_eq!(request_line.matches("X-Amz-Security-Token=").count(), 1, "{request_line}");
+    assert_eq!(
+        request_line.matches("X-Amz-Security-Token=").count(),
+        1,
+        "{request_line}"
+    );
 
     let lowered = request.to_ascii_lowercase();
     assert!(lowered.contains(&format!("host: {host}")), "{request}");
-    assert!(lowered.contains("sec-websocket-protocol: mqtt"), "{request}");
+    assert!(
+        lowered.contains("sec-websocket-protocol: mqtt"),
+        "{request}"
+    );
 }

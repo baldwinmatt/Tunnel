@@ -4,6 +4,7 @@
 pub mod backoff;
 pub mod connection;
 pub mod mqtt;
+pub mod names;
 pub mod origin;
 pub mod registry;
 pub mod report;

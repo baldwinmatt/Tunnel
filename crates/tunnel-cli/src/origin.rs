@@ -103,7 +103,8 @@ impl Origin {
 }
 
 fn build_request(request: OriginRequest) -> Result<Request<Full<Bytes>>, OriginError> {
-    let bad = |what: &str, why: &dyn std::fmt::Display| OriginError::BadRequest(format!("{what}: {why}"));
+    let bad =
+        |what: &str, why: &dyn std::fmt::Display| OriginError::BadRequest(format!("{what}: {why}"));
     let method = Method::from_bytes(request.method.as_bytes()).map_err(|e| bad("method", &e))?;
     let target = match &request.query {
         Some(query) => format!("{}?{query}", request.path),
@@ -143,6 +144,8 @@ pub fn response_header_pairs(
     headers
         .iter()
         .filter(|(name, _)| !HOP_BY_HOP.contains(&name.as_str()))
-        .map(|(name, value)| tunnel_proto::head::header_pair(name.as_str().as_bytes(), value.as_bytes()))
+        .map(|(name, value)| {
+            tunnel_proto::head::header_pair(name.as_str().as_bytes(), value.as_bytes())
+        })
         .collect()
 }

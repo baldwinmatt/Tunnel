@@ -41,7 +41,8 @@ impl CapturedLogs {
     }
 }
 
-fn answer_ok() -> impl Fn(&support::origin::Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes) {
+fn answer_ok(
+) -> impl Fn(&support::origin::Received) -> (u16, Vec<(&'static str, &'static str)>, Bytes) {
     |_| (200, vec![], Bytes::from_static(b"ok"))
 }
 
@@ -109,7 +110,10 @@ async fn frames_travelling_toward_the_bridge_are_ignored() {
         payload: head::encode(&get("/x", None, &[HOST])).unwrap(),
     };
     rig.bridge.send_frame(&wrong_way);
-    let frames = rig.bridge.drain_for(std::time::Duration::from_millis(200)).await;
+    let frames = rig
+        .bridge
+        .drain_for(std::time::Duration::from_millis(200))
+        .await;
     assert!(frames.is_empty(), "{frames:?}");
 }
 
@@ -126,12 +130,17 @@ async fn a_stream_flooded_past_its_queue_fails_alone_with_busy_and_cancel() {
     for _ in 0..60 {
         rig.bridge.data(flooded, b"x");
     }
-    rig.bridge.req_head(neighbour, &get("/neighbour", None, &[HOST]));
+    rig.bridge
+        .req_head(neighbour, &get("/neighbour", None, &[HOST]));
     rig.bridge.end(neighbour);
 
     let mut flooded_frames = Vec::new();
     let mut neighbour_finished = false;
-    while !(neighbour_finished && flooded_frames.iter().any(|f: &Frame| f.kind == FrameType::Cancel)) {
+    while !(neighbour_finished
+        && flooded_frames
+            .iter()
+            .any(|f: &Frame| f.kind == FrameType::Cancel))
+    {
         let frame = rig.bridge.recv().await;
         if frame.stream_id == neighbour {
             neighbour_finished |= frame.kind == FrameType::End;
@@ -143,9 +152,15 @@ async fn a_stream_flooded_past_its_queue_fails_alone_with_busy_and_cancel() {
         .iter()
         .find(|f| f.kind == FrameType::Error)
         .expect("an ERROR for the flooded stream");
-    assert_eq!(head::decode::<ErrorBody>(&error.payload).unwrap().code, ErrorCode::Busy);
+    assert_eq!(
+        head::decode::<ErrorBody>(&error.payload).unwrap().code,
+        ErrorCode::Busy
+    );
     let lines = rig.drain_lines();
-    assert!(lines.iter().any(|l| l.contains("stream failed")), "{lines:?}");
+    assert!(
+        lines.iter().any(|l| l.contains("stream failed")),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test]
@@ -180,7 +195,9 @@ async fn tracing_diagnostics_never_contain_query_strings() {
     drop(rig);
     let mut refused = Rig::start(unreachable_origin).await;
     let failing = stream(3);
-    refused.bridge.req_head(failing, &get("/failing", query, &[HOST]));
+    refused
+        .bridge
+        .req_head(failing, &get("/failing", query, &[HOST]));
     refused.bridge.end(failing);
     loop {
         if refused.bridge.recv_for(failing).await.kind == FrameType::Error {
@@ -189,7 +206,10 @@ async fn tracing_diagnostics_never_contain_query_strings() {
     }
 
     let text = logs.text();
-    assert!(text.contains("publish"), "the trace was not captured: {text}");
+    assert!(
+        text.contains("publish"),
+        "the trace was not captured: {text}"
+    );
     assert!(!text.contains("SECRET"), "{text}");
     assert!(!text.contains("token="), "{text}");
 }

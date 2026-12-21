@@ -8,7 +8,10 @@ use thiserror::Error;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
-    Message { topic: String, payload: Vec<u8> },
+    Message {
+        topic: String,
+        payload: Vec<u8>,
+    },
     /// The connection is gone. A transport never delivers another event after it.
     Lost,
 }
@@ -22,7 +25,10 @@ pub enum TransportError {
 }
 
 pub trait Transport: Send + 'static {
-    fn subscribe(&mut self, filter: &str) -> impl Future<Output = Result<(), TransportError>> + Send;
+    fn subscribe(
+        &mut self,
+        filter: &str,
+    ) -> impl Future<Output = Result<(), TransportError>> + Send;
 
     /// Delivery is at least once toward the broker; the caller never retransmits.
     fn publish(
