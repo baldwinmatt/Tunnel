@@ -188,3 +188,10 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     files
 }
+
+/// The Owner role allows MQTT connect only for client ids that end in
+/// `-` plus this many characters (`GENERATION_LENGTH` in `infra/lib/identity.ts`).
+#[test]
+fn generations_match_the_length_the_owner_role_allows() {
+    assert_eq!(tunnel_cli::supervisor::new_generation().len(), 32);
+}
