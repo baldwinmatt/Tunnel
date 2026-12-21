@@ -41,7 +41,9 @@ describe("ingress secret", () => {
 
   it("accepts the previous secret as well as the current one", async () => {
     const world = new World();
-    world.request(visitorEvent({ headers: { [SECRET_HEADER]: "old-secret" } }));
+    world.request(
+      visitorEvent({ headers: { [SECRET_HEADER]: "previous-secret-0123456789-abcdefghi" } }),
+    );
     await world.settle();
     expect(world.cli.framesOfType(FrameType.REQ_HEAD)).toHaveLength(1);
   });

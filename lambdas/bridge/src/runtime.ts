@@ -1,0 +1,72 @@
+import { randomBytes } from "node:crypto";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { S3Client } from "@aws-sdk/client-s3";
+import { SecretsManagerClient } from "@aws-sdk/client-secrets-manager";
+import { fromEnv } from "@aws-sdk/credential-provider-env";
+import { createDynamoRegistry } from "./dynamo-registry.ts";
+import { createMqttTransport } from "./mqtt-transport.ts";
+import { createPageStore } from "./pages.ts";
+import type { BridgeDeps, BridgeTransport, Scheduler } from "./ports.ts";
+import { createBucketPageLoader } from "./s3-pages.ts";
+import { createSecretsLoader } from "./secrets-manager.ts";
+
+const DEFAULT_INGRESS_HEADER = "x-tunnel-ingress";
+
+const systemScheduler: Scheduler = {
+  now: () => Date.now(),
+  after(delayMs, callback) {
+    const timer = setTimeout(callback, delayMs);
+    return () => clearTimeout(timer);
+  },
+};
+
+function required(env: NodeJS.ProcessEnv, name: string): string {
+  const value = env[name];
+  if (!value) throw new Error(`missing environment variable ${name}`);
+  return value;
+}
+
+/**
+ * Wires the real AWS clients. One MQTT connection serves every invocation of an execution environment
+ * (Lambda runs one at a time) and is replaced when it drops.
+ */
+export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
+  const region = required(env, "AWS_REGION");
+  const iotEndpoint = required(env, "IOT_ENDPOINT");
+  const credentials = fromEnv();
+
+  let transport: Promise<BridgeTransport> | undefined;
+  const connect = (): Promise<BridgeTransport> => {
+    transport ??= createMqttTransport({
+      endpoint: iotEndpoint,
+      region,
+      credentials,
+      clientId: `br_${randomBytes(8).toString("hex")}`,
+      onClosed: () => {
+        transport = undefined;
+      },
+    }).catch((error: unknown) => {
+      transport = undefined;
+      throw error;
+    });
+    return transport;
+  };
+
+  return {
+    secretHeader: (env.INGRESS_HEADER ?? DEFAULT_INGRESS_HEADER).toLowerCase(),
+    loadSecrets: createSecretsLoader(
+      new SecretsManagerClient({ region }),
+      required(env, "INGRESS_SECRET_ARN"),
+      systemScheduler,
+    ),
+    registry: createDynamoRegistry(new DynamoDBClient({ region }), required(env, "TABLE_NAME")),
+    pages: createPageStore(
+      createBucketPageLoader(new S3Client({ region }), required(env, "PAGES_BUCKET")),
+    ),
+    connect,
+    scheduler: systemScheduler,
+    randomBytes: (length) => randomBytes(length),
+    log: (line) => console.log(JSON.stringify(line)),
+    ownerEmail: required(env, "OWNER_EMAIL"),
+  };
+}

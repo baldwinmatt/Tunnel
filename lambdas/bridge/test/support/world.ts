@@ -240,7 +240,10 @@ export class World {
       secretHeader: SECRET_HEADER,
       loadSecrets: () => {
         this.secretLoads += 1;
-        return Promise.resolve({ current: CURRENT_SECRET, previous: "old-secret" });
+        return Promise.resolve({
+          current: CURRENT_SECRET,
+          previous: "previous-secret-0123456789-abcdefghi",
+        });
       },
       registry: {
         getTunnel: (name) => {
