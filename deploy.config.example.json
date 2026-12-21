@@ -1,0 +1,9 @@
+{
+  "parentDomain": "example.test",
+  "parentZoneName": "example.test",
+  "homeRegion": "example-region-1",
+  "ownerEmail": "owner@example.test",
+  "budgetAmountUsd": 10,
+  "budgetRecipient": "owner@example.test",
+  "bridgeReservedConcurrency": 10
+}

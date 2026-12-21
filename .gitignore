@@ -1,1 +1,6 @@
 .scratch/
+deploy.config.json
+cdk.context.json
+cdk.out/
+node_modules/
+target/
