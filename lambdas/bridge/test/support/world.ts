@@ -86,6 +86,8 @@ class BrokerTransport implements BridgeTransport {
 /** A CLI that behaves like the real one's wire side: answers REQ_HEAD, ACKs uploads, sends a window of frames. */
 export class ScriptedCli {
   readonly received: Frame[] = [];
+  /** Cumulative ACK values the CLI has sent to the bridge. */
+  readonly sentAcks: number[] = [];
   streamHex = "";
   private streamId = new Uint8Array(8);
   private nextSeq = 0;
@@ -119,6 +121,7 @@ export class ScriptedCli {
     );
     if (this.autoAck && isContent && (frame.seq === 0 || frame.seq % 4 === 3)) {
       this.send(FrameType.ACK, 0, encodeAck(frame.seq));
+      this.sentAcks.push(frame.seq);
     }
   }
 
