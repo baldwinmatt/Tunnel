@@ -89,6 +89,33 @@ describe("SSE keepalive timing", () => {
   });
 });
 
+describe("SSE keepalive eligibility", () => {
+  async function chunksAfterQuiet(headers: [string, string][]): Promise<number> {
+    const world = new World();
+    const run = world.request(visitorEvent());
+    await world.settle();
+    world.cli.head(200, [["content-type", "text/event-stream"], ...headers]);
+    await world.settle();
+    await quietFor(world, 40_000);
+    return run.sink.chunks.length;
+  }
+
+  it.each([
+    [[["content-encoding", "gzip"]]],
+    [[["content-encoding", "br"]]],
+    [[["content-length", "100"]]],
+    [[["Content-Encoding", "identity, gzip"]]],
+  ] as [[string, string][]][])("writes no keepalive when headers are %j", async (headers) => {
+    expect(await chunksAfterQuiet(headers)).toBe(0);
+  });
+
+  it.each([[[["content-encoding", "identity"]]], [[["Content-Encoding", " Identity "]]], [[]]] as [
+    [string, string][],
+  ][])("still writes keepalives when headers are %j", async (headers) => {
+    expect(await chunksAfterQuiet(headers)).toBeGreaterThan(0);
+  });
+});
+
 describe("SSE keepalive never splits an event", () => {
   async function silenceAfter(chunks: string[]): Promise<number> {
     const world = new World();

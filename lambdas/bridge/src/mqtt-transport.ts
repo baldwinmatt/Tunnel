@@ -14,7 +14,8 @@ export interface MqttClientLike {
   publishAsync(topic: string, message: Buffer, options: { qos: 1 }): Promise<unknown>;
   subscribeAsync(topic: string, options: { qos: 1 }): Promise<unknown>;
   unsubscribeAsync(topic: string): Promise<unknown>;
-  endAsync(): Promise<void>;
+  /** `force` skips waiting for in-flight packets, which a half-dead connection never acknowledges. */
+  endAsync(force?: boolean): Promise<void>;
 }
 
 export interface MqttTransportOptions {
@@ -112,7 +113,7 @@ export async function createMqttTransport(options: MqttTransportOptions): Promis
       };
     },
     async close() {
-      await client.endAsync();
+      await client.endAsync(true);
     },
     isConnected: () => !closed && client.connected,
   };

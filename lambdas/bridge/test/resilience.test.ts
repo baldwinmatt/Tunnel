@@ -4,6 +4,7 @@ import { handleVisitorRequest } from "../src/bridge.ts";
 import type { BridgeTransport } from "../src/ports.ts";
 import { createTransportCache } from "../src/transport-cache.ts";
 import { visitorEvent } from "./support/events.ts";
+import { ManualScheduler } from "./support/scheduler.ts";
 import { RecordingSink } from "./support/sink.ts";
 import { World } from "./support/world.ts";
 
@@ -23,7 +24,7 @@ function fakeTransport(connected = true) {
 describe("transport cache", () => {
   it("reuses a connected transport", async () => {
     const open = vi.fn(async () => fakeTransport());
-    const connect = createTransportCache(open);
+    const connect = createTransportCache(open, new ManualScheduler());
     const first = await connect();
     expect(await connect()).toBe(first);
     expect(open).toHaveBeenCalledTimes(1);
@@ -32,7 +33,7 @@ describe("transport cache", () => {
   it("replaces a transport that is no longer connected and closes the old one", async () => {
     const stale = fakeTransport();
     const open = vi.fn().mockResolvedValueOnce(stale).mockResolvedValueOnce(fakeTransport());
-    const connect = createTransportCache(open);
+    const connect = createTransportCache(open, new ManualScheduler());
     await connect();
     stale.connected = false;
     const next = await connect();
@@ -43,7 +44,7 @@ describe("transport cache", () => {
 
   it("opens a new connection when asked for a fresh one", async () => {
     const open = vi.fn(async () => fakeTransport());
-    const connect = createTransportCache(open);
+    const connect = createTransportCache(open, new ManualScheduler());
     const first = await connect();
     expect(await connect(true)).not.toBe(first);
     expect(open).toHaveBeenCalledTimes(2);
@@ -54,7 +55,7 @@ describe("transport cache", () => {
       .fn()
       .mockRejectedValueOnce(new Error("no"))
       .mockResolvedValueOnce(fakeTransport());
-    const connect = createTransportCache(open);
+    const connect = createTransportCache(open, new ManualScheduler());
     await expect(connect()).rejects.toThrow("no");
     await expect(connect()).resolves.toBeDefined();
   });

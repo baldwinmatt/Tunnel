@@ -6,10 +6,17 @@ const LINE_FEED = 0x0a;
 
 export const KEEPALIVE_COMMENT = new TextEncoder().encode(": keepalive\n\n");
 
-/** Only the media type counts: parameters are ignored and `text/event-stream-x` is a different type. */
-export function isEventStream(headers: ResponseStart["headers"]): boolean {
+/**
+ * Only the media type counts: parameters are ignored and `text/event-stream-x` is a different type. A
+ * compressed body cannot take an injected plain-text comment, and a declared length would be exceeded by
+ * it, so those responses get no keepalive.
+ */
+export function isKeepaliveEligible(headers: ResponseStart["headers"]): boolean {
   const mediaType = headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
-  return mediaType === EVENT_STREAM;
+  if (mediaType !== EVENT_STREAM) return false;
+  if (headers["content-length"] !== undefined) return false;
+  const encoding = headers["content-encoding"]?.trim().toLowerCase();
+  return encoding === undefined || encoding === "identity";
 }
 
 /**

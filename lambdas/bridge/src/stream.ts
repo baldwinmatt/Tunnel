@@ -13,6 +13,7 @@ import { toHex } from "./hex.ts";
 import {
   ACK_EVERY_FRAMES,
   ACK_WAIT_MS,
+  CLEANUP_TIMEOUT_MS,
   MAX_RESPONSE_BYTES,
   MAX_STREAM_DURATION_MS,
   MIN_PUBLISH_INTERVAL_MS,
@@ -31,8 +32,8 @@ import { RESPONSES, respondWithPage, type PageResponse } from "./pages.ts";
 import type { BridgeTransport, PageStore, ResponseSink, Scheduler, Unsubscribe } from "./ports.ts";
 import { declaredLength, toResponseStart } from "./response.ts";
 import { SequenceError, Sequencer } from "./sequencer.ts";
-import { EventBoundary, KEEPALIVE_COMMENT, isEventStream } from "./sse.ts";
-import { Timers } from "./timers.ts";
+import { EventBoundary, KEEPALIVE_COMMENT, isKeepaliveEligible } from "./sse.ts";
+import { Timers, settleWithin } from "./timers.ts";
 
 export type CloseReason =
   | "offline"
@@ -144,7 +145,7 @@ export class BridgeStream {
   private framesSinceAck = 0;
   private responseBytes = 0;
 
-  private eventStream = false;
+  private keepaliveEligible = false;
   private readonly boundary = new EventBoundary();
   private keepaliveWrite: Promise<boolean> | undefined;
   /** A data write is in flight; the CLI is legitimately quiet then, because ACKs wait for the drain. */
@@ -172,7 +173,10 @@ export class BridgeStream {
     await this.settled;
     this.timers.stopAll();
     // Best effort: the subscription dies with the connection, and the stream id is never reused.
-    await this.unsubscribe?.().catch(() => undefined);
+    // The connection may be half-dead and never answer; the Visitor's response is already finished.
+    if (this.unsubscribe) {
+      await settleWithin(this.params.scheduler, CLEANUP_TIMEOUT_MS, this.unsubscribe());
+    }
     return this.outcome;
   }
 
@@ -181,6 +185,12 @@ export class BridgeStream {
     const { scheduler, transport } = this.params;
     return new Promise((resolve, reject) => {
       let timedOut = false;
+      // Called before the timer starts, so a synchronous throw leaves nothing running.
+      const subscribing = transport.subscribe(this.streamTopic, {
+        onMessage: (payload) => this.onMessage(payload),
+        onLost: () =>
+          void this.finish("transport_lost", RESPONSES.badGateway, { notifyCli: false }),
+      });
       const cancelTimer = scheduler.after(SUBSCRIBE_TIMEOUT_MS, () => {
         timedOut = true;
         // The caller retries on another connection and answers the Visitor from there; this stream's late
@@ -188,23 +198,17 @@ export class BridgeStream {
         this.finished = true;
         reject(new Error("subscribe timed out"));
       });
-      transport
-        .subscribe(this.streamTopic, {
-          onMessage: (payload) => this.onMessage(payload),
-          onLost: () =>
-            void this.finish("transport_lost", RESPONSES.badGateway, { notifyCli: false }),
-        })
-        .then(
-          (unsubscribe) => {
-            cancelTimer();
-            if (timedOut) void unsubscribe().catch(() => undefined);
-            else resolve(unsubscribe);
-          },
-          (error: unknown) => {
-            cancelTimer();
-            reject(error);
-          },
-        );
+      subscribing.then(
+        (unsubscribe) => {
+          cancelTimer();
+          if (timedOut) void unsubscribe().catch(() => undefined);
+          else resolve(unsubscribe);
+        },
+        (error: unknown) => {
+          cancelTimer();
+          reject(error);
+        },
+      );
     });
   }
 
@@ -402,7 +406,7 @@ export class BridgeStream {
     this.params.sink.start(toResponseStart(head));
     this.committed = true;
     this.outcome.status = head.status;
-    this.eventStream = isEventStream(toResponseStart(head).headers);
+    this.keepaliveEligible = isKeepaliveEligible(toResponseStart(head).headers);
     this.armKeepalive();
     await this.countDrained(item.seq);
   }
@@ -451,7 +455,7 @@ export class BridgeStream {
   }
 
   private armKeepalive(): void {
-    if (!this.eventStream) return;
+    if (!this.keepaliveEligible) return;
     this.timers.start("keepalive", SSE_KEEPALIVE_MS, () => void this.sendKeepalive());
   }
 
