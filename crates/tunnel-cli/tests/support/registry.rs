@@ -33,6 +33,8 @@ pub struct StubRegistry {
     pub writes: Arc<Mutex<Vec<Write>>>,
     /// Claims that fail as if the registry were unreachable.
     pub fail_next_claims: Arc<Mutex<usize>>,
+    /// Claims that land and then fail as if the response were lost.
+    pub land_then_fail_claims: Arc<Mutex<usize>>,
     /// Claims that never return.
     pub hang_claims: Arc<Mutex<bool>>,
     /// Clears that never return.
@@ -131,6 +133,11 @@ impl Registry for StubRegistry {
             generation: generation.to_owned(),
             previous: previous.map(str::to_owned),
         });
+        let mut lost = self.land_then_fail_claims.lock().unwrap();
+        if *lost > 0 {
+            *lost -= 1;
+            return Err(PresenceError::Unavailable("response lost".to_owned()));
+        }
         Ok(())
     }
 

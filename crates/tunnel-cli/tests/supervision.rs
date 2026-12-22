@@ -384,3 +384,41 @@ async fn shutdown_during_a_claim_that_never_returns_still_clears_the_pending_gen
     assert_eq!(clears.len(), 2, "pending and confirmed: {clears:?}");
     assert!(clears.contains(&confirmed));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_whose_response_was_lost_is_continued_not_refused() {
+    let mut rig = Rig::start_offline(1).await;
+    *rig.registry.land_then_fail_claims.lock().unwrap() = 1;
+    advance(Duration::from_secs(10)).await;
+    rig.wait_until_ready().await;
+
+    assert!(!rig.supervisor.is_finished(), "refused against its own write");
+    let claims: Vec<(String, Option<String>)> = rig
+        .registry
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|write| match write {
+            Write::Claim {
+                generation,
+                previous,
+            } => Some((generation.clone(), previous.clone())),
+            Write::Renew { .. } => None,
+        })
+        .collect();
+    assert_eq!(claims.len(), 2);
+    assert_eq!(claims[1].1.as_ref(), Some(&claims[0].0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_takeover_whose_response_was_lost_is_retried_as_a_takeover() {
+    let mut rig = Rig::start_offline_takeover(1).await;
+    rig.registry.take_over("someone-else");
+    *rig.registry.land_then_fail_claims.lock().unwrap() = 1;
+    advance(Duration::from_secs(10)).await;
+    rig.wait_until_ready().await;
+
+    assert!(!rig.supervisor.is_finished());
+    assert_eq!(*rig.registry.takeover_claims.lock().unwrap(), 2);
+}

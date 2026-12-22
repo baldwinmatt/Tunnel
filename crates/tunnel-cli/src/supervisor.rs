@@ -137,11 +137,14 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
         held: &mut Held,
         shutdown: Shutdown,
     ) -> Result<Attempt, SupervisorError> {
-        held.pending = Some(generation.to_owned());
-        let mode = match held.confirmed.as_deref() {
-            Some(previous) => ClaimMode::Continue { previous },
-            None if self.takeover => ClaimMode::Takeover,
-            None => ClaimMode::Fresh,
+        // A claim that was cut short or lost its response may have landed: it
+        // must not be refused as someone else's.
+        let in_flight = held.pending.replace(generation.to_owned());
+        let mode = match (held.confirmed.as_deref(), in_flight.as_deref()) {
+            (Some(previous), _) => ClaimMode::Continue { previous },
+            (None, _) if self.takeover => ClaimMode::Takeover,
+            (None, Some(previous)) => ClaimMode::Continue { previous },
+            (None, None) => ClaimMode::Fresh,
         };
         let claim = self.registry.claim(&self.name, generation, mode).await;
         match claim {
