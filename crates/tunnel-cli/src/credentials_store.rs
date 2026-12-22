@@ -116,29 +116,13 @@ impl TokenStore for FileStore {
         Ok(Some(Secret::new(stored.refresh_token)))
     }
 
-    /// Written to an exclusive `0600` temporary file in the same directory and
-    /// renamed into place, so the token is never readable by others, even for
-    /// an instant, and a leftover file from a crash is never reused.
     fn save(&self, token: &Secret) -> Result<(), StoreError> {
-        let failed = |error: std::io::Error| StoreError::Failed(error.to_string());
-        let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)
-            .map_err(failed)?;
         let body = serde_json::to_vec(&StoredLogin {
             refresh_token: token.expose().to_owned(),
         })
         .map_err(|error| StoreError::Failed(error.to_string()))?;
-
-        let pending = directory.join(format!(".credentials-{:016x}.tmp", rand::random::<u64>()));
-        let written = write_private(&pending, &body, directory)
-            .and_then(|()| std::fs::rename(&pending, &self.path));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&pending);
-        }
-        written.map_err(failed)
+        write_private_atomic(&self.path, &body)
+            .map_err(|error| StoreError::Failed(error.to_string()))
     }
 
     fn forget(&self) -> Result<(), StoreError> {
@@ -148,6 +132,24 @@ impl TokenStore for FileStore {
             Err(error) => Err(StoreError::Failed(error.to_string())),
         }
     }
+}
+
+/// Written to an exclusive `0600` temporary file in the same directory and
+/// renamed into place, so the content is never readable by others, even for an
+/// instant, and a leftover file from a crash is never reused.
+pub(crate) fn write_private_atomic(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let pending = directory.join(format!(".tunnel-{:016x}.tmp", rand::random::<u64>()));
+    let written =
+        write_private(&pending, body, directory).and_then(|()| std::fs::rename(&pending, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&pending);
+    }
+    written
 }
 
 fn write_private(path: &Path, body: &[u8], directory: &Path) -> std::io::Result<()> {

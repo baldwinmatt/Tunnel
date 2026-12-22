@@ -14,7 +14,7 @@ use aws_credential_types::Credentials;
 use tokio::io::AsyncWriteExt;
 use tunnel_cli::mqtt::MqttConnector;
 use tunnel_cli::origin::Origin;
-use tunnel_cli::registry::{PresenceError, Registry};
+use tunnel_cli::registry::{ClaimMode, PresenceError, Registry};
 use tunnel_cli::report::Reporter;
 use tunnel_cli::shutdown;
 use tunnel_cli::supervisor::Supervisor;
@@ -25,7 +25,7 @@ struct AnnouncingRegistry {
 }
 
 impl Registry for AnnouncingRegistry {
-    async fn claim(&self, _: &str, _: &str, _: Option<&str>) -> Result<(), PresenceError> {
+    async fn claim(&self, _: &str, _: &str, _: ClaimMode<'_>) -> Result<(), PresenceError> {
         Ok(())
     }
 
@@ -82,6 +82,7 @@ async fn main() {
 
     let supervisor = Supervisor {
         name,
+        takeover: false,
         connector,
         registry: AnnouncingRegistry {
             reporter: reporter.clone(),

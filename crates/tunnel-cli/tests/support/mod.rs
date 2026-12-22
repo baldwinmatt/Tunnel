@@ -3,6 +3,8 @@
 //! so a plain mutex around the broker is fine here.
 #![allow(dead_code)]
 
+pub mod fake_key_store;
+pub mod fake_table;
 pub mod fake_transport;
 pub mod origin;
 pub mod registry;

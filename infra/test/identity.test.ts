@@ -184,10 +184,13 @@ describe("Owner role policy", () => {
     ownerStatements().filter((statement) => actionsOf(statement).includes(action));
   const resourceText = (statement: Statement | undefined) => JSON.stringify(statement?.Resource);
 
-  it("allows exactly the IoT and registry actions the CLI uses, and nothing else", () => {
+  it("allows exactly the IoT, registry and signing-key actions the CLI uses, and nothing else", () => {
     const actions = ownerStatements().flatMap(actionsOf).sort();
     expect(actions).toEqual(
       [
+        "cloudfront-keyvaluestore:DescribeKeyValueStore",
+        "cloudfront-keyvaluestore:GetKey",
+        "cloudfront-keyvaluestore:UpdateKeys",
         "dynamodb:DeleteItem",
         "dynamodb:GetItem",
         "dynamodb:PutItem",
@@ -240,6 +243,22 @@ describe("Owner role policy", () => {
     expect(resourceText(byAction("iot:Subscribe")[0])).toContain("topicfilter/t/v1/*/g/*/req");
   });
 
+  it("lets the CLI rotate the signing keys on that one store and no other", () => {
+    const keyActions = ownerStatements().filter((statement) =>
+      actionsOf(statement).some((action) => action.startsWith("cloudfront-keyvaluestore:")),
+    );
+    expect(keyActions).toHaveLength(1);
+    expect(actionsOf(keyActions[0]!).sort()).toEqual([
+      "cloudfront-keyvaluestore:DescribeKeyValueStore",
+      "cloudfront-keyvaluestore:GetKey",
+      "cloudfront-keyvaluestore:UpdateKeys",
+    ]);
+    expect(keyActions[0]?.Effect).toBe("Allow");
+    expect(keyActions[0]?.Resource).toEqual({
+      "Fn::GetAtt": [expect.stringMatching(/^SigningKeys.*Store/), "Arn"],
+    });
+  });
+
   it("scopes the registry actions to the one table, with no wildcard resource", () => {
     const [dynamo] = byAction("dynamodb:GetItem");
     expect(resourceText(dynamo)).toContain("Registry");
@@ -266,9 +285,20 @@ describe("outputs and the example config", () => {
       "IotDataEndpoint",
       "RegistryTableName",
       "SchemaVersion",
+      "SigningKeyStoreArn",
     ]) {
       expect(outputs).toContain(name);
     }
+  });
+
+  it("publishes every output the CLI's config reads", () => {
+    const config = readFileSync(
+      new URL("../../crates/tunnel-cli/src/config.rs", import.meta.url),
+      "utf8",
+    );
+    const read = [...config.matchAll(/output: Some\("(\w+)"\)/g)].map((match) => match[1]);
+    expect(read).toHaveLength(9);
+    expect(Object.keys(tunnel.toJSON().Outputs)).toEqual(expect.arrayContaining(read));
   });
 
   it("holds no personal value beyond the example config", () => {

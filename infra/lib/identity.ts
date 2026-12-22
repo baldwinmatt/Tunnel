@@ -7,6 +7,7 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { BRIDGE_CLIENT_PREFIX } from "./constants.ts";
+import { SigningKeyStore } from "./edge-signing-keys.ts";
 import { PRE_TOKEN_GENERATION_SOURCE } from "./identity-trigger.ts";
 
 /** The Owner creates this secret once, as JSON `{"clientId": "...", "clientSecret": "..."}`. */
@@ -34,6 +35,8 @@ export interface IdentityProps {
   /** `t.<parent-domain>`; the Auth Lambda's login host is `auth.<tunnelDomain>`. */
   tunnelDomain: string;
   table: dynamodb.ITable;
+  /** The Owner role may rotate the keys in its store. */
+  signingKeys: SigningKeyStore;
 }
 
 /**
@@ -127,6 +130,7 @@ export class Identity extends Construct {
     });
 
     this.ownerRole = this.createOwnerRole(props.table);
+    this.allowSigningKeyRotation(props.signingKeys);
     new cognito.CfnIdentityPoolRoleAttachment(this, "RoleMapping", {
       identityPoolId: this.identityPool.ref,
       roleMappings: {
@@ -156,6 +160,23 @@ export class Identity extends Construct {
       value: this.loginDomain,
     });
     new CfnOutput(stack, "IdentityPoolId", { value: this.identityPool.ref });
+  }
+
+  /**
+   * `tunnel revoke` describes the store, reads `current` (rotation moves it to
+   * `previous`) and writes both slots with one `UpdateKeys`.
+   */
+  private allowSigningKeyRotation(signingKeys: SigningKeyStore): void {
+    this.ownerRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "cloudfront-keyvaluestore:DescribeKeyValueStore",
+          "cloudfront-keyvaluestore:GetKey",
+          "cloudfront-keyvaluestore:UpdateKeys",
+        ],
+        resources: [signingKeys.store.keyValueStoreArn],
+      }),
+    );
   }
 
   private addOwnerOnlyCliTrigger(ownerEmail: string): void {

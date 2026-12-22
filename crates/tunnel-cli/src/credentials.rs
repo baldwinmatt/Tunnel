@@ -322,6 +322,26 @@ impl PolicyAttacher for IotPolicyAttacher {
     }
 }
 
+/// Only serving needs the IoT policy. Admin commands skip it, so IoT being
+/// throttled or denied cannot block `tunnel revoke --all`.
+pub enum Attachment {
+    Iot(IotPolicyAttacher),
+    Skip,
+}
+
+impl PolicyAttacher for Attachment {
+    async fn attach(
+        &self,
+        credentials: &Credentials,
+        identity_id: &str,
+    ) -> Result<(), SourceError> {
+        match self {
+            Self::Iot(attacher) => attacher.attach(credentials, identity_id).await,
+            Self::Skip => Ok(()),
+        }
+    }
+}
+
 /// Only the error code is reported; the request, which carries the ID token or
 /// credentials, never is.
 fn classify_aws_failure<E>(error: &aws_sdk_cognitoidentity::error::SdkError<E>) -> SourceError
@@ -476,6 +496,14 @@ mod tests {
         provider.current().await.unwrap();
 
         assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_skipped_attachment_still_yields_credentials() {
+        let source = ScriptedSource::new(vec![issued("AK1", HOUR)]);
+        let credentials =
+            LoginCredentials::new(FakeStore::Token("R"), Arc::clone(&source), Attachment::Skip);
+        assert!(credentials.provide_credentials().await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]

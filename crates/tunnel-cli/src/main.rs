@@ -1,155 +1,121 @@
-use tokio::io::AsyncWriteExt;
+mod args;
+mod serve;
+mod session;
 
-use anyhow::{bail, Context};
-use aws_config::{BehaviorVersion, Region};
-use aws_credential_types::provider::SharedCredentialsProvider;
-use clap::{Args, Parser, Subcommand};
-use tokio::sync::watch;
-use tracing_subscriber::EnvFilter;
-use tunnel_cli::credentials::{
-    CognitoSource, IdentityPool, IotPolicyAttacher, LoginCredentials, LoginProblem,
-};
-use tunnel_cli::credentials_store::{FallbackStore, FileStore, KeychainStore};
-use tunnel_cli::login::{self, ReqwestHttp};
-use tunnel_cli::mqtt::MqttConnector;
-use tunnel_cli::names;
-use tunnel_cli::origin::Origin;
-use tunnel_cli::registry::DynamoRegistry;
-use tunnel_cli::report::Reporter;
-use tunnel_cli::shutdown;
-use tunnel_cli::supervisor::{Exit, Supervisor};
-use tunnel_cli::timing::Timing;
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::SystemTime;
 
-#[derive(Parser)]
-#[command(
-    name = "tunnel",
-    version,
-    args_conflicts_with_subcommands = true,
-    arg_required_else_help = true
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Command>,
+use anyhow::Context;
+use tunnel_cli::access::Email;
+use tunnel_cli::commands;
+use tunnel_cli::config::{fill_by_prompting, Config};
+use tunnel_cli::credentials::LoginProblem;
+use tunnel_cli::login::{self, LoginState, ReqwestHttp};
+use tunnel_cli::registry::epoch_seconds;
+use tunnel_cli::signing_keys::{Change, KvsKeyStore};
+use tunnel_cli::status::{self, EdgeCheck, ReqwestProbe};
 
-    #[command(flatten)]
-    serve: Option<ServeArgs>,
-}
+use args::{AllowCommand, Cli, Command, InitArgs, NamesCommand, RevokeArgs, VisitorsCommand};
+use session::{table, token_store, Purpose, Session};
 
-#[derive(Subcommand)]
-enum Command {
-    /// Log in with Google through the Tunnel's Cognito user pool.
-    Login(LoginArgs),
-    /// Show the login state.
-    Status,
-}
+/// 2 is clap's own code for a usage error.
+const EXIT_FAILURE: u8 = 1;
+const EXIT_LOGIN_REQUIRED: u8 = 3;
 
-#[derive(Args)]
-struct LoginArgs {
-    /// Cognito hosted UI domain, such as `<prefix>.auth.<region>.amazoncognito.com`.
-    #[arg(long, env = "TUNNEL_LOGIN_DOMAIN")]
-    login_domain: String,
-
-    /// Client id of the CLI app client.
-    #[arg(long, env = "TUNNEL_CLIENT_ID")]
-    client_id: String,
-}
-
-/// Serve a local Origin as a named Tunnel.
-#[derive(Args)]
-struct ServeArgs {
-    /// Port of the Origin on 127.0.0.1.
-    port: u16,
-
-    /// Name to serve; defaults to the current directory's name.
-    #[arg(long, conflicts_with = "random")]
-    name: Option<String>,
-
-    /// Serve under a random name.
-    #[arg(long)]
-    random: bool,
-
-    /// Trace every frame on stderr.
-    #[arg(short, long)]
-    verbose: bool,
-
-    /// Tunnel domain, such as `t.<parent-domain>`.
-    #[arg(long, env = "TUNNEL_DOMAIN")]
-    domain: String,
-
-    #[arg(long, env = "TUNNEL_REGION")]
-    region: String,
-
-    /// Take AWS credentials from this profile instead of `tunnel login`.
-    #[arg(long, env = "TUNNEL_PROFILE")]
-    profile: Option<String>,
-
-    /// Cognito hosted UI domain, as for `tunnel login`.
-    #[arg(long, env = "TUNNEL_LOGIN_DOMAIN")]
-    login_domain: Option<String>,
-
-    /// Client id of the CLI app client.
-    #[arg(long, env = "TUNNEL_CLIENT_ID")]
-    client_id: Option<String>,
-
-    /// Cognito user pool id (stack output `UserPoolId`).
-    #[arg(long, env = "TUNNEL_USER_POOL_ID")]
-    user_pool_id: Option<String>,
-
-    /// Cognito identity pool id (stack output `IdentityPoolId`).
-    #[arg(long, env = "TUNNEL_IDENTITY_POOL_ID")]
-    identity_pool_id: Option<String>,
-
-    /// IoT Core data endpoint host name.
-    #[arg(long, env = "TUNNEL_IOT_ENDPOINT")]
-    iot_endpoint: String,
-
-    /// Registry table name.
-    #[arg(long, env = "TUNNEL_TABLE")]
-    table: String,
-}
-
-fn chosen_name(args: &ServeArgs) -> anyhow::Result<String> {
-    if let Some(flag) = &args.name {
-        return Ok(names::from_flag(flag)?);
+#[tokio::main]
+async fn main() -> ExitCode {
+    let (cli, typed) = Cli::parse_with_flags();
+    match run(cli, typed).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("tunnel: {error:#}");
+            exit_code(&error)
+        }
     }
-    if args.random {
-        return Ok(names::random(&mut rand::rng()));
-    }
-    let directory = std::env::current_dir().context("cannot read the current directory")?;
-    let directory_name = directory
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    Ok(names::from_directory(directory_name)?)
 }
 
-fn init_tracing(verbose: bool) {
-    let default = if verbose {
-        "tunnel_cli=trace"
+fn exit_code(error: &anyhow::Error) -> ExitCode {
+    let login_required = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<LoginProblem>() == Some(&LoginProblem::Expired));
+    ExitCode::from(if login_required {
+        EXIT_LOGIN_REQUIRED
     } else {
-        "tunnel_cli=warn"
-    };
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
-}
-
-fn token_store() -> anyhow::Result<FallbackStore<KeychainStore, FileStore>> {
-    Ok(FallbackStore::new(KeychainStore, FileStore::in_home()?))
-}
-
-fn required<'a>(value: &'a Option<String>, flag: &str) -> anyhow::Result<&'a str> {
-    value.as_deref().with_context(|| {
-        format!("--{flag} is missing; log in with `tunnel login` after `tunnel init`")
+        EXIT_FAILURE
     })
 }
 
-async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
-    init_tracing(false);
-    let config = login::provider_config(&args.login_domain, &args.client_id)?;
-    login::run_login(&config, &ReqwestHttp::new()?, &token_store()?, |url| {
+/// File first, then whatever flags and environment variables set.
+fn settings(flags: Config) -> anyhow::Result<Config> {
+    let config = Config::load(&Config::default_path()?)?.overridden_by(flags);
+    config.validate()?;
+    Ok(config)
+}
+
+fn now() -> u64 {
+    epoch_seconds(SystemTime::now())
+}
+
+async fn run(cli: Cli, typed: Config) -> anyhow::Result<ExitCode> {
+    let flags = cli.settings.into_config();
+    let Some(command) = cli.command else {
+        let serve = cli.serve.expect("clap requires a subcommand or a port");
+        serve::run(serve, settings(flags)?).await?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    match command {
+        Command::Init(args) => init(args, typed)?,
+        Command::Login => login(&settings(flags)?).await?,
+        Command::Status => return status(&settings(flags)?).await,
+        Command::Names(command) => names(command, &settings(flags)?).await?,
+        Command::Allow(command) => allow(command, &settings(flags)?).await?,
+        Command::Visitors(command) => visitors(command, &settings(flags)?).await?,
+        Command::Revoke(args) => revoke(args, &settings(flags)?).await?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn init(args: InitArgs, typed_flags: Config) -> anyhow::Result<()> {
+    let path = Config::default_path()?;
+    let existing = Config::load_strict(&path)?;
+    let from_outputs = match &args.outputs {
+        Some(file) => {
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            Config::from_outputs(&text)?
+        }
+        None => Config::default(),
+    };
+    let mut config = existing
+        .clone()
+        .overridden_by(from_outputs)
+        .overridden_by(typed_flags);
+    fill_by_prompting(
+        &mut config,
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )?;
+    config.validate()?;
+    if path.exists() {
+        eprintln!(
+            "Replacing {}; keys not named here are kept.",
+            path.display()
+        );
+    }
+    config.save(&path)?;
+    println!("Wrote {}.", path.display());
+    println!("Next: run `tunnel login`, then `tunnel status`.");
+    Ok(())
+}
+
+async fn login(config: &Config) -> anyhow::Result<()> {
+    serve::init_tracing(false);
+    let provider = login::provider_config(
+        config.require("login_domain")?,
+        config.require("client_id")?,
+    )?;
+    login::run_login(&provider, &ReqwestHttp::new()?, &token_store()?, |url| {
         println!("Opening your browser to log in. If it does not open, visit:\n{url}");
         let _ = open::that(url);
     })
@@ -158,120 +124,147 @@ async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-type LoginProblemWatch = watch::Receiver<Option<LoginProblem>>;
-
-fn login_credentials(
-    args: &ServeArgs,
-) -> anyhow::Result<(SharedCredentialsProvider, LoginProblemWatch)> {
-    let provider = login::provider_config(
-        required(&args.login_domain, "login-domain")?,
-        required(&args.client_id, "client-id")?,
-    )?;
-    let pool = IdentityPool {
-        region: args.region.clone(),
-        user_pool_id: required(&args.user_pool_id, "user-pool-id")?.to_owned(),
-        identity_pool_id: required(&args.identity_pool_id, "identity-pool-id")?.to_owned(),
-    };
-    let source = CognitoSource::new(ReqwestHttp::new()?, provider, pool);
-    let attacher = IotPolicyAttacher::new(args.region.clone());
-    let credentials = LoginCredentials::new(token_store()?, source, attacher);
-    let problem = credentials.problem();
-    Ok((SharedCredentialsProvider::new(credentials), problem))
-}
-
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    match Cli::parse() {
-        Cli {
-            command: Some(Command::Login(args)),
-            ..
-        } => run_login(args).await,
-        Cli {
-            command: Some(Command::Status),
-            ..
-        } => {
-            println!("{}", login::status_line(&token_store()?)?);
-            Ok(())
-        }
-        Cli {
-            serve: Some(args), ..
-        } => serve(args).await,
-        Cli { .. } => unreachable!("clap requires a subcommand or a port"),
-    }
-}
-
-/// Resolves when the login credentials report a problem retrying cannot fix;
-/// never, when credentials come from a profile.
-async fn login_problem_arrived(problem: Option<LoginProblemWatch>) -> LoginProblem {
-    let Some(mut problem) = problem else {
-        return std::future::pending().await;
-    };
-    let found = problem.wait_for(Option::is_some).await.map(|found| *found);
-    match found {
-        Ok(found) => found.unwrap_or(LoginProblem::Expired),
-        Err(_) => std::future::pending().await,
-    }
-}
-
-async fn serve(args: ServeArgs) -> anyhow::Result<()> {
-    init_tracing(args.verbose);
-    let name = chosen_name(&args)?;
-
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(args.region.clone()));
-    let login_problem = match &args.profile {
+async fn status(config: &Config) -> anyhow::Result<ExitCode> {
+    let state = login::login_state(&token_store()?)?;
+    match config.profile.as_deref() {
         Some(profile) => {
-            loader = loader.profile_name(profile);
-            None
+            println!("login: not used; AWS credentials come from the profile `{profile}`");
         }
-        None => {
-            let (credentials, problem) = login_credentials(&args)?;
-            loader = loader.credentials_provider(credentials);
-            Some(problem)
+        None => println!("login: {}", login::status_line(state)),
+    }
+    if config.profile.is_none() && state == LoginState::LoggedOut {
+        return Ok(ExitCode::from(EXIT_LOGIN_REQUIRED));
+    }
+    let session = Session::open(config, Purpose::Admin).await?;
+    let table = table(&session, config)?;
+    let report = status::collect(
+        &table,
+        &ReqwestProbe::new()?,
+        config.require("domain")?,
+        now(),
+    )
+    .await;
+    for line in report.lines() {
+        println!("{line}");
+    }
+    if matches!(report.registry, status::Registry::Unreachable(_)) {
+        let login_problem = session
+            .login_problem
+            .as_ref()
+            .and_then(|watch| *watch.borrow());
+        if let Some(problem) = login_problem {
+            eprintln!("tunnel: {problem}");
+            return Ok(exit_code(&problem.into()));
         }
-    };
-    let sdk_config = loader.load().await;
-    let credentials = sdk_config
-        .credentials_provider()
-        .context("no AWS credentials found")?;
+        return Ok(ExitCode::from(EXIT_FAILURE));
+    }
+    let healthy = matches!(
+        report.edge,
+        EdgeCheck::LoginRedirect | EdgeCheck::NotActivePage
+    );
+    Ok(ExitCode::from(if healthy { 0 } else { EXIT_FAILURE }))
+}
 
-    let (reporter, mut lines) = Reporter::channel();
-    let printer = tokio::spawn(async move {
-        // Tokio's stdout writes off the runtime threads, so a stalled
-        // terminal cannot block a stream.
-        let mut stdout = tokio::io::stdout();
-        while let Some(line) = lines.recv().await {
-            let _ = stdout.write_all(format!("{line}\n").as_bytes()).await;
-            let _ = stdout.flush().await;
+async fn names(command: NamesCommand, config: &Config) -> anyhow::Result<()> {
+    let release = match &command {
+        NamesCommand::Ls => None,
+        NamesCommand::Release { name, .. } => Some(tunnel_cli::names::from_flag(name)?),
+    };
+    let session = Session::open(config, Purpose::Admin).await?;
+    let table = table(&session, config)?;
+    let mut out = std::io::stdout();
+    match (command, release) {
+        (NamesCommand::Release { force, .. }, Some(name)) => {
+            commands::names_release(&table, &name, force, now(), &mut out).await
         }
-    });
-    reporter.banner(&format!("https://{name}.{}", args.domain), args.port);
+        _ => commands::names_ls(&table, now(), &mut out).await,
+    }
+    .map_err(|error| session.explain(error))
+}
 
-    let (trigger, shutdown) = shutdown::channel();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        trigger.request();
-        // A second Ctrl-C leaves at once, whatever is still shutting down.
-        let _ = tokio::signal::ctrl_c().await;
-        std::process::exit(130);
-    });
+async fn allow(command: AllowCommand, config: &Config) -> anyhow::Result<()> {
+    let email = match &command {
+        AllowCommand::Add { email } | AllowCommand::Rm { email } => Some(Email::parse(email)?),
+        AllowCommand::Ls => None,
+    };
+    let session = Session::open(config, Purpose::Admin).await?;
+    let table = table(&session, config)?;
+    let mut out = std::io::stdout();
+    match (command, email) {
+        (AllowCommand::Add { .. }, Some(email)) => {
+            commands::allow_add(&table, &email, now(), &mut out).await
+        }
+        (AllowCommand::Rm { .. }, Some(email)) => {
+            commands::allow_rm(&table, &email, &mut out).await
+        }
+        _ => commands::allow_ls(&table, &mut out).await,
+    }
+    .map_err(|error| session.explain(error))
+}
 
-    let supervisor = Supervisor {
-        name,
-        connector: MqttConnector::new(args.iot_endpoint, args.region, credentials),
-        registry: DynamoRegistry::new(aws_sdk_dynamodb::Client::new(&sdk_config), args.table),
-        origin: Origin::new(args.port),
-        reporter,
-        timing: Timing::default(),
+async fn visitors(command: VisitorsCommand, config: &Config) -> anyhow::Result<()> {
+    let (tunnel, email) = match &command {
+        VisitorsCommand::Add { email, tunnel } | VisitorsCommand::Rm { email, tunnel } => {
+            (tunnel, Some(Email::parse(email)?))
+        }
+        VisitorsCommand::Ls { tunnel } => (tunnel, None),
     };
-    let exit = tokio::select! {
-        exit = supervisor.run(shutdown) => exit?,
-        problem = login_problem_arrived(login_problem) => bail!("{problem}"),
+    let name = serve::name_from_flag_or_directory(tunnel.name.as_deref())?;
+    let name_is_default = tunnel.name.is_none();
+    let session = Session::open(config, Purpose::Admin).await?;
+    let table = table(&session, config)?;
+    let mut out = std::io::stdout();
+    match (command, email) {
+        (VisitorsCommand::Add { .. }, Some(email)) => {
+            commands::visitors_add(&table, &name, &email, now(), name_is_default, &mut out).await
+        }
+        (VisitorsCommand::Rm { .. }, Some(email)) => {
+            commands::visitors_rm(&table, &name, &email, &mut out).await
+        }
+        _ => commands::visitors_ls(&table, &name, &mut out).await,
+    }
+    .map_err(|error| session.explain(error))
+}
+
+async fn revoke(args: RevokeArgs, config: &Config) -> anyhow::Result<()> {
+    let session = Session::open(config, Purpose::Admin).await?;
+    let store = KvsKeyStore::new(
+        aws_sdk_cloudfrontkeyvaluestore::Client::new(&session.sdk_config),
+        config.require("signing_key_store_arn")?.to_owned(),
+    );
+    let change = if args.all {
+        Change::RevokeAll
+    } else {
+        Change::Rotate
     };
-    let _ = printer.await;
-    match exit {
-        Exit::Shutdown => Ok(()),
-        Exit::Displaced => bail!("another CLI took over this name; this Tunnel has stopped"),
-        Exit::Released => bail!("this name was released; this Tunnel has stopped"),
+    let mut out = std::io::stdout();
+    commands::revoke(&store, change, &mut rand::rng(), &mut out)
+        .await
+        .map_err(|error| session.explain(error))?;
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_or_expired_login_is_exit_code_3() {
+        let login = anyhow::Error::from(LoginProblem::Expired).context("could not list names");
+        assert_eq!(
+            format!("{:?}", exit_code(&login)),
+            format!("{:?}", ExitCode::from(3))
+        );
+        for other in [
+            anyhow::Error::from(LoginProblem::NotAllowed),
+            anyhow::Error::from(LoginProblem::Misconfigured),
+            anyhow::anyhow!("the registry is unreachable"),
+        ] {
+            assert_eq!(
+                format!("{:?}", exit_code(&other)),
+                format!("{:?}", ExitCode::from(1))
+            );
+        }
     }
 }

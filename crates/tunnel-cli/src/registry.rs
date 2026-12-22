@@ -1,17 +1,18 @@
 //! Presence in the registry table (spec section 3.5, `docs/registry-schema.md`).
-//! This step writes only the claim and the heartbeat; every write after the
-//! claim is conditioned on the generation this CLI holds.
+//! Every write after the claim is conditioned on the generation this CLI holds.
+//! The Tunnel item itself is created by `claims::claim_name`, so a claim never
+//! brings back a name that was released.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aws_sdk_dynamodb::error::SdkError;
-use aws_sdk_dynamodb::operation::update_item::UpdateItemError;
-use aws_sdk_dynamodb::types::{AttributeValue, ReturnValuesOnConditionCheckFailure};
+use aws_sdk_dynamodb::types::AttributeValue;
 use aws_smithy_types::date_time::Format;
 use aws_smithy_types::DateTime;
 use thiserror::Error;
+
+use crate::table::{tunnel_key, Action, Item, Table, TableError, Write};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -19,25 +20,45 @@ pub const LEASE: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PresenceError {
-    #[error("the name is already online elsewhere")]
-    NameInUse,
+    #[error(
+        "the name is online elsewhere (state {state}, lease expires in {lease_remaining_secs} s)"
+    )]
+    NameInUse {
+        state: String,
+        lease_remaining_secs: u64,
+    },
     #[error("another CLI took over this name")]
     Displaced,
+    /// The item exists but its presence was removed, which is what the
+    /// lifecycle Lambda does when this CLI's connection drops.
+    #[error("the lifecycle rule cleared this presence")]
+    Cleared,
     #[error("the name was released")]
     Released,
     #[error("registry unavailable: {0}")]
     Unavailable(String),
 }
 
+/// How a claim relates to whoever holds the name now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimMode<'a> {
+    /// Succeeds only when nothing holds a live lease.
+    Fresh,
+    /// Succeeds when nothing holds a live lease, or when the stored
+    /// generation is `previous`, the one this CLI held before reconnecting.
+    Continue { previous: &'a str },
+    /// Overwrites presence whatever holds it (`--takeover`).
+    Takeover,
+}
+
 pub trait Registry: Send + Sync {
-    /// Claims the name, writing `generation` with state `connecting`. Succeeds
-    /// when nothing holds a live lease, or when the stored generation is
-    /// `previous`, the one this CLI held before reconnecting.
+    /// Claims the name, writing `generation` with state `connecting`. Fails
+    /// with `Released` when the Tunnel item does not exist.
     fn claim(
         &self,
         name: &str,
         generation: &str,
-        previous: Option<&str>,
+        mode: ClaimMode<'_>,
     ) -> impl Future<Output = Result<(), PresenceError>> + Send;
 
     /// Writes state `ready` and a fresh lease, conditioned on `generation`.
@@ -59,136 +80,145 @@ pub trait Registry: Send + Sync {
     ) -> impl Future<Output = Result<(), PresenceError>> + Send;
 }
 
-/// One conditional presence write. DynamoDB rejects a request whose names or
-/// values are not all used by the expressions, so each write carries exactly
-/// what it references.
-pub struct PresenceWrite {
-    pub update: &'static str,
-    pub condition: String,
-    pub names: Vec<(&'static str, &'static str)>,
-    pub values: HashMap<String, AttributeValue>,
-}
-
-pub fn claim_write(now: u64, generation: &str, previous: Option<&str>) -> PresenceWrite {
-    let mut condition = "attribute_not_exists(generation) OR leaseExpiresAt < :now".to_owned();
+pub fn claim_write(name: &str, now: u64, generation: &str, mode: ClaimMode<'_>) -> Write {
     let mut values = lease_values(now);
-    values.insert(":now".into(), number(now));
     values.insert(":generation".into(), text(generation));
-    values.insert(":claimedAt".into(), text(&iso8601(now)));
     values.insert(":connecting".into(), text("connecting"));
-    if let Some(previous) = previous {
-        condition.push_str(" OR generation = :previous");
-        values.insert(":previous".into(), text(previous));
-    }
-    PresenceWrite {
-        update: "SET claimedAt = if_not_exists(claimedAt, :claimedAt), generation = :generation, \
-                 #state = :connecting, leaseExpiresAt = :lease, protocolVersion = :protocol",
-        condition,
+    let condition = match mode {
+        ClaimMode::Takeover => "attribute_exists(pk)".to_owned(),
+        ClaimMode::Fresh | ClaimMode::Continue { .. } => {
+            values.insert(":now".into(), number(now));
+            let mut condition = "attribute_exists(pk) AND (attribute_not_exists(generation) OR leaseExpiresAt < :now".to_owned();
+            if let ClaimMode::Continue { previous } = mode {
+                condition.push_str(" OR generation = :previous");
+                values.insert(":previous".into(), text(previous));
+            }
+            condition.push(')');
+            condition
+        }
+    };
+    Write {
+        pk: tunnel_key(name),
+        action: Action::Update(
+            "SET generation = :generation, #state = :connecting, leaseExpiresAt = :lease, \
+             protocolVersion = :protocol"
+                .to_owned(),
+        ),
+        condition: Some(condition),
         names: vec![("#state", "state")],
         values,
     }
 }
 
-pub fn renew_write(now: u64, generation: &str) -> PresenceWrite {
+pub fn renew_write(name: &str, now: u64, generation: &str) -> Write {
     let mut values = lease_values(now);
     values.insert(":generation".into(), text(generation));
     values.insert(":ready".into(), text("ready"));
-    PresenceWrite {
-        update: "SET #state = :ready, leaseExpiresAt = :lease, protocolVersion = :protocol",
-        condition: "generation = :generation".to_owned(),
+    Write {
+        pk: tunnel_key(name),
+        action: Action::Update(
+            "SET #state = :ready, leaseExpiresAt = :lease, protocolVersion = :protocol".to_owned(),
+        ),
+        condition: Some("generation = :generation".to_owned()),
         names: vec![("#state", "state")],
         values,
     }
 }
 
-pub fn clear_write(generation: &str) -> PresenceWrite {
-    PresenceWrite {
-        update: "REMOVE generation, #state, leaseExpiresAt, protocolVersion",
-        condition: "generation = :generation".to_owned(),
+pub fn clear_write(name: &str, generation: &str) -> Write {
+    Write {
+        pk: tunnel_key(name),
+        action: Action::Update(
+            "REMOVE generation, #state, leaseExpiresAt, protocolVersion".to_owned(),
+        ),
+        condition: Some("generation = :generation".to_owned()),
         names: vec![("#state", "state")],
         values: HashMap::from([(":generation".to_owned(), text(generation))]),
     }
 }
 
-pub struct DynamoRegistry {
-    client: aws_sdk_dynamodb::Client,
-    table: String,
+pub struct DynamoRegistry<T> {
+    table: T,
 }
 
-impl DynamoRegistry {
-    pub fn new(client: aws_sdk_dynamodb::Client, table: String) -> Self {
-        Self { client, table }
-    }
-
-    async fn write(&self, name: &str, write: PresenceWrite) -> Result<(), UpdateItemError> {
-        let mut request = self
-            .client
-            .update_item()
-            .table_name(&self.table)
-            .key("pk", AttributeValue::S(format!("TUNNEL#{name}")))
-            .update_expression(write.update)
-            .condition_expression(write.condition)
-            .set_expression_attribute_values(Some(write.values))
-            .return_values_on_condition_check_failure(ReturnValuesOnConditionCheckFailure::AllOld);
-        for (placeholder, attribute) in write.names {
-            request = request.expression_attribute_names(placeholder, attribute);
-        }
-        request
-            .send()
-            .await
-            .map(|_| ())
-            .map_err(|error| match error {
-                SdkError::ServiceError(service) => service.into_err(),
-                other => UpdateItemError::unhandled(other),
-            })
+impl<T: Table> DynamoRegistry<T> {
+    pub fn new(table: T) -> Self {
+        Self { table }
     }
 }
 
-impl Registry for DynamoRegistry {
+impl<T: Table> Registry for DynamoRegistry<T> {
     async fn claim(
         &self,
         name: &str,
         generation: &str,
-        previous: Option<&str>,
+        mode: ClaimMode<'_>,
     ) -> Result<(), PresenceError> {
         let now = epoch_seconds(SystemTime::now());
-        match self
-            .write(name, claim_write(now, generation, previous))
-            .await
-        {
+        let written = self
+            .table
+            .write(claim_write(name, now, generation, mode))
+            .await;
+        match written {
             Ok(()) => Ok(()),
-            Err(UpdateItemError::ConditionalCheckFailedException(_)) => {
-                Err(PresenceError::NameInUse)
+            Err(TableError::ConditionFailed { existing }) if existing.is_empty() => {
+                Err(PresenceError::Released)
             }
-            Err(other) => Err(PresenceError::Unavailable(other.to_string())),
+            Err(TableError::ConditionFailed { existing }) => Err(name_in_use(&existing, now)),
+            Err(TableError::Unavailable(reason)) => Err(PresenceError::Unavailable(reason)),
         }
     }
 
     async fn renew(&self, name: &str, generation: &str) -> Result<(), PresenceError> {
         let now = epoch_seconds(SystemTime::now());
-        let written = self.write(name, renew_write(now, generation)).await;
-        held_generation_result(written)
+        held_generation_result(self.table.write(renew_write(name, now, generation)).await)
     }
 
     async fn clear(&self, name: &str, generation: &str) -> Result<(), PresenceError> {
-        let written = self.write(name, clear_write(generation)).await;
-        held_generation_result(written)
+        held_generation_result(self.table.write(clear_write(name, generation)).await)
     }
 }
 
-/// Maps a write conditioned on the held generation. With ALL_OLD, a missing
-/// item means the name was released.
-fn held_generation_result(written: Result<(), UpdateItemError>) -> Result<(), PresenceError> {
+/// The stored presence state, or `unknown` when there is none.
+pub fn state_of(item: &Item) -> String {
+    match item.get("state") {
+        Some(AttributeValue::S(state)) => state.clone(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn name_in_use(existing: &Item, now: u64) -> PresenceError {
+    PresenceError::NameInUse {
+        state: state_of(existing),
+        lease_remaining_secs: lease_remaining_secs(existing, now),
+    }
+}
+
+/// Seconds until the stored lease ends; zero when it has ended or is absent.
+pub fn lease_remaining_secs(item: &Item, now: u64) -> u64 {
+    match item.get("leaseExpiresAt") {
+        Some(AttributeValue::N(expires)) => expires
+            .parse::<u64>()
+            .map_or(0, |expires| expires.saturating_sub(now)),
+        _ => 0,
+    }
+}
+
+/// Maps a write conditioned on the held generation. The item as it was tells
+/// the causes apart: no item means the name was released, an item without a
+/// generation means the lifecycle rule cleared this presence, any other
+/// generation means another CLI holds the name.
+fn held_generation_result(written: Result<(), TableError>) -> Result<(), PresenceError> {
     match written {
         Ok(()) => Ok(()),
-        Err(UpdateItemError::ConditionalCheckFailedException(failed)) => {
-            Err(if failed.item().is_none_or(HashMap::is_empty) {
-                PresenceError::Released
-            } else {
-                PresenceError::Displaced
-            })
+        Err(TableError::ConditionFailed { existing }) if existing.is_empty() => {
+            Err(PresenceError::Released)
         }
-        Err(other) => Err(PresenceError::Unavailable(other.to_string())),
+        Err(TableError::ConditionFailed { existing }) if !existing.contains_key("generation") => {
+            Err(PresenceError::Cleared)
+        }
+        Err(TableError::ConditionFailed { .. }) => Err(PresenceError::Displaced),
+        Err(TableError::Unavailable(reason)) => Err(PresenceError::Unavailable(reason)),
     }
 }
 
@@ -199,19 +229,19 @@ fn lease_values(now: u64) -> HashMap<String, AttributeValue> {
     ])
 }
 
-fn text(value: &str) -> AttributeValue {
+pub fn text(value: &str) -> AttributeValue {
     AttributeValue::S(value.to_owned())
 }
 
-fn number(value: u64) -> AttributeValue {
+pub fn number(value: u64) -> AttributeValue {
     AttributeValue::N(value.to_string())
 }
 
-fn epoch_seconds(time: SystemTime) -> u64 {
+pub fn epoch_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-fn iso8601(epoch_seconds: u64) -> String {
+pub fn iso8601(epoch_seconds: u64) -> String {
     let seconds = i64::try_from(epoch_seconds).unwrap_or(i64::MAX);
     DateTime::from_secs(seconds)
         .fmt(Format::DateTime)
@@ -222,63 +252,59 @@ fn iso8601(epoch_seconds: u64) -> String {
 mod tests {
     use super::*;
 
+    fn update(write: &Write) -> &str {
+        match &write.action {
+            Action::Update(expression) => expression,
+            other => panic!("not an update: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claim_expressions() {
+        let fresh = claim_write("demo", 1000, "g2", ClaimMode::Fresh);
+        assert_eq!(
+            update(&fresh),
+            "SET generation = :generation, #state = :connecting, leaseExpiresAt = :lease, \
+             protocolVersion = :protocol"
+        );
+        assert_eq!(
+            fresh.condition.as_deref(),
+            Some(
+                "attribute_exists(pk) AND (attribute_not_exists(generation) \
+                 OR leaseExpiresAt < :now)"
+            )
+        );
+        let reconnect = claim_write("demo", 1000, "g2", ClaimMode::Continue { previous: "g1" });
+        assert_eq!(
+            reconnect.condition.as_deref(),
+            Some(
+                "attribute_exists(pk) AND (attribute_not_exists(generation) \
+                 OR leaseExpiresAt < :now OR generation = :previous)"
+            )
+        );
+        let takeover = claim_write("demo", 1000, "g2", ClaimMode::Takeover);
+        assert_eq!(takeover.condition.as_deref(), Some("attribute_exists(pk)"));
+        assert_eq!(takeover.pk, "TUNNEL#demo");
+    }
+
     #[test]
     fn heartbeat_is_conditioned_on_the_held_generation() {
-        let renew = renew_write(1000, "g1");
-        assert_eq!(renew.condition, "generation = :generation");
-        assert!(renew.update.contains("leaseExpiresAt = :lease"));
+        let renew = renew_write("demo", 1000, "g1");
+        assert_eq!(renew.condition.as_deref(), Some("generation = :generation"));
+        assert_eq!(
+            update(&renew),
+            "SET #state = :ready, leaseExpiresAt = :lease, protocolVersion = :protocol"
+        );
     }
 
     #[test]
     fn clear_removes_the_presence_attributes_only_while_the_generation_is_held() {
-        let clear = clear_write("g1");
-        assert_eq!(clear.condition, "generation = :generation");
+        let clear = clear_write("demo", "g1");
+        assert_eq!(clear.condition.as_deref(), Some("generation = :generation"));
         assert_eq!(
-            clear.update,
+            update(&clear),
             "REMOVE generation, #state, leaseExpiresAt, protocolVersion"
         );
-    }
-
-    #[test]
-    fn claim_needs_no_live_lease_unless_it_continues_the_previous_generation() {
-        let first = claim_write(1000, "g2", None);
-        assert_eq!(
-            first.condition,
-            "attribute_not_exists(generation) OR leaseExpiresAt < :now"
-        );
-        let reconnect = claim_write(1000, "g2", Some("g1"));
-        assert!(reconnect.condition.ends_with("OR generation = :previous"));
-    }
-
-    fn placeholders(text: &str, prefix: char) -> std::collections::BTreeSet<String> {
-        text.split(|c: char| !(c.is_alphanumeric() || c == prefix))
-            .filter(|word| word.starts_with(prefix) && word.len() > 1)
-            .map(str::to_owned)
-            .collect()
-    }
-
-    #[test]
-    fn every_write_uses_exactly_the_names_and_values_it_carries() {
-        let writes = [
-            claim_write(1000, "g2", None),
-            claim_write(1000, "g2", Some("g1")),
-            renew_write(1000, "g2"),
-            clear_write("g2"),
-        ];
-        for write in writes {
-            let expression = format!("{} {}", write.update, write.condition);
-            let used_values = placeholders(&expression, ':');
-            let carried_values: std::collections::BTreeSet<String> =
-                write.values.keys().cloned().collect();
-            assert_eq!(used_values, carried_values, "{expression}");
-            let used_names = placeholders(&expression, '#');
-            let carried_names: std::collections::BTreeSet<String> = write
-                .names
-                .iter()
-                .map(|(name, _)| (*name).to_owned())
-                .collect();
-            assert_eq!(used_names, carried_names, "{expression}");
-        }
     }
 
     #[test]
