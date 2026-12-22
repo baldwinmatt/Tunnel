@@ -1,4 +1,4 @@
-import { Aspects, CfnOutput, Duration, Fn, RemovalPolicy, Stack } from "aws-cdk-lib";
+import { CfnOutput, Duration, Fn, RemovalPolicy, Stack } from "aws-cdk-lib";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import type * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as iam from "aws-cdk-lib/aws-iam";
@@ -35,6 +35,8 @@ export interface IdentityProps {
   /** `t.<parent-domain>`; the Auth Lambda's login host is `auth.<tunnelDomain>`. */
   tunnelDomain: string;
   table: dynamodb.ITable;
+  /** The Owner role may rotate the keys in its store. */
+  signingKeys: SigningKeyStore;
 }
 
 /**
@@ -128,7 +130,7 @@ export class Identity extends Construct {
     });
 
     this.ownerRole = this.createOwnerRole(props.table);
-    this.allowSigningKeyRotation();
+    this.allowSigningKeyRotation(props.signingKeys);
     new cognito.CfnIdentityPoolRoleAttachment(this, "RoleMapping", {
       identityPoolId: this.identityPool.ref,
       roleMappings: {
@@ -162,25 +164,19 @@ export class Identity extends Construct {
 
   /**
    * `tunnel revoke` describes the store, reads `current` (rotation moves it to
-   * `previous`) and writes both slots with one `UpdateKeys`. The store is created
-   * after this construct, so an aspect picks it up when the stack is synthesized.
+   * `previous`) and writes both slots with one `UpdateKeys`.
    */
-  private allowSigningKeyRotation(): void {
-    Aspects.of(Stack.of(this)).add({
-      visit: (node) => {
-        if (!(node instanceof SigningKeyStore)) return;
-        this.ownerRole.addToPolicy(
-          new iam.PolicyStatement({
-            actions: [
-              "cloudfront-keyvaluestore:DescribeKeyValueStore",
-              "cloudfront-keyvaluestore:GetKey",
-              "cloudfront-keyvaluestore:UpdateKeys",
-            ],
-            resources: [node.store.keyValueStoreArn],
-          }),
-        );
-      },
-    });
+  private allowSigningKeyRotation(signingKeys: SigningKeyStore): void {
+    this.ownerRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: [
+          "cloudfront-keyvaluestore:DescribeKeyValueStore",
+          "cloudfront-keyvaluestore:GetKey",
+          "cloudfront-keyvaluestore:UpdateKeys",
+        ],
+        resources: [signingKeys.store.keyValueStoreArn],
+      }),
+    );
   }
 
   private addOwnerOnlyCliTrigger(ownerEmail: string): void {

@@ -69,16 +69,16 @@ export class TunnelStack extends Stack {
     const ingressSecret = this.createIngressSecret();
     const iotEndpoint = this.lookUpIotEndpoint();
     this.createCliIotPolicy();
+    const signingKeys = new SigningKeyStore(this, "SigningKeys", {
+      depsLockFilePath: REPO_LOCKFILE,
+    });
     const identity = new Identity(this, "Identity", {
       ownerEmail: config.ownerEmail,
       tunnelDomain: domain,
       table,
+      signingKeys,
     });
     this.createLifecycle(table);
-
-    const signingKeys = new SigningKeyStore(this, "SigningKeys", {
-      depsLockFilePath: REPO_LOCKFILE,
-    });
 
     const bridgeUrl = this.createBridge({
       config,
