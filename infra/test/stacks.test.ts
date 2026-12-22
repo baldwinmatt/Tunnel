@@ -416,13 +416,13 @@ describe("stack skeleton", () => {
       expect(output).toContain("AWS4-ECDSA-P256-SHA256");
     });
 
-    it("deploys the real Auth handler with no placeholder and no Cognito values guessed", () => {
+    it("deploys the real Auth handler with no placeholder and the Cognito values wired", () => {
       const [, fn] = authFunction();
       expect(fn.Properties.Handler).toBe("index.handler");
       expect(JSON.stringify(tunnel.toJSON())).not.toContain("auth not built");
-      expect(
-        Object.keys(fn.Properties.Environment.Variables).filter((k) => k.startsWith("COGNITO")),
-      ).toEqual([]);
+      expect(Object.keys(fn.Properties.Environment.Variables)).toEqual(
+        expect.arrayContaining(["COGNITO_DOMAIN", "COGNITO_CLIENT_ID", "COGNITO_ISSUER"]),
+      );
     });
 
     it("exposes the key store ARN for the CLI", () => {

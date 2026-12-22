@@ -38,7 +38,7 @@ import {
   SCHEMA_VERSION,
   tunnelDomain,
 } from "./constants.ts";
-import { Identity } from "./identity.ts";
+import { CLI_IOT_POLICY_NAME, Identity } from "./identity.ts";
 
 const REPO_LOCKFILE = fileURLToPath(new URL("../../package-lock.json", import.meta.url));
 const PAGES_DIR = fileURLToPath(new URL("../../pages", import.meta.url));
@@ -67,7 +67,11 @@ export class TunnelStack extends Stack {
     const ingressSecret = this.createIngressSecret();
     const iotEndpoint = this.lookUpIotEndpoint();
     this.createCliIotPolicy();
-    new Identity(this, "Identity", { ownerEmail: config.ownerEmail, tunnelDomain: domain, table });
+    const identity = new Identity(this, "Identity", {
+      ownerEmail: config.ownerEmail,
+      tunnelDomain: domain,
+      table,
+    });
     this.createLifecycleRulePlaceholder();
 
     const signingKeys = new SigningKeyStore(this, "SigningKeys", {
@@ -81,7 +85,14 @@ export class TunnelStack extends Stack {
       ingressSecret,
       iotEndpoint,
     });
-    const authUrl = this.createAuth({ config, table, ingressSecret, signingKeys, domain });
+    const authUrl = this.createAuth({
+      config,
+      table,
+      ingressSecret,
+      signingKeys,
+      domain,
+      identity,
+    });
 
     // CloudFormation resolves this reference at deploy time; the secret value is never in the template.
     const ingressHeaders = {
@@ -243,6 +254,7 @@ export class TunnelStack extends Stack {
 
   private createCliIotPolicy(): void {
     new iot.CfnPolicy(this, "CliIotPolicy", {
+      policyName: CLI_IOT_POLICY_NAME,
       policyDocument: {
         Version: "2012-10-17",
         Statement: [
@@ -388,6 +400,7 @@ export class TunnelStack extends Stack {
     ingressSecret: secretsmanager.Secret;
     signingKeys: SigningKeyStore;
     domain: string;
+    identity: Identity;
   }): lambda.FunctionUrl {
     const common = {
       runtime: lambda.Runtime.NODEJS_22_X,
@@ -406,6 +419,9 @@ export class TunnelStack extends Stack {
         INGRESS_SECRET_ARN: deps.ingressSecret.secretArn,
         INGRESS_HEADER,
         KVS_ARN: deps.signingKeys.store.keyValueStoreArn,
+        COGNITO_DOMAIN: deps.identity.loginDomain,
+        COGNITO_CLIENT_ID: deps.identity.webClientId,
+        COGNITO_ISSUER: deps.identity.issuer,
       },
     };
 

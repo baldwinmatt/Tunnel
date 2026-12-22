@@ -72,9 +72,12 @@ The CLI logs in with Google through the stack's Cognito user pool. Cognito's ide
 
 **Commands**
 
-- `tunnel login --login-domain <CognitoLoginDomain> --client-id <CliAppClientId>` opens the browser, completes authorization-code login with PKCE on `http://127.0.0.1:53682/callback`, and stores the refresh token (valid 30 days). If the port is busy it says so and stops.
+- `tunnel login --login-domain <CognitoLoginDomain> --client-id <CliAppClientId>` opens the browser, completes authorization-code login with PKCE on `http://localhost:53682/callback` (the listener answers on both `127.0.0.1` and `[::1]`), and stores the refresh token (valid 30 days). If the port is busy it says so and stops.
 - `tunnel status` says whether a login is stored. It does not contact Cognito.
 - `tunnel <port>` takes AWS credentials from the login: it also needs `--user-pool-id` and `--identity-pool-id` (stack outputs `UserPoolId` and `IdentityPoolId`), `--region`, `--iot-endpoint`, `--table` and `--domain`. Each flag has a `TUNNEL_*` environment variable. `--profile` uses that AWS profile instead of the login.
-- A rejected or expired refresh token ends the run with "run `tunnel login`".
+- A rejected or expired refresh token ends the run with "run `tunnel login`". A Google account other than the Owner's is refused by a Cognito Pre Token Generation trigger before any token is issued; `tunnel login` then says "this account is not allowed to use this Tunnel".
+- After the first credentials the CLI attaches the stack's IoT policy (`TunnelCliPolicy`) to the Cognito identity; IoT Core checks that policy as well as the role's IAM policy.
 
-The refresh token lives in the OS keychain. If the keychain cannot be used (no secret service on a headless Linux box, for instance), it is kept in `~/.config/tunnel/credentials.json` with mode `0600` and the CLI warns once at login. ID and access tokens and the AWS credentials are never written to disk.
+**Unverified until the first deploy** (none of it can be checked offline): the Pre Token Generation V1_0 trigger on the user pool's feature plan, its SSM read of the CLI client id, the exact error Cognito returns to the CLI when the trigger refuses, `http://localhost` as the registered callback, and `iot:AttachPolicy` scoped to the policy ARN (if IAM rejects that shape for a Cognito identity target, the role needs `Resource: "*"` for that one action).
+
+The refresh token lives in the OS keychain. If the keychain cannot be used (no secret service on a headless Linux box, for instance), it is kept in `~/.config/tunnel/credentials.json` with mode `0600` and the CLI warns at login. While that file exists it is the current login; a later successful keychain save removes it. ID and access tokens and the AWS credentials are never written to disk.

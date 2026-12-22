@@ -2,11 +2,21 @@ import { CfnOutput, Duration, Fn, RemovalPolicy, Stack } from "aws-cdk-lib";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import type * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as iam from "aws-cdk-lib/aws-iam";
+import * as lambda from "aws-cdk-lib/aws-lambda";
 import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
+import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
+import { BRIDGE_CLIENT_PREFIX } from "./constants.ts";
+import { PRE_TOKEN_GENERATION_SOURCE } from "./identity-trigger.ts";
 
 /** The Owner creates this secret once, as JSON `{"clientId": "...", "clientSecret": "..."}`. */
 export const GOOGLE_OAUTH_SECRET_NAME = "tunnel/google-oauth";
+
+/** Must equal `IOT_POLICY_NAME` in `crates/tunnel-cli/src/credentials.rs`. */
+export const CLI_IOT_POLICY_NAME = "TunnelCliPolicy";
+
+/** Where the Pre Token Generation trigger finds the CLI client id (see `identity-trigger.ts`). */
+export const CLI_CLIENT_PARAMETER = "/tunnel/cli-client-id";
 
 /** Must equal `CALLBACK_PORT` in `crates/tunnel-cli/src/login.rs`. */
 export const CLI_CALLBACK_PORT = 53682;
@@ -36,6 +46,11 @@ export interface IdentityProps {
 export class Identity extends Construct {
   readonly userPool: cognito.UserPool;
   readonly webClient: cognito.UserPoolClient;
+  /** What the Auth Lambda needs: `COGNITO_CLIENT_ID`, `COGNITO_ISSUER`, `COGNITO_DOMAIN`. */
+  readonly webClientId: string;
+  readonly issuer: string;
+  /** Hosted UI host name, without scheme. */
+  readonly loginDomain: string;
   readonly cliClient: cognito.UserPoolClient;
   readonly identityPool: cognito.CfnIdentityPool;
   readonly ownerRole: iam.Role;
@@ -53,13 +68,15 @@ export class Identity extends Construct {
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
+    this.addOwnerOnlyCliTrigger(ownerEmail);
     const google = this.addGoogleProvider();
     const domain = this.userPool.addDomain("LoginDomain", {
       cognitoDomain: { domainPrefix: uniqueDomainPrefix(stack) },
     });
 
+    // Public: the Auth Lambda sends no client secret and uses PKCE.
     this.webClient = this.userPool.addClient("WebClient", {
-      generateSecret: true,
+      generateSecret: false,
       authFlows: { userSrp: false },
       supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.GOOGLE],
       oAuth: {
@@ -78,13 +95,21 @@ export class Identity extends Construct {
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
-        callbackUrls: [`http://127.0.0.1:${CLI_CALLBACK_PORT}${WEB_CALLBACK_PATH}`],
+        // Cognito allows plain-http callbacks for `localhost` only.
+        callbackUrls: [`http://localhost:${CLI_CALLBACK_PORT}${WEB_CALLBACK_PATH}`],
       },
       refreshTokenValidity: CLI_REFRESH_TOKEN_VALIDITY,
       idTokenValidity: TOKEN_VALIDITY,
       accessTokenValidity: TOKEN_VALIDITY,
       preventUserExistenceErrors: true,
       enableTokenRevocation: true,
+    });
+    this.webClientId = this.webClient.userPoolClientId;
+    this.issuer = `https://cognito-idp.${stack.region}.amazonaws.com/${this.userPool.userPoolId}`;
+    this.loginDomain = `${domain.domainName}.auth.${stack.region}.amazoncognito.com`;
+    new ssm.StringParameter(this, "CliClientIdParameter", {
+      parameterName: CLI_CLIENT_PARAMETER,
+      stringValue: this.cliClient.userPoolClientId,
     });
     this.webClient.node.addDependency(google);
     this.cliClient.node.addDependency(google);
@@ -128,9 +153,32 @@ export class Identity extends Construct {
     new CfnOutput(stack, "UserPoolId", { value: this.userPool.userPoolId });
     new CfnOutput(stack, "CliAppClientId", { value: this.cliClient.userPoolClientId });
     new CfnOutput(stack, "CognitoLoginDomain", {
-      value: `${domain.domainName}.auth.${stack.region}.amazoncognito.com`,
+      value: this.loginDomain,
     });
     new CfnOutput(stack, "IdentityPoolId", { value: this.identityPool.ref });
+  }
+
+  private addOwnerOnlyCliTrigger(ownerEmail: string): void {
+    const stack = Stack.of(this);
+    const trigger = new lambda.Function(this, "PreTokenGeneration", {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.ARM_64,
+      handler: "index.handler",
+      code: lambda.Code.fromInline(PRE_TOKEN_GENERATION_SOURCE),
+      timeout: Duration.seconds(5),
+      environment: { OWNER_EMAIL: ownerEmail, CLI_CLIENT_PARAMETER },
+    });
+    // A literal ARN: referencing the parameter resource would make the
+    // trigger depend on the client, which depends on the pool, which needs it.
+    trigger.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["ssm:GetParameter"],
+        resources: [
+          `arn:${stack.partition}:ssm:${stack.region}:${stack.account}:parameter${CLI_CLIENT_PARAMETER}`,
+        ],
+      }),
+    );
+    this.userPool.addTrigger(cognito.UserPoolOperation.PRE_TOKEN_GENERATION, trigger);
   }
 
   private addGoogleProvider(): cognito.UserPoolIdentityProviderGoogle {
@@ -177,6 +225,19 @@ export class Identity extends Construct {
     );
     role.addToPolicy(
       new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        actions: ["iot:Connect"],
+        resources: [iotArn(`client/${BRIDGE_CLIENT_PREFIX}*`)],
+      }),
+    );
+    role.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["iot:AttachPolicy"],
+        resources: [iotArn(`policy/${CLI_IOT_POLICY_NAME}`)],
+      }),
+    );
+    role.addToPolicy(
+      new iam.PolicyStatement({
         actions: ["iot:Publish"],
         resources: [iotArn("topic/t/v1/*/s/*")],
       }),
@@ -193,6 +254,9 @@ export class Identity extends Construct {
         resources: [iotArn("topicfilter/t/v1/*/g/*/req")],
       }),
     );
+    // GetItem: visitors ls, names release. PutItem: allow add. UpdateItem:
+    // claim and heartbeat, visitors add and rm. DeleteItem: names release,
+    // allow rm. Scan: names ls, allow ls, and allow rm finding Tunnel items.
     role.addToPolicy(
       new iam.PolicyStatement({
         actions: [

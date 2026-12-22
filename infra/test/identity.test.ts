@@ -3,7 +3,13 @@ import { Template, Match } from "aws-cdk-lib/assertions";
 import { describe, expect, it } from "vitest";
 import { TunnelApp } from "../lib/app.ts";
 import { parseDeployConfig } from "../lib/config.ts";
-import { CLI_CALLBACK_PORT, GENERATION_LENGTH, GOOGLE_OAUTH_SECRET_NAME } from "../lib/identity.ts";
+import {
+  CLI_CALLBACK_PORT,
+  CLI_CLIENT_PARAMETER,
+  CLI_IOT_POLICY_NAME,
+  GENERATION_LENGTH,
+  GOOGLE_OAUTH_SECRET_NAME,
+} from "../lib/identity.ts";
 import { OFFLINE_ACCOUNT } from "../lib/offline.ts";
 
 const exampleConfig = parseDeployConfig(
@@ -63,11 +69,16 @@ describe("user pool", () => {
 
 describe("app clients", () => {
   const clients = () => Object.values(tunnel.findResources("AWS::Cognito::UserPoolClient"));
-  const cli = () => clients().find((c) => c.Properties.GenerateSecret === false)?.Properties;
-  const web = () => clients().find((c) => c.Properties.GenerateSecret === true)?.Properties;
+  const cli = () =>
+    clients().find((c) => c.Properties.CallbackURLs[0].startsWith("http://"))?.Properties;
+  const web = () =>
+    clients().find((c) => c.Properties.CallbackURLs[0].startsWith("https://"))?.Properties;
 
-  it("has exactly two: a confidential web client and a public CLI client", () => {
+  it("has exactly two clients, both public: the Auth Lambda sends no client secret", () => {
     expect(clients()).toHaveLength(2);
+    for (const client of clients()) {
+      expect(client.Properties.GenerateSecret).toBe(false);
+    }
     expect(cli()).toBeDefined();
     expect(web()).toBeDefined();
   });
@@ -77,7 +88,7 @@ describe("app clients", () => {
       AllowedOAuthFlows: ["code"],
       AllowedOAuthFlowsUserPoolClient: true,
       SupportedIdentityProviders: ["Google"],
-      CallbackURLs: [`http://127.0.0.1:${CLI_CALLBACK_PORT}/callback`],
+      CallbackURLs: [`http://localhost:${CLI_CALLBACK_PORT}/callback`],
       EnableTokenRevocation: true,
       RefreshTokenValidity: 30 * 24 * 60,
     });
@@ -182,17 +193,31 @@ describe("Owner role policy", () => {
         "dynamodb:PutItem",
         "dynamodb:Scan",
         "dynamodb:UpdateItem",
+        "iot:AttachPolicy",
+        "iot:Connect",
         "iot:Connect",
         "iot:Publish",
         "iot:Receive",
         "iot:Subscribe",
       ].sort(),
     );
-    expect(ownerStatements().every((statement) => statement.Effect === "Allow")).toBe(true);
+  });
+
+  it("denies connecting as a bridge client id", () => {
+    const denies = ownerStatements().filter((statement) => statement.Effect === "Deny");
+    expect(denies).toHaveLength(1);
+    expect(actionsOf(denies[0]!)).toEqual(["iot:Connect"]);
+    expect(resourceText(denies[0])).toContain("client/br_*");
+  });
+
+  it("may attach only the CLI IoT policy, which the stack names to match", () => {
+    const [attach] = byAction("iot:AttachPolicy");
+    expect(resourceText(attach)).toContain(`policy/${CLI_IOT_POLICY_NAME}`);
+    tunnel.hasResourceProperties("AWS::IoT::Policy", { PolicyName: CLI_IOT_POLICY_NAME });
   });
 
   it("limits MQTT connect to client ids shaped `{name}-{generation}`", () => {
-    const [connect] = byAction("iot:Connect");
+    const [connect] = byAction("iot:Connect").filter((s) => s.Effect === "Allow");
     expect(resourceText(connect)).toContain(`client/*-${"?".repeat(GENERATION_LENGTH)}`);
   });
 
@@ -237,6 +262,58 @@ describe("outputs and the example config", () => {
     expect([...emails]).toEqual(["owner@example.test"]);
     const accountIds = new Set(text.match(/\b\d{12}\b/g));
     expect([...accountIds]).toEqual([OFFLINE_ACCOUNT]);
-    expect(text).not.toMatch(/\.(com|net|org|io|dev)\//);
+  });
+});
+
+describe("Pre Token Generation trigger", () => {
+  const trigger = () =>
+    Object.values(tunnel.findResources("AWS::Lambda::Function")).find(
+      (fn) => fn.Properties.Environment?.Variables?.CLI_CLIENT_PARAMETER,
+    )?.Properties;
+
+  it("is the user pool's V1 trigger, with the Owner email lowercased and no client id in its environment", () => {
+    const [pool] = Object.values(tunnel.findResources("AWS::Cognito::UserPool"));
+    expect(Object.keys(pool?.Properties.LambdaConfig)).toEqual(["PreTokenGeneration"]);
+    expect(trigger()?.Environment.Variables).toEqual({
+      OWNER_EMAIL: "owner@example.test",
+      CLI_CLIENT_PARAMETER,
+    });
+  });
+
+  it("reads the CLI client id from SSM, which the stack fills from the client", () => {
+    tunnel.hasResourceProperties("AWS::SSM::Parameter", {
+      Name: CLI_CLIENT_PARAMETER,
+      Value: { Ref: Match.stringLikeRegexp("^IdentityUserPoolCliClient") },
+    });
+    const policy = Object.values(tunnel.findResources("AWS::IAM::Policy")).find((p) =>
+      JSON.stringify(p.Properties.Roles).includes("PreTokenGeneration"),
+    );
+    const statements = policy?.Properties.PolicyDocument.Statement;
+    expect(statements).toHaveLength(1);
+    expect(statements[0].Action).toBe("ssm:GetParameter");
+    expect(JSON.stringify(statements[0].Resource)).toContain(`parameter${CLI_CLIENT_PARAMETER}`);
+  });
+
+  it("may be invoked by the user pool", () => {
+    tunnel.hasResourceProperties("AWS::Lambda::Permission", {
+      Action: "lambda:InvokeFunction",
+      Principal: "cognito-idp.amazonaws.com",
+    });
+  });
+});
+
+describe("what the Auth Lambda is given", () => {
+  it("exposes the web client id, issuer and login host", () => {
+    const environment = Object.values(tunnel.findResources("AWS::Lambda::Function")).find(
+      (fn) => fn.Properties.Environment?.Variables?.KVS_ARN,
+    )?.Properties.Environment.Variables;
+    expect(JSON.stringify(environment.COGNITO_CLIENT_ID)).toContain("IdentityUserPoolWebClient");
+    expect(JSON.stringify(environment.COGNITO_ISSUER)).toContain(
+      "https://cognito-idp.example-region-1.amazonaws.com/",
+    );
+    expect(JSON.stringify(environment.COGNITO_DOMAIN)).toContain(
+      ".auth.example-region-1.amazoncognito.com",
+    );
+    expect(JSON.stringify(environment.COGNITO_DOMAIN)).not.toContain("https://");
   });
 });
