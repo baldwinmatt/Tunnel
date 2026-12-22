@@ -1,5 +1,6 @@
 import { toHex } from "./hex.ts";
 import { MAX_REQUEST_BODY_BYTES, SUPPORTED_PROTOCOL_VERSION } from "./limits.ts";
+import { isLive } from "./presence.ts";
 import { RESPONSES, respondWithPage, type PageResponse } from "./pages.ts";
 import type { BridgeDeps, RegistryRead, ResponseSink } from "./ports.ts";
 import {
@@ -180,8 +181,7 @@ function judge(
     return { serve: false, response: RESPONSES.offline, reason: "not_on_visitor_list" };
   }
 
-  const leaseLive = tunnel.leaseExpiresAt !== undefined && tunnel.leaseExpiresAt * 1000 > now;
-  if (tunnel.generation === undefined || tunnel.state !== "ready" || !leaseLive) {
+  if (!isLive(tunnel, now)) {
     return { serve: false, response: RESPONSES.offline, reason: "offline" };
   }
   if (tunnel.protocolVersion !== SUPPORTED_PROTOCOL_VERSION) {

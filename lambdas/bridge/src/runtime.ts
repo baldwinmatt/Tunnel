@@ -11,6 +11,10 @@ import { createBucketPageLoader } from "./s3-pages.ts";
 import { createSecretsLoader } from "./secrets-manager.ts";
 import { createTransportCache } from "./transport-cache.ts";
 
+/** Bounds every registry read, the one on each new request included, so a stalled connection cannot hang a Visitor. */
+const REGISTRY_REQUEST_TIMEOUT_MS = 5_000;
+const REGISTRY_CONNECTION_TIMEOUT_MS = 2_000;
+
 const DEFAULT_INGRESS_HEADER = "x-tunnel-ingress";
 
 const systemScheduler: Scheduler = {
@@ -54,7 +58,16 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
       required(env, "INGRESS_SECRET_ARN"),
       systemScheduler,
     ),
-    registry: createDynamoRegistry(new DynamoDBClient({ region }), required(env, "TABLE_NAME")),
+    registry: createDynamoRegistry(
+      new DynamoDBClient({
+        region,
+        requestHandler: {
+          requestTimeout: REGISTRY_REQUEST_TIMEOUT_MS,
+          connectionTimeout: REGISTRY_CONNECTION_TIMEOUT_MS,
+        },
+      }),
+      required(env, "TABLE_NAME"),
+    ),
     pages: createPageStore(
       createBucketPageLoader(new S3Client({ region }), required(env, "PAGES_BUCKET")),
     ),

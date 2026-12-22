@@ -163,6 +163,91 @@ describe("re-check of an open stream", () => {
     });
   });
 
+  it("ends the stream when the Tunnel goes offline: lease expired or no longer ready", async () => {
+    for (const [change, reason] of [
+      [{ leaseExpiresAt: 1 }, "offline"],
+      [{ state: "connecting" }, "offline"],
+    ] as const) {
+      const world = new World();
+      const { sink, done } = await openStream(world);
+      world.registry.set("demo", readyTunnel(change));
+      await pass(world, RECHECK_MS);
+      await world.advanceUntilDone(done);
+      expect(sink.destroyed).toBe(true);
+      expect(cancels(world)).toBe(1);
+      expect(world.logs[0]!.closeReason).toBe(reason);
+    }
+  });
+
+  it("makes the first re-check due 30 s after the request started, whatever setup took", async () => {
+    const world = new World();
+    world.subscribeHangs = 1;
+    const { sink, done } = world.request(visitorEvent());
+    await world.advance(10_000);
+    world.cli.head(200);
+    await world.settle();
+    world.registry.delete("demo");
+    const setupMs = world.scheduler.now() - 1_800_000_000_000;
+    await pass(world, RECHECK_MS - setupMs - 1);
+    expect(sink.destroyed).toBe(false);
+    await pass(world, 1);
+    await world.advanceUntilDone(done);
+    expect(world.logs[0]!.closeReason).toBe("released");
+    expect(world.scheduler.now() - 1_800_000_000_000).toBe(RECHECK_MS);
+  });
+
+  describe("a read that never answers", () => {
+    it("counts as a failure after 5 s, and the next tick reads afresh and sees a kill flag set meanwhile", async () => {
+      const world = new World();
+      const { sink, done } = await openStream(world);
+      world.registryHangs = 1;
+      await pass(world, RECHECK_MS);
+      expect(world.registryReads).toHaveLength(2);
+      world.killed = true;
+      await pass(world, RECHECK_MS);
+      expect(world.registryReads).toHaveLength(3);
+      await world.advanceUntilDone(done);
+      expect(sink.destroyed).toBe(true);
+      expect(world.logs[0]!.closeReason).toBe("killed");
+    });
+
+    it("ends the stream after three in a row", async () => {
+      const world = new World();
+      const { done } = await openStream(world);
+      world.registryHangs = 3;
+      await pass(world, RECHECK_MS * 3);
+      await world.advanceUntilDone(done);
+      expect(world.logs[0]!.closeReason).toBe("recheck_failed");
+    });
+
+    it("is not counted before the 5 s bound", async () => {
+      const world = new World();
+      const { done } = await openStream(world);
+      world.registryHangs = 3;
+      await pass(world, RECHECK_MS * 2 + 4_000);
+      expect(world.logs).toHaveLength(0);
+      await pass(world, 6_000);
+      await world.advanceUntilDone(done);
+      expect(world.logs[0]!.closeReason).toBe("recheck_failed");
+    });
+  });
+
+  it("ignores a read that answers after the stream ended", async () => {
+    const world = new World();
+    const { done } = await openStream(world);
+    world.registryHangs = 1;
+    await pass(world, RECHECK_MS);
+    world.cli.send(FrameType.END, 1);
+    await world.advanceUntilDone(done);
+    world.killed = true;
+    world.hungReads.splice(0).forEach((release) => release());
+    await world.settle();
+    expect(world.logs).toHaveLength(1);
+    expect(world.logs[0]!.closeReason).toBe("complete");
+    expect(cancels(world)).toBe(0);
+    expect(world.scheduler.pendingTimers()).toBe(0);
+  });
+
   it("stops every timer on every way a stream ends", async () => {
     const endings: Array<(world: World) => void> = [
       (world) => world.cli.send(FrameType.END, 1),

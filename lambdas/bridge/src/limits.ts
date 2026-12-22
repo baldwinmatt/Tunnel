@@ -27,6 +27,8 @@ export const SSE_KEEPALIVE_MS = 15_000;
 export const SUBSCRIBE_TIMEOUT_MS = 10_000;
 /** How often an open stream re-reads its Tunnel item and the kill flag. */
 export const RECHECK_INTERVAL_MS = 30_000;
+/** A re-check read that has not answered by now counts as failed; the next tick reads afresh. */
+export const RECHECK_READ_TIMEOUT_MS = 5_000;
 export const RECHECK_MAX_CONSECUTIVE_FAILURES = 3;
 export const MAX_STREAM_DURATION_MS = 880_000;
 

@@ -22,6 +22,7 @@ import {
   RECEIVE_BUFFER_FRAMES,
   RECHECK_INTERVAL_MS,
   RECHECK_MAX_CONSECUTIVE_FAILURES,
+  RECHECK_READ_TIMEOUT_MS,
   REQUEST_BODY_DEADLINE_MS,
   RESPONSE_HEAD_DEADLINE_MS,
   SEND_WINDOW,
@@ -30,6 +31,7 @@ import {
   SSE_KEEPALIVE_MS,
   SUBSCRIBE_TIMEOUT_MS,
 } from "./limits.ts";
+import { isLive } from "./presence.ts";
 import { RESPONSES, respondWithPage, type PageResponse } from "./pages.ts";
 import type {
   BridgeTransport,
@@ -166,7 +168,6 @@ export class BridgeStream {
   private responseBytes = 0;
 
   private recheckFailures = 0;
-  private rechecking = false;
 
   private keepaliveEligible = false;
   private readonly boundary = new EventBoundary();
@@ -257,7 +258,7 @@ export class BridgeStream {
     );
     this.startSilenceTimer();
     this.schedulePing();
-    this.scheduleRecheck();
+    this.scheduleRecheck(this.remaining(RECHECK_INTERVAL_MS));
     this.pumpRequest();
   }
 
@@ -282,32 +283,34 @@ export class BridgeStream {
   }
 
   /**
-   * The next tick is scheduled before the read starts, so a slow stream or a hung read cannot postpone it;
-   * a tick that finds the previous read still pending counts as a failed one.
+   * The first tick is due 30 s after the request started, so a slow setup cannot stretch the window since
+   * the first read. Each next tick is scheduled before its read starts, so nothing a read does postpones it.
    */
-  private scheduleRecheck(): void {
-    this.timers.start("recheck", RECHECK_INTERVAL_MS, () => {
+  private scheduleRecheck(delayMs: number = RECHECK_INTERVAL_MS): void {
+    this.timers.start("recheck", delayMs, () => {
       this.scheduleRecheck();
       void this.recheck();
     });
   }
 
   private async recheck(): Promise<void> {
-    if (this.rechecking) {
-      await this.recordRecheckFailure();
-      return;
-    }
-    this.rechecking = true;
+    let abandoned = false;
+    // A hung read must not stand in for a verdict; the next tick issues a fresh one.
+    this.timers.start("recheck-read", RECHECK_READ_TIMEOUT_MS, () => {
+      abandoned = true;
+      void this.recordRecheckFailure();
+    });
     try {
       const { tunnel, killed } = await this.params.registry.read(this.params.tunnelName);
-      if (this.finished) return;
+      if (abandoned || this.finished) return;
+      this.timers.stop("recheck-read");
       this.recheckFailures = 0;
       const reason = this.recheckVerdict(tunnel, killed);
       if (reason) await this.finish(reason, RESPONSES.offline);
     } catch {
+      if (abandoned) return;
+      this.timers.stop("recheck-read");
       await this.recordRecheckFailure();
-    } finally {
-      this.rechecking = false;
     }
   }
 
@@ -316,6 +319,7 @@ export class BridgeStream {
     if (!tunnel) return "released";
     if (tunnel.generation !== this.params.generation) return "generation_changed";
     if (!this.params.isOwner && !tunnel.visitors.has(this.params.visitor)) return "visitor_removed";
+    if (!isLive(tunnel, this.params.scheduler.now())) return "offline";
     return undefined;
   }
 
