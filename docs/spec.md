@@ -89,7 +89,7 @@ One seam: a `Transport` trait in `tunnel-cli` (publish, subscribe, incoming mess
 - One connection task owns the MQTT client and the scheduler. It never blocks on a stream.
 - One task per stream owns its Origin request, seq counters and timers; incoming frames are routed by `stream_id`.
 - A supervisor owns the reconnect state machine (connecting, online, reconnecting), credential refresh, and the proactive reconnect; it cancels all stream tasks on connection loss.
-- Queues are bounded: 8 frames per stream and 64 on the shared inbound path. On overflow the CLI fails only the offending stream with `ERROR busy` and `CANCEL`, and warns. Download and request-read backpressure comes from withholding `ACK`s. A stream stalled past the 45 s lease ends through normal lease handling.
+- Queues are bounded: 8 frames per stream and 256 on the shared inbound path. On overflow the CLI fails only the offending stream with `ERROR busy` and `CANCEL`, and warns. Download and request-read backpressure comes from withholding `ACK`s. A stream stalled past the 45 s lease ends through normal lease handling.
 
 **Admission.** The CLI is the only admission authority. The launch cap is **8** concurrent streams and **2** concurrent uploads (a request body over one frame, about 100 KB); both are constants in `tunnel-proto`, raised only after the deployed capacity check shows headroom. Two slots are reserved for short requests: a stream is *long* if its request has `Accept: text/event-stream` or once it is older than 15 s, and an SSE request is admitted only while fewer than 6 long streams are open. Everything else is admitted up to 8 total. Rejection is immediate, before any buffering, with `ERROR busy`. Nothing is evicted.
 
