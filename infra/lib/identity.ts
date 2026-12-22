@@ -1,4 +1,4 @@
-import { CfnOutput, Duration, Fn, RemovalPolicy, Stack } from "aws-cdk-lib";
+import { Aspects, CfnOutput, Duration, Fn, RemovalPolicy, Stack } from "aws-cdk-lib";
 import * as cognito from "aws-cdk-lib/aws-cognito";
 import type * as dynamodb from "aws-cdk-lib/aws-dynamodb";
 import * as iam from "aws-cdk-lib/aws-iam";
@@ -7,6 +7,7 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as ssm from "aws-cdk-lib/aws-ssm";
 import { Construct } from "constructs";
 import { BRIDGE_CLIENT_PREFIX } from "./constants.ts";
+import { SigningKeyStore } from "./edge-signing-keys.ts";
 import { PRE_TOKEN_GENERATION_SOURCE } from "./identity-trigger.ts";
 
 /** The Owner creates this secret once, as JSON `{"clientId": "...", "clientSecret": "..."}`. */
@@ -127,6 +128,7 @@ export class Identity extends Construct {
     });
 
     this.ownerRole = this.createOwnerRole(props.table);
+    this.allowSigningKeyRotation();
     new cognito.CfnIdentityPoolRoleAttachment(this, "RoleMapping", {
       identityPoolId: this.identityPool.ref,
       roleMappings: {
@@ -156,6 +158,29 @@ export class Identity extends Construct {
       value: this.loginDomain,
     });
     new CfnOutput(stack, "IdentityPoolId", { value: this.identityPool.ref });
+  }
+
+  /**
+   * `tunnel revoke` describes the store, reads `current` (rotation moves it to
+   * `previous`) and writes both slots with one `UpdateKeys`. The store is created
+   * after this construct, so an aspect picks it up when the stack is synthesized.
+   */
+  private allowSigningKeyRotation(): void {
+    Aspects.of(Stack.of(this)).add({
+      visit: (node) => {
+        if (!(node instanceof SigningKeyStore)) return;
+        this.ownerRole.addToPolicy(
+          new iam.PolicyStatement({
+            actions: [
+              "cloudfront-keyvaluestore:DescribeKeyValueStore",
+              "cloudfront-keyvaluestore:GetKey",
+              "cloudfront-keyvaluestore:UpdateKeys",
+            ],
+            resources: [node.store.keyValueStoreArn],
+          }),
+        );
+      },
+    });
   }
 
   private addOwnerOnlyCliTrigger(ownerEmail: string): void {
