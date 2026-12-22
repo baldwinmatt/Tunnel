@@ -75,6 +75,14 @@ describe("presence event handling", () => {
     await done;
     expect(clearPresence).toHaveBeenCalledExactlyOnceWith("demo", GENERATION);
     expect(logs).toEqual([{ event: "presence_cleared", tunnel: "demo" }]);
+    const text = JSON.stringify(logs);
+    for (const value of [
+      GENERATION,
+      disconnectedEvent.sessionIdentifier,
+      disconnectedEvent.principalIdentifier,
+    ]) {
+      expect(text).not.toContain(value);
+    }
   });
 
   it("logs presence_stale, not presence_cleared, when the generation no longer matches", async () => {

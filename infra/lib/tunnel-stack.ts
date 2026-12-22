@@ -17,7 +17,6 @@ import * as iam from "aws-cdk-lib/aws-iam";
 import * as iot from "aws-cdk-lib/aws-iot";
 import * as lambda from "aws-cdk-lib/aws-lambda";
 import { NodejsFunction } from "aws-cdk-lib/aws-lambda-nodejs";
-import * as logs from "aws-cdk-lib/aws-logs";
 import * as route53 from "aws-cdk-lib/aws-route53";
 import * as targets from "aws-cdk-lib/aws-route53-targets";
 import * as s3 from "aws-cdk-lib/aws-s3";
@@ -40,7 +39,9 @@ import {
   SCHEMA_VERSION,
   tunnelDomain,
 } from "./constants.ts";
+import { Guardrails } from "./guardrails.ts";
 import { CLI_IOT_POLICY_NAME, Identity } from "./identity.ts";
+import { createLogGroup } from "./log-group.ts";
 
 const REPO_LOCKFILE = fileURLToPath(new URL("../../package-lock.json", import.meta.url));
 const PAGES_DIR = fileURLToPath(new URL("../../pages", import.meta.url));
@@ -59,6 +60,9 @@ export interface TunnelStackProps extends StackProps {
 }
 
 export class TunnelStack extends Stack {
+  /** The logs stack in us-east-1 delivers each distribution's access log. */
+  readonly distributions: { tunnel: cloudfront.Distribution; auth: cloudfront.Distribution };
+
   constructor(scope: Construct, id: string, props: TunnelStackProps) {
     super(scope, id, props);
     const { config } = props;
@@ -78,16 +82,16 @@ export class TunnelStack extends Stack {
       table,
       signingKeys,
     });
-    this.createLifecycle(table);
+    const lifecycle = this.createLifecycle(table);
 
-    const bridgeUrl = this.createBridge({
+    const bridge = this.createBridge({
       config,
       table,
       pagesBucket,
       ingressSecret,
       iotEndpoint,
     });
-    const authUrl = this.createAuth({
+    const auth = this.createAuth({
       config,
       table,
       ingressSecret,
@@ -100,11 +104,11 @@ export class TunnelStack extends Stack {
     const ingressHeaders = {
       [INGRESS_HEADER]: ingressHeaderValue(ingressSecret, config.ingressSecretVersion),
     };
-    const bridgeOrigin = new origins.FunctionUrlOrigin(bridgeUrl, {
+    const bridgeOrigin = new origins.FunctionUrlOrigin(bridge.url, {
       readTimeout: BRIDGE_ORIGIN_TIMEOUT,
       customHeaders: ingressHeaders,
     });
-    const authOrigin = new origins.FunctionUrlOrigin(authUrl, { customHeaders: ingressHeaders });
+    const authOrigin = new origins.FunctionUrlOrigin(auth.url, { customHeaders: ingressHeaders });
     const pagesOrigin = origins.S3BucketOrigin.withOriginAccessControl(pagesBucket);
 
     const securityHeaders = new cloudfront.ResponseHeadersPolicy(this, "SecurityHeaders", {
@@ -187,12 +191,21 @@ export class TunnelStack extends Stack {
       },
     });
 
+    new Guardrails(this, "Guardrails", {
+      config,
+      bridge: bridge.function,
+      auth: auth.function,
+      lifecycle,
+    });
+    this.distributions = { tunnel: tunnelDistribution, auth: authDistribution };
+
     this.createAliasRecords(props.zone, domain, tunnelDistribution, authDistribution);
     this.deployPages(pagesBucket);
 
     new CfnOutput(this, "TunnelDomain", { value: domain });
     new CfnOutput(this, "HomeRegion", { value: this.region });
     new CfnOutput(this, "IotDataEndpoint", { value: iotEndpoint });
+    new CfnOutput(this, "BridgeFunctionName", { value: bridge.function.functionName });
     new CfnOutput(this, "RegistryTableName", { value: table.tableName });
     new CfnOutput(this, "SchemaVersion", { value: SCHEMA_VERSION });
     new CfnOutput(this, "SigningKeyStoreArn", { value: signingKeys.store.keyValueStoreArn });
@@ -246,6 +259,7 @@ export class TunnelStack extends Stack {
         resources: cr.AwsCustomResourcePolicy.ANY_RESOURCE,
       }),
       installLatestAwsSdk: false,
+      logGroup: createLogGroup(this, "IotDataEndpointLookupLogs"),
     });
     return lookup.getResponseField("endpointAddress");
   }
@@ -282,17 +296,14 @@ export class TunnelStack extends Stack {
    * displaced CLI changes nothing. Failed or lost events are not retried by a queue: the lease expiry
    * clears the same state within 90 s.
    */
-  private createLifecycle(table: dynamodb.Table): void {
+  private createLifecycle(table: dynamodb.Table): lambda.Function {
     const cleanup = new NodejsFunction(this, "Lifecycle", {
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       memorySize: 128,
       timeout: Duration.seconds(10),
       reservedConcurrentExecutions: LIFECYCLE_RESERVED_CONCURRENCY,
-      logGroup: new logs.LogGroup(this, "LifecycleLogs", {
-        retention: logs.RetentionDays.TWO_WEEKS,
-        removalPolicy: RemovalPolicy.DESTROY,
-      }),
+      logGroup: createLogGroup(this, "LifecycleLogs"),
       environment: { TABLE_NAME: table.tableName },
       entry: LIFECYCLE_ENTRY,
       handler: "handler",
@@ -314,6 +325,7 @@ export class TunnelStack extends Stack {
       sourceArn: rule.attrArn,
       sourceAccount: this.account,
     });
+    return cleanup;
   }
 
   private createBridge(deps: {
@@ -322,17 +334,14 @@ export class TunnelStack extends Stack {
     pagesBucket: s3.Bucket;
     ingressSecret: secretsmanager.Secret;
     iotEndpoint: string;
-  }): lambda.FunctionUrl {
+  }): { function: lambda.Function; url: lambda.FunctionUrl } {
     const common = {
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       memorySize: 256,
       timeout: Duration.seconds(900),
       reservedConcurrentExecutions: deps.config.bridgeReservedConcurrency,
-      logGroup: new logs.LogGroup(this, "BridgeLogs", {
-        retention: logs.RetentionDays.TWO_WEEKS,
-        removalPolicy: RemovalPolicy.DESTROY,
-      }),
+      logGroup: createLogGroup(this, "BridgeLogs"),
       environment: {
         TABLE_NAME: deps.table.tableName,
         PAGES_BUCKET: deps.pagesBucket.bucketName,
@@ -403,10 +412,11 @@ export class TunnelStack extends Stack {
     );
 
     // Auth NONE is deliberate: OAC cannot sign request bodies. The secret origin header is the only gate.
-    return bridge.addFunctionUrl({
+    const url = bridge.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
       invokeMode: lambda.InvokeMode.RESPONSE_STREAM,
     });
+    return { function: bridge, url };
   }
 
   private createAuth(deps: {
@@ -416,16 +426,13 @@ export class TunnelStack extends Stack {
     signingKeys: SigningKeyStore;
     domain: string;
     identity: Identity;
-  }): lambda.FunctionUrl {
+  }): { function: lambda.Function; url: lambda.FunctionUrl } {
     const common = {
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       memorySize: 256,
       timeout: Duration.seconds(10),
-      logGroup: new logs.LogGroup(this, "AuthLogs", {
-        retention: logs.RetentionDays.TWO_WEEKS,
-        removalPolicy: RemovalPolicy.DESTROY,
-      }),
+      logGroup: createLogGroup(this, "AuthLogs"),
       environment: {
         PARENT_DOMAIN: deps.config.parentDomain,
         LOGIN_HOST: `auth.${deps.domain}`,
@@ -458,7 +465,8 @@ export class TunnelStack extends Stack {
     deps.signingKeys.grantRead(auth);
 
     // Auth NONE for the same reason as the bridge: the secret origin header is the gate.
-    return auth.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
+    const url = auth.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
+    return { function: auth, url };
   }
 
   private createAliasRecords(
@@ -483,6 +491,7 @@ export class TunnelStack extends Stack {
     new s3deploy.BucketDeployment(this, "PagesDeployment", {
       destinationBucket: bucket,
       sources: [s3deploy.Source.asset(PAGES_DIR)],
+      logGroup: createLogGroup(this, "PagesDeploymentLogs"),
     });
   }
 }
