@@ -29,8 +29,9 @@ const SHARED_QUEUE_FRAMES: usize = 64;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
 const TOMBSTONE_LIMIT: usize = 4096;
 const CLOSING_LIMIT: usize = 1024;
-/// Request content that arrived before its `REQ_HEAD` is held for the gap timeout, then dropped.
+/// Matches the stream's inbound channel, which is where replayed frames go.
 const EARLY_FRAMES_PER_STREAM: usize = STREAM_QUEUE_FRAMES;
+/// Bounds memory held for streams that never get a head: at most 32 frames of up to 100 KB.
 const EARLY_FRAMES_TOTAL: usize = 32;
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 const REFRESH_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
@@ -115,9 +116,84 @@ struct LiveStream {
 
 /// `DATA` and `END` that the broker delivered ahead of their stream's `REQ_HEAD`. IoT Core does not
 /// promise ordering across publishes, and the stream task's sequencing only exists once the head is in.
+/// Frames older than the gap timeout are discarded, as a missing seq would be. A `CANCEL` or `ERROR`
+/// that overtakes the head is not held: the stream then ends through its own timeouts.
+struct EarlyBuffer {
+    ttl: Duration,
+    streams: HashMap<StreamId, EarlyFrames>,
+}
+
 struct EarlyFrames {
     since: Instant,
     frames: Vec<Frame>,
+}
+
+impl EarlyBuffer {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            streams: HashMap::new(),
+        }
+    }
+
+    fn held(&self) -> usize {
+        self.streams.values().map(|early| early.frames.len()).sum()
+    }
+
+    /// Returns false when the frame was not kept. A full buffer makes room by evicting the stream that
+    /// has waited longest, so junk cannot starve a live request.
+    fn hold(&mut self, frame: Frame, now: Instant) -> bool {
+        if let Some(early) = self.streams.get(&frame.stream_id) {
+            let duplicate = early.frames.iter().any(|held| held.seq == frame.seq);
+            if duplicate || early.frames.len() >= EARLY_FRAMES_PER_STREAM {
+                return false;
+            }
+        }
+        while self.held() >= EARLY_FRAMES_TOTAL {
+            let oldest = self
+                .streams
+                .iter()
+                .filter(|(stream, _)| **stream != frame.stream_id)
+                .min_by_key(|(_, early)| early.since)
+                .map(|(stream, _)| *stream);
+            match oldest {
+                Some(stream) => self.streams.remove(&stream),
+                None => return false,
+            };
+        }
+        self.streams
+            .entry(frame.stream_id)
+            .or_insert_with(|| EarlyFrames {
+                since: now,
+                frames: Vec::new(),
+            })
+            .frames
+            .push(frame);
+        true
+    }
+
+    /// The fresh frames held for `stream`, in seq order.
+    fn take(&mut self, stream: &StreamId, now: Instant) -> Vec<Frame> {
+        let Some(early) = self.streams.remove(stream) else {
+            return Vec::new();
+        };
+        if now.duration_since(early.since) >= self.ttl {
+            return Vec::new();
+        }
+        let mut frames = early.frames;
+        frames.sort_by_key(|frame| frame.seq);
+        frames
+    }
+
+    fn forget(&mut self, stream: &StreamId) {
+        self.streams.remove(stream);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.streams
+            .retain(|_, early| now.duration_since(early.since) < ttl);
+    }
 }
 
 struct Closing {
@@ -135,7 +211,7 @@ pub struct Connection<T: Transport> {
     started: Instant,
     streams: HashMap<StreamId, LiveStream>,
     closing: HashMap<StreamId, Closing>,
-    early: HashMap<StreamId, EarlyFrames>,
+    early: EarlyBuffer,
     tombstones: Tombstones,
     tasks: JoinSet<()>,
     task_streams: HashMap<tokio::task::Id, StreamId>,
@@ -161,7 +237,7 @@ impl<T: Transport> Connection<T> {
             started: Instant::now(),
             streams: HashMap::new(),
             closing: HashMap::new(),
-            early: HashMap::new(),
+            early: EarlyBuffer::new(timing.wall(GAP_TIMEOUT)),
             tombstones: Tombstones::default(),
             tasks: JoinSet::new(),
             task_streams: HashMap::new(),
@@ -334,27 +410,14 @@ impl<T: Transport> Connection<T> {
     }
 
     fn hold_early(&mut self, frame: Frame) {
-        let held: usize = self.early.values().map(|early| early.frames.len()).sum();
-        let entry = self
-            .early
-            .entry(frame.stream_id)
-            .or_insert_with(|| EarlyFrames {
-                since: Instant::now(),
-                frames: Vec::new(),
-            });
-        if held >= EARLY_FRAMES_TOTAL || entry.frames.len() >= EARLY_FRAMES_PER_STREAM {
-            debug!(stream = ?frame.stream_id, "dropped early frame: buffer full");
-            return;
+        let stream = frame.stream_id;
+        if !self.early.hold(frame, Instant::now()) {
+            debug!(stream = ?stream, "dropped early frame");
         }
-        entry.frames.push(frame);
     }
 
     fn replay_early(&mut self, stream: StreamId) {
-        let Some(mut early) = self.early.remove(&stream) else {
-            return;
-        };
-        early.frames.sort_by_key(|frame| frame.seq);
-        for frame in early.frames {
+        for frame in self.early.take(&stream, Instant::now()) {
             if !self.streams.contains_key(&stream) {
                 return;
             }
@@ -527,6 +590,7 @@ impl<T: Transport> Connection<T> {
 
     /// Answers a request that never got a task: `ERROR`, then forget the stream.
     fn reject(&mut self, stream: StreamId, code: ErrorCode, message: &str) {
+        self.early.forget(&stream);
         self.scheduler.open_stream(stream);
         self.send_error(stream, code, message);
         self.tombstones.insert(stream, Instant::now());
@@ -657,9 +721,7 @@ impl<T: Transport> Connection<T> {
     fn housekeeping(&mut self) {
         let now = Instant::now();
         self.tombstones.expire(now);
-        let gap_timeout = self.timing.wall(GAP_TIMEOUT);
-        self.early
-            .retain(|_, early| now.duration_since(early.since) < gap_timeout);
+        self.early.expire(now);
         let stale: Vec<StreamId> = self
             .closing
             .iter()
@@ -774,6 +836,132 @@ mod tests {
             .iter()
             .any(|frame| frame.stream_id == healthy && frame.kind == FrameType::ResHead));
         assert!(connection.tombstones.contains(&broken));
+    }
+
+    fn early_frame(stream: StreamId, kind: FrameType, seq: u32) -> Frame {
+        Frame {
+            kind,
+            direction: tunnel_proto::frame::Direction::BridgeToCli,
+            stream_id: stream,
+            seq,
+            payload: Vec::new(),
+        }
+    }
+
+    fn buffer() -> EarlyBuffer {
+        EarlyBuffer::new(GAP_TIMEOUT)
+    }
+
+    #[tokio::test]
+    async fn a_full_early_buffer_never_grows_and_makes_room_for_the_newest_stream() {
+        let mut early = buffer();
+        let start = Instant::now();
+        for n in 0..EARLY_FRAMES_TOTAL as u64 {
+            assert!(early.hold(early_frame(stream_number(n), FrameType::End, 1), start));
+        }
+        let entries = early.streams.len();
+
+        let newest = stream_number(1000);
+        assert!(early.hold(early_frame(newest, FrameType::End, 1), Instant::now()));
+
+        assert_eq!(early.held(), EARLY_FRAMES_TOTAL);
+        assert_eq!(early.streams.len(), entries);
+        assert!(early.streams.contains_key(&newest));
+    }
+
+    #[tokio::test]
+    async fn one_stream_cannot_fill_the_whole_buffer_with_its_own_frames() {
+        let mut early = buffer();
+        let stream = stream_number(1);
+        for seq in 1..=EARLY_FRAMES_PER_STREAM as u32 {
+            assert!(early.hold(early_frame(stream, FrameType::Data, seq), Instant::now()));
+        }
+        assert!(!early.hold(early_frame(stream, FrameType::End, 99), Instant::now()));
+        assert_eq!(early.held(), EARLY_FRAMES_PER_STREAM);
+    }
+
+    #[tokio::test]
+    async fn a_redelivered_early_frame_takes_no_slot() {
+        let mut early = buffer();
+        let stream = stream_number(1);
+        assert!(early.hold(early_frame(stream, FrameType::Data, 1), Instant::now()));
+        assert!(!early.hold(early_frame(stream, FrameType::Data, 1), Instant::now()));
+        assert_eq!(early.held(), 1);
+    }
+
+    #[tokio::test]
+    async fn early_frames_come_back_in_seq_order() {
+        let mut early = buffer();
+        let stream = stream_number(1);
+        early.hold(early_frame(stream, FrameType::End, 2), Instant::now());
+        early.hold(early_frame(stream, FrameType::Data, 1), Instant::now());
+
+        let seqs: Vec<u32> = early
+            .take(&stream, Instant::now())
+            .iter()
+            .map(|frame| frame.seq)
+            .collect();
+        assert_eq!(seqs, [1, 2]);
+        assert_eq!(early.held(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_frames_older_than_the_gap_timeout_are_not_replayed() {
+        let mut early = buffer();
+        let stream = stream_number(1);
+        early.hold(early_frame(stream, FrameType::End, 1), Instant::now());
+
+        tokio::time::advance(GAP_TIMEOUT + Duration::from_millis(1)).await;
+
+        assert!(early.take(&stream, Instant::now()).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_drops_stale_entries_and_keeps_fresh_ones() {
+        let mut early = buffer();
+        early.hold(
+            early_frame(stream_number(1), FrameType::End, 1),
+            Instant::now(),
+        );
+        tokio::time::advance(GAP_TIMEOUT).await;
+        early.hold(
+            early_frame(stream_number(2), FrameType::End, 1),
+            Instant::now(),
+        );
+
+        early.expire(Instant::now());
+
+        assert!(!early.streams.contains_key(&stream_number(1)));
+        assert!(early.streams.contains_key(&stream_number(2)));
+    }
+
+    #[tokio::test]
+    async fn a_tombstoned_streams_frame_is_not_held() {
+        let (mut connection, _transport) = silent_connection();
+        let ended = stream_number(1);
+        connection.tombstones.insert(ended, Instant::now());
+
+        let late_end = early_frame(ended, FrameType::End, 1).encode().unwrap();
+        connection.on_payload(&late_end);
+
+        assert_eq!(connection.early.held(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_head_clears_what_was_held_for_it() {
+        let (mut connection, _transport) = silent_connection();
+        let stream = stream_number(1);
+        connection
+            .early
+            .hold(early_frame(stream, FrameType::End, 1), Instant::now());
+
+        let garbage_head = Frame {
+            payload: vec![0xff, 0x00, 0x13],
+            ..early_frame(stream, FrameType::ReqHead, 0)
+        };
+        connection.on_payload(&garbage_head.encode().unwrap());
+
+        assert_eq!(connection.early.held(), 0);
     }
 
     #[tokio::test]
