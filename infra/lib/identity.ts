@@ -9,6 +9,7 @@ import { Construct } from "constructs";
 import { BRIDGE_CLIENT_PREFIX } from "./constants.ts";
 import { SigningKeyStore } from "./edge-signing-keys.ts";
 import { PRE_TOKEN_GENERATION_SOURCE } from "./identity-trigger.ts";
+import { createLogGroup } from "./log-group.ts";
 
 /** The Owner creates this secret once, as JSON `{"clientId": "...", "clientSecret": "..."}`. */
 export const GOOGLE_OAUTH_SECRET_NAME = "tunnel/google-oauth";
@@ -187,6 +188,7 @@ export class Identity extends Construct {
       handler: "index.handler",
       code: lambda.Code.fromInline(PRE_TOKEN_GENERATION_SOURCE),
       timeout: Duration.seconds(5),
+      logGroup: createLogGroup(this, "PreTokenGenerationLogs"),
       environment: { OWNER_EMAIL: ownerEmail, CLI_CLIENT_PARAMETER },
     });
     // A literal ARN: referencing the parameter resource would make the

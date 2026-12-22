@@ -6,6 +6,7 @@ import { NodejsFunction } from "aws-cdk-lib/aws-lambda-nodejs";
 import * as cr from "aws-cdk-lib/custom-resources";
 import { Construct } from "constructs";
 import { SEED_ENTRY } from "./constants.ts";
+import { createLogGroup } from "./log-group.ts";
 
 const KVS_ACTIONS_FOR_SEEDING = [
   "cloudfront-keyvaluestore:DescribeKeyValueStore",
@@ -41,6 +42,7 @@ export class SigningKeyStore extends Construct {
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: Duration.minutes(1),
+      logGroup: createLogGroup(this, "SeedFunctionLogs"),
       bundling: BUNDLED_AWS_SDK,
     });
     seeder.addToRolePolicy(
@@ -50,7 +52,10 @@ export class SigningKeyStore extends Construct {
       }),
     );
 
-    const provider = new cr.Provider(this, "SeedProvider", { onEventHandler: seeder });
+    const provider = new cr.Provider(this, "SeedProvider", {
+      onEventHandler: seeder,
+      logGroup: createLogGroup(this, "SeedProviderLogs"),
+    });
     new CustomResource(this, "Seed", {
       serviceToken: provider.serviceToken,
       properties: { KvsArn: this.store.keyValueStoreArn },

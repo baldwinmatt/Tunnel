@@ -2,6 +2,7 @@ import { fileURLToPath } from "node:url";
 
 export const EDGE_STACK_NAME = "TunnelEdgeCert";
 export const TUNNEL_STACK_NAME = "Tunnel";
+export const LOGS_STACK_NAME = "TunnelEdgeLogs";
 
 /** CloudFront only accepts certificates from this region. */
 export const EDGE_REGION = "us-east-1";
