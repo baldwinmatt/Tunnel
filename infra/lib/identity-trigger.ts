@@ -25,8 +25,12 @@ exports.handler = async (event) => {
   if (event.callerContext.clientId !== (await loadCliClientId())) return event;
   const attributes = event.request.userAttributes;
   const verified = attributes.email_verified === true || attributes.email_verified === "true";
-  const email = String(attributes.email ?? "").toLowerCase();
-  if (verified && email === process.env.OWNER_EMAIL) return event;
+  const email = String(attributes.email ?? "");
+  // Printable ASCII only, checked before lowercasing: characters such as the
+  // Kelvin sign lowercase to ASCII letters and would pass for the Owner.
+  if (verified && /^[\\x21-\\x7e]+$/.test(email) && email.toLowerCase() === process.env.OWNER_EMAIL) {
+    return event;
+  }
   throw new Error("not allowed");
 };
 `;

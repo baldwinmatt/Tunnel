@@ -210,9 +210,22 @@ describe("Owner role policy", () => {
     expect(resourceText(denies[0])).toContain("client/br_*");
   });
 
-  it("may attach only the CLI IoT policy, which the stack names to match", () => {
-    const [attach] = byAction("iot:AttachPolicy");
-    expect(resourceText(attach)).toContain(`policy/${CLI_IOT_POLICY_NAME}`);
+  it("may attach policies (resource `*`, the one such action) but never list or detach", () => {
+    expect(byAction("iot:AttachPolicy")).toHaveLength(1);
+    expect(byAction("iot:AttachPolicy")[0]?.Resource).toBe("*");
+    const iotActions = ownerStatements()
+      .flatMap(actionsOf)
+      .filter((a) => a.startsWith("iot:"));
+    expect(iotActions).not.toContain("iot:DetachPolicy");
+    expect(iotActions.filter((a) => /Policy/.test(a))).toEqual(["iot:AttachPolicy"]);
+  });
+
+  it("names the CLI IoT policy as the Rust CLI does", () => {
+    const rust = readFileSync(
+      new URL("../../crates/tunnel-cli/src/credentials.rs", import.meta.url),
+      "utf8",
+    );
+    expect(rust).toContain(`pub const IOT_POLICY_NAME: &str = "${CLI_IOT_POLICY_NAME}";`);
     tunnel.hasResourceProperties("AWS::IoT::Policy", { PolicyName: CLI_IOT_POLICY_NAME });
   });
 
@@ -231,7 +244,9 @@ describe("Owner role policy", () => {
     const [dynamo] = byAction("dynamodb:GetItem");
     expect(resourceText(dynamo)).toContain("Registry");
     expect(resourceText(dynamo)).not.toContain('"*"');
-    for (const statement of ownerStatements()) {
+    for (const statement of ownerStatements().filter(
+      (s) => !actionsOf(s).includes("iot:AttachPolicy"),
+    )) {
       expect(statement.Resource).not.toBe("*");
       expect(resourceText(statement)).not.toMatch(/arn:[^"]*:\*"/);
     }

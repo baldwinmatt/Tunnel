@@ -195,12 +195,9 @@ impl<K: TokenStore, F: TokenStore> TokenStore for FallbackStore<K, F> {
 
     fn save(&self, token: &Secret) -> Result<(), StoreError> {
         match self.keychain.save(token) {
-            Ok(()) => {
-                if let Err(error) = self.file.forget() {
-                    warn!(%error, "could not remove the old credentials file");
-                }
-                Ok(())
-            }
+            // A stale file would win on the next load, so a failure to remove
+            // it must not pass silently.
+            Ok(()) => self.file.forget(),
             Err(StoreError::Unavailable(reason)) => {
                 warn!(%reason, "keychain unavailable; keeping the login in a private file instead");
                 self.file.save(token)?;
@@ -304,6 +301,27 @@ mod tests {
         store.save(&secret("R2")).unwrap();
         assert_eq!(store.file.stored(), None);
         assert_eq!(store.load().unwrap().unwrap().expose(), "R2");
+    }
+
+    #[test]
+    fn a_stale_file_that_cannot_be_removed_is_an_error_after_a_keychain_save() {
+        struct StuckFile;
+        impl TokenStore for StuckFile {
+            fn load(&self) -> Result<Option<Secret>, StoreError> {
+                Ok(None)
+            }
+            fn save(&self, _: &Secret) -> Result<(), StoreError> {
+                Ok(())
+            }
+            fn forget(&self) -> Result<(), StoreError> {
+                Err(StoreError::Failed("permission denied".into()))
+            }
+        }
+        let store = FallbackStore::new(FakeStore::default(), StuckFile);
+        assert!(matches!(
+            store.save(&secret("R1")),
+            Err(StoreError::Failed(_))
+        ));
     }
 
     #[test]

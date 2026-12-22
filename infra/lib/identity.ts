@@ -230,10 +230,15 @@ export class Identity extends Construct {
         resources: [iotArn(`client/${BRIDGE_CLIENT_PREFIX}*`)],
       }),
     );
+    // `*` because AWS documents the target of AttachPolicy for a Cognito
+    // identity as a non-ARN id and its Cognito examples use `*`; a policy-scoped
+    // ARN is expected to be denied. Unverified until the deployed check. The CLI
+    // always attaches CLI_IOT_POLICY_NAME, and the role can neither list nor
+    // detach policies.
     role.addToPolicy(
       new iam.PolicyStatement({
         actions: ["iot:AttachPolicy"],
-        resources: [iotArn(`policy/${CLI_IOT_POLICY_NAME}`)],
+        resources: ["*"],
       }),
     );
     role.addToPolicy(

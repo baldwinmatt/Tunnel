@@ -329,26 +329,21 @@ where
     E: aws_sdk_cognitoidentity::error::ProvideErrorMetadata,
 {
     use aws_sdk_cognitoidentity::error::ProvideErrorMetadata;
-    classify(
-        error.code(),
-        error
-            .raw_response()
-            .map(|response| response.status().as_u16()),
-    )
+    classify(error.code())
 }
 
-/// A 4xx other than throttling will not fix itself; network faults, 5xx and
-/// throttling are worth retrying.
-fn classify(code: Option<&str>, status: Option<u16>) -> SourceError {
+/// Terminal only for answers that repeating cannot change. Clock skew and
+/// expiry, 408, 429, throttling, 5xx and network faults are retried: the next
+/// attempt starts again from the refresh token.
+fn classify(code: Option<&str>) -> SourceError {
     let described = code.unwrap_or("unknown");
-    match (code, status) {
-        (Some("NotAuthorizedException" | "UnauthorizedException"), _) => {
-            LoginProblem::NotAllowed.into()
-        }
-        (Some(code), _) if code.contains("Throttl") || code == "TooManyRequestsException" => {
-            SourceError::Unavailable(format!("AWS answered {described}"))
-        }
-        (_, Some(400..=499)) => LoginProblem::Misconfigured.into(),
+    match code {
+        Some("NotAuthorizedException" | "UnauthorizedException") => LoginProblem::NotAllowed.into(),
+        Some(
+            "ResourceNotFoundException"
+            | "InvalidParameterException"
+            | "InvalidIdentityPoolConfigurationException",
+        ) => LoginProblem::Misconfigured.into(),
         _ => SourceError::Unavailable(format!("AWS answered {described}")),
     }
 }
@@ -591,13 +586,13 @@ mod tests {
     }
 
     #[test]
-    fn aws_errors_are_sorted_into_not_allowed_misconfigured_and_retryable() {
-        let terminal = |error: SourceError| match error {
+    fn only_answers_that_repeating_cannot_change_are_terminal() {
+        let terminal = |code: &str| match classify(Some(code)) {
             SourceError::Terminal(problem) => Some(problem),
             SourceError::Unavailable(_) => None,
         };
         assert_eq!(
-            terminal(classify(Some("NotAuthorizedException"), Some(400))),
+            terminal("NotAuthorizedException"),
             Some(LoginProblem::NotAllowed)
         );
         for code in [
@@ -605,25 +600,23 @@ mod tests {
             "InvalidIdentityPoolConfigurationException",
             "ResourceNotFoundException",
         ] {
-            assert_eq!(
-                terminal(classify(Some(code), Some(400))),
-                Some(LoginProblem::Misconfigured),
-                "{code}"
-            );
+            assert_eq!(terminal(code), Some(LoginProblem::Misconfigured), "{code}");
         }
-        assert_eq!(
-            terminal(classify(Some("TooManyRequestsException"), Some(429))),
-            None
-        );
-        assert_eq!(
-            terminal(classify(Some("ThrottlingException"), Some(400))),
-            None
-        );
-        assert_eq!(
-            terminal(classify(Some("InternalErrorException"), Some(500))),
-            None
-        );
-        assert_eq!(terminal(classify(None, None)), None);
+        for code in [
+            "InvalidSignatureException",
+            "SignatureDoesNotMatch",
+            "RequestExpired",
+            "ExpiredTokenException",
+            "RequestTimeout",
+            "TooManyRequestsException",
+            "ThrottlingException",
+            "InternalErrorException",
+            "ServiceUnavailableException",
+            "SomethingNew",
+        ] {
+            assert_eq!(terminal(code), None, "{code}");
+        }
+        assert!(matches!(classify(None), SourceError::Unavailable(_)));
     }
 
     #[test]

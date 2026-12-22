@@ -6,7 +6,7 @@ const WEB_CLIENT = "web-client-id";
 
 type Handler = (event: unknown) => Promise<unknown>;
 
-function load(): { handler: Handler; reads: number[] } {
+function load(ownerEmail = "owner@example.test"): { handler: Handler; reads: number[] } {
   const reads: number[] = [];
   class SSMClient {
     async send() {
@@ -18,7 +18,7 @@ function load(): { handler: Handler; reads: number[] } {
   const exports: { handler?: Handler } = {};
   new Function("require", "process", "exports", PRE_TOKEN_GENERATION_SOURCE)(
     () => ({ SSMClient, GetParameterCommand }),
-    { env: { OWNER_EMAIL: "owner@example.test", CLI_CLIENT_PARAMETER: "/tunnel/x" } },
+    { env: { OWNER_EMAIL: ownerEmail, CLI_CLIENT_PARAMETER: "/tunnel/x" } },
     exports,
   );
   return { handler: exports.handler!, reads };
@@ -56,6 +56,23 @@ describe("pre token generation trigger", () => {
     ]) {
       await expect(handler(event(CLI_CLIENT, attributes))).rejects.toThrow("not allowed");
     }
+  });
+
+  it("refuses a lookalike that only lowercases to the Owner's address", async () => {
+    const { handler } = load("kim@example.test");
+    const kelvinSign = "\u212a";
+    expect(`${kelvinSign}im@example.test`.toLowerCase()).toBe("kim@example.test");
+    for (const email of [
+      `${kelvinSign}im@example.test`,
+      "kim@example.test\u0000",
+      " kim@example.test",
+    ]) {
+      await expect(handler(event(CLI_CLIENT, { email, email_verified: "true" }))).rejects.toThrow(
+        "not allowed",
+      );
+    }
+    const owner = event(CLI_CLIENT, { email: "KIM@example.test", email_verified: "true" });
+    expect(await handler(owner)).toBe(owner);
   });
 
   it("does nothing for the web client, whoever signs in", async () => {
