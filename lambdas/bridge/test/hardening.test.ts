@@ -153,7 +153,7 @@ describe("failure while answering", () => {
   it("still writes the log line and returns when the page store fails too", async () => {
     const world = new World();
     const deps = world.deps();
-    deps.registry = { getTunnel: () => Promise.reject(new Error("db")) };
+    deps.registry = { read: () => Promise.reject(new Error("db")) };
     deps.pages = { get: () => Promise.reject(new Error("s3")) };
     const sink = new RecordingSink();
     await handleVisitorRequest(visitorEvent(), sink, deps);

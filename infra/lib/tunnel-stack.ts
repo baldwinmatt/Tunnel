@@ -33,6 +33,8 @@ import {
   BRIDGE_CLIENT_PREFIX,
   BRIDGE_ENTRY,
   INGRESS_HEADER,
+  LIFECYCLE_ENTRY,
+  LIFECYCLE_RESERVED_CONCURRENCY,
   REGISTRY_PARTITION_KEY,
   REGISTRY_TTL_ATTRIBUTE,
   SCHEMA_VERSION,
@@ -72,7 +74,7 @@ export class TunnelStack extends Stack {
       tunnelDomain: domain,
       table,
     });
-    this.createLifecycleRulePlaceholder();
+    this.createLifecycle(table);
 
     const signingKeys = new SigningKeyStore(this, "SigningKeys", {
       depsLockFilePath: REPO_LOCKFILE,
@@ -275,29 +277,42 @@ export class TunnelStack extends Stack {
     });
   }
 
-  /** Disabled until P12 replaces the action with the conditional presence cleanup. */
-  private createLifecycleRulePlaceholder(): void {
-    const sinkTopic = "tunnel-internal/lifecycle";
-    const role = new iam.Role(this, "LifecycleRuleRole", {
-      assumedBy: new iam.ServicePrincipal("iot.amazonaws.com", {
-        conditions: {
-          StringEquals: { "aws:SourceAccount": this.account },
-          ArnLike: { "aws:SourceArn": this.iotArn("rule/*") },
-        },
+  /**
+   * A disconnect clears presence only for the generation in the client id, so a late event from a
+   * displaced CLI changes nothing. Failed or lost events are not retried by a queue: the lease expiry
+   * clears the same state within 90 s.
+   */
+  private createLifecycle(table: dynamodb.Table): void {
+    const cleanup = new NodejsFunction(this, "Lifecycle", {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.ARM_64,
+      memorySize: 128,
+      timeout: Duration.seconds(10),
+      reservedConcurrentExecutions: LIFECYCLE_RESERVED_CONCURRENCY,
+      logGroup: new logs.LogGroup(this, "LifecycleLogs", {
+        retention: logs.RetentionDays.TWO_WEEKS,
+        removalPolicy: RemovalPolicy.DESTROY,
       }),
+      environment: { TABLE_NAME: table.tableName },
+      entry: LIFECYCLE_ENTRY,
+      handler: "handler",
+      depsLockFilePath: REPO_LOCKFILE,
+      bundling: BUNDLED_AWS_SDK,
     });
-    role.addToPolicy(
-      new iam.PolicyStatement({
-        actions: ["iot:Publish"],
-        resources: [this.iotArn(`topic/${sinkTopic}`)],
-      }),
+    cleanup.addToRolePolicy(
+      new iam.PolicyStatement({ actions: ["dynamodb:UpdateItem"], resources: [table.tableArn] }),
     );
-    new iot.CfnTopicRule(this, "LifecycleRule", {
+
+    const rule = new iot.CfnTopicRule(this, "LifecycleRule", {
       topicRulePayload: {
         sql: "SELECT * FROM '$aws/events/presence/disconnected/+'",
-        ruleDisabled: true,
-        actions: [{ republish: { roleArn: role.roleArn, topic: sinkTopic } }],
+        actions: [{ lambda: { functionArn: cleanup.functionArn } }],
       },
+    });
+    cleanup.addPermission("InvokeFromLifecycleRule", {
+      principal: new iam.ServicePrincipal("iot.amazonaws.com"),
+      sourceArn: rule.attrArn,
+      sourceAccount: this.account,
     });
   }
 

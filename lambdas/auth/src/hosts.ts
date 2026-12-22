@@ -3,7 +3,7 @@
 const LABEL_PATTERN = /^[a-z0-9]([a-z0-9-]{1,30})[a-z0-9]$/;
 const MAX_LOCAL_PATH = 2048;
 
-/** Held here until the registry package ships `reserved-names.json`, the one constant meant to be shared. */
+/** Must equal `spec/reserved-names.json`; `test/reserved-names.test.ts` enforces it. */
 export const RESERVED_NAMES: ReadonlySet<string> = new Set([
   "auth",
   "www",

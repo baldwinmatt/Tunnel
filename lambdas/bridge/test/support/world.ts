@@ -239,6 +239,13 @@ export class World {
   bridgeListeners: { topic: string; listener: MessageListener }[] = [];
   readonly transportEvents: string[] = [];
   registryReads: string[] = [];
+  /** The `KILL` item exists. */
+  killed = false;
+  /** Registry reads that fail before reads succeed again. */
+  registryFailures = 0;
+  /** Registry reads that do not answer until `hungReads` are released. */
+  registryHangs = 0;
+  readonly hungReads: (() => void)[] = [];
   connects = 0;
   /** One entry per `connect` call: whether a fresh connection was demanded. */
   readonly connectCalls: boolean[] = [];
@@ -264,6 +271,15 @@ export class World {
     this.broker.setFaultsFor(filter, faults);
   }
 
+  /** The CLI's heartbeat, as the registry would show it: a live lease is renewed, a lapsed one stays lapsed. */
+  private renewLiveLease(name: string): void {
+    const tunnel = this.registry.get(name);
+    const nowSeconds = this.scheduler.now() / 1000;
+    if (tunnel?.leaseExpiresAt !== undefined && tunnel.leaseExpiresAt > nowSeconds) {
+      this.registry.set(name, { ...tunnel, leaseExpiresAt: nowSeconds + 90 });
+    }
+  }
+
   deps(): BridgeDeps {
     const transport = new BrokerTransport(this, this.bridgeConnection);
     return {
@@ -276,9 +292,22 @@ export class World {
         });
       },
       registry: {
-        getTunnel: (name) => {
+        read: (name) => {
           this.registryReads.push(name);
-          return Promise.resolve(this.registry.get(name));
+          this.renewLiveLease(name);
+          if (this.registryHangs > 0) {
+            this.registryHangs -= 1;
+            return new Promise((resolve) =>
+              this.hungReads.push(() =>
+                resolve({ tunnel: this.registry.get(name), killed: this.killed }),
+              ),
+            );
+          }
+          if (this.registryFailures > 0) {
+            this.registryFailures -= 1;
+            return Promise.reject(new Error("registry read failed"));
+          }
+          return Promise.resolve({ tunnel: this.registry.get(name), killed: this.killed });
         },
       },
       pages: createPageStore(() => {

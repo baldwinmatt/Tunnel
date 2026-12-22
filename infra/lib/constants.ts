@@ -25,6 +25,13 @@ export const AUTH_ENTRY = fileURLToPath(
   new URL("../../lambdas/auth/src/handler.ts", import.meta.url),
 );
 
+export const LIFECYCLE_ENTRY = fileURLToPath(
+  new URL("../../lambdas/lifecycle/src/handler.ts", import.meta.url),
+);
+
+/** Disconnects arrive one per CLI; a handful of concurrent clears is far more than a personal tunnel needs. */
+export const LIFECYCLE_RESERVED_CONCURRENCY = 5;
+
 export const SEED_ENTRY = fileURLToPath(
   new URL("../functions/kvs-seed/handler.ts", import.meta.url),
 );

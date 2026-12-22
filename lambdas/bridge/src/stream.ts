@@ -20,6 +20,9 @@ import {
   PACING_BYTES_PER_SEC,
   PING_INTERVAL_MS,
   RECEIVE_BUFFER_FRAMES,
+  RECHECK_INTERVAL_MS,
+  RECHECK_MAX_CONSECUTIVE_FAILURES,
+  RECHECK_READ_TIMEOUT_MS,
   REQUEST_BODY_DEADLINE_MS,
   RESPONSE_HEAD_DEADLINE_MS,
   SEND_WINDOW,
@@ -28,8 +31,17 @@ import {
   SSE_KEEPALIVE_MS,
   SUBSCRIBE_TIMEOUT_MS,
 } from "./limits.ts";
+import { isLive } from "./presence.ts";
 import { RESPONSES, respondWithPage, type PageResponse } from "./pages.ts";
-import type { BridgeTransport, PageStore, ResponseSink, Scheduler, Unsubscribe } from "./ports.ts";
+import type {
+  BridgeTransport,
+  PageStore,
+  Registry,
+  ResponseSink,
+  Scheduler,
+  TunnelItem,
+  Unsubscribe,
+} from "./ports.ts";
 import { declaredLength, toResponseStart } from "./response.ts";
 import { SequenceError, Sequencer } from "./sequencer.ts";
 import { EventBoundary, KEEPALIVE_COMMENT, isKeepaliveEligible } from "./sse.ts";
@@ -39,6 +51,11 @@ export type CloseReason =
   | "offline"
   | "no_identity"
   | "not_on_visitor_list"
+  | "visitor_removed"
+  | "released"
+  | "generation_changed"
+  | "killed"
+  | "recheck_failed"
   | "update_required"
   | "bad_request"
   | "too_large"
@@ -87,6 +104,11 @@ export interface StreamParams {
   sink: ResponseSink;
   pages: PageStore;
   scheduler: Scheduler;
+  registry: Registry;
+  /** Lowercased email the request was authenticated as. */
+  visitor: string;
+  /** The Owner stays authorized whatever the visitor list says. */
+  isOwner: boolean;
 }
 
 interface ContentItem {
@@ -144,6 +166,8 @@ export class BridgeStream {
   private draining = false;
   private framesSinceAck = 0;
   private responseBytes = 0;
+
+  private recheckFailures = 0;
 
   private keepaliveEligible = false;
   private readonly boundary = new EventBoundary();
@@ -234,6 +258,7 @@ export class BridgeStream {
     );
     this.startSilenceTimer();
     this.schedulePing();
+    this.scheduleRecheck(this.remaining(RECHECK_INTERVAL_MS));
     this.pumpRequest();
   }
 
@@ -255,6 +280,56 @@ export class BridgeStream {
       void this.publishControl(FrameType.PING).catch(() => undefined);
       this.schedulePing();
     });
+  }
+
+  /**
+   * The first tick is due 30 s after the request started, so a slow setup cannot stretch the window since
+   * the first read. Each next tick is scheduled before its read starts, so nothing a read does postpones it.
+   */
+  private scheduleRecheck(delayMs: number = RECHECK_INTERVAL_MS): void {
+    this.timers.start("recheck", delayMs, () => {
+      this.scheduleRecheck();
+      void this.recheck();
+    });
+  }
+
+  private async recheck(): Promise<void> {
+    let abandoned = false;
+    // A hung read must not stand in for a verdict; the next tick issues a fresh one.
+    this.timers.start("recheck-read", RECHECK_READ_TIMEOUT_MS, () => {
+      abandoned = true;
+      void this.recordRecheckFailure();
+    });
+    try {
+      const { tunnel, killed } = await this.params.registry.read(this.params.tunnelName);
+      if (abandoned || this.finished) return;
+      this.timers.stop("recheck-read");
+      this.recheckFailures = 0;
+      const reason = this.recheckVerdict(tunnel, killed);
+      if (reason) await this.finish(reason, RESPONSES.offline);
+    } catch {
+      if (abandoned) return;
+      this.timers.stop("recheck-read");
+      await this.recordRecheckFailure();
+    }
+  }
+
+  private recheckVerdict(tunnel: TunnelItem | undefined, killed: boolean): CloseReason | undefined {
+    if (killed) return "killed";
+    if (!tunnel) return "released";
+    if (tunnel.generation !== this.params.generation) return "generation_changed";
+    if (!this.params.isOwner && !tunnel.visitors.has(this.params.visitor)) return "visitor_removed";
+    if (!isLive(tunnel, this.params.scheduler.now())) return "offline";
+    return undefined;
+  }
+
+  /** A failed read says nothing about authorization, so one is not a reason to cut a Visitor off. */
+  private async recordRecheckFailure(): Promise<void> {
+    if (this.finished) return;
+    this.recheckFailures += 1;
+    if (this.recheckFailures >= RECHECK_MAX_CONSECUTIVE_FAILURES) {
+      await this.finish("recheck_failed", RESPONSES.badGateway);
+    }
   }
 
   private onMessage(bytes: Uint8Array): void {

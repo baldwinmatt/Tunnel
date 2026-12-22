@@ -1,4 +1,4 @@
-import { GetItemCommand } from "@aws-sdk/client-dynamodb";
+import { BatchGetItemCommand } from "@aws-sdk/client-dynamodb";
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import { GetSecretValueCommand } from "@aws-sdk/client-secrets-manager";
 import { PassThrough } from "node:stream";
@@ -12,25 +12,30 @@ import { createSecretsLoader } from "../src/secrets-manager.ts";
 import { ManualScheduler } from "./support/scheduler.ts";
 
 describe("DynamoDB registry", () => {
-  it("reads the Tunnel item with a strongly consistent GetItem", async () => {
-    const send = vi.fn().mockResolvedValue({
-      Item: {
-        pk: { S: "TUNNEL#demo" },
-        visitors: { SS: ["a@example.test"] },
-        generation: { S: "g1" },
-        state: { S: "ready" },
-        leaseExpiresAt: { N: "1800000090" },
-        protocolVersion: { N: "1" },
+  const tunnelItem = {
+    pk: { S: "TUNNEL#demo" },
+    visitors: { SS: ["a@example.test"] },
+    generation: { S: "g1" },
+    state: { S: "ready" },
+    leaseExpiresAt: { N: "1800000090" },
+    protocolVersion: { N: "1" },
+  };
+
+  it("reads the Tunnel item and the KILL item with one strongly consistent BatchGetItem of exactly those keys", async () => {
+    const send = vi.fn().mockResolvedValue({ Responses: { "table-x": [tunnelItem] } });
+    const { tunnel, killed } = await createDynamoRegistry({ send }, "table-x").read("demo");
+
+    const command = send.mock.calls[0]![0] as BatchGetItemCommand;
+    expect(command).toBeInstanceOf(BatchGetItemCommand);
+    expect(command.input).toEqual({
+      RequestItems: {
+        "table-x": {
+          Keys: [{ pk: { S: "TUNNEL#demo" } }, { pk: { S: "KILL" } }],
+          ConsistentRead: true,
+        },
       },
     });
-    const tunnel = await createDynamoRegistry({ send }, "table-x").getTunnel("demo");
-
-    const command = send.mock.calls[0]![0] as GetItemCommand;
-    expect(command.input).toEqual({
-      TableName: "table-x",
-      Key: { pk: { S: "TUNNEL#demo" } },
-      ConsistentRead: true,
-    });
+    expect(killed).toBe(false);
     expect(tunnel).toEqual({
       visitors: new Set(["a@example.test"]),
       generation: "g1",
@@ -40,14 +45,42 @@ describe("DynamoDB registry", () => {
     });
   });
 
+  it("reports the kill flag whenever the KILL item is returned, whatever else is", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValue({ Responses: { "table-x": [{ pk: { S: "KILL" } }, tunnelItem] } });
+    const read = await createDynamoRegistry({ send }, "table-x").read("demo");
+    expect(read.killed).toBe(true);
+    expect(read.tunnel?.generation).toBe("g1");
+
+    const alone = vi.fn().mockResolvedValue({ Responses: { "table-x": [{ pk: { S: "KILL" } }] } });
+    expect(await createDynamoRegistry({ send: alone }, "table-x").read("demo")).toEqual({
+      tunnel: undefined,
+      killed: true,
+    });
+  });
+
   it("returns no presence fields for a claimed but idle Tunnel and undefined for an unclaimed name", async () => {
     const idle = createDynamoRegistry(
-      { send: vi.fn().mockResolvedValue({ Item: { pk: { S: "TUNNEL#demo" } } }) },
+      {
+        send: vi.fn().mockResolvedValue({ Responses: { t: [{ pk: { S: "TUNNEL#demo" } }] } }),
+      },
       "t",
     );
-    expect(await idle.getTunnel("demo")).toEqual({ visitors: new Set() });
-    const missing = createDynamoRegistry({ send: vi.fn().mockResolvedValue({}) }, "t");
-    expect(await missing.getTunnel("demo")).toBeUndefined();
+    expect(await idle.read("demo")).toEqual({ tunnel: { visitors: new Set() }, killed: false });
+    const missing = createDynamoRegistry(
+      { send: vi.fn().mockResolvedValue({ Responses: { t: [] } }) },
+      "t",
+    );
+    expect(await missing.read("demo")).toEqual({ tunnel: undefined, killed: false });
+  });
+
+  it("fails rather than report no kill flag when DynamoDB leaves a key unprocessed", async () => {
+    const send = vi.fn().mockResolvedValue({
+      Responses: { t: [tunnelItem] },
+      UnprocessedKeys: { t: { Keys: [{ pk: { S: "KILL" } }] } },
+    });
+    await expect(createDynamoRegistry({ send }, "t").read("demo")).rejects.toThrow();
   });
 });
 

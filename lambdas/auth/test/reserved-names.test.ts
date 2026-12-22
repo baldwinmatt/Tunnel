@@ -3,14 +3,10 @@ import { describe, expect, it } from "vitest";
 import { RESERVED_NAMES } from "../src/hosts.ts";
 
 describe("reserved names", () => {
-  it("match the CLI's list, so the copies cannot drift silently", () => {
-    const source = readFileSync(
-      new URL("../../../crates/tunnel-cli/src/names.rs", import.meta.url),
-      "utf8",
+  it("match spec/reserved-names.json, so the copies cannot drift silently", () => {
+    const shared: string[] = JSON.parse(
+      readFileSync(new URL("../../../spec/reserved-names.json", import.meta.url), "utf8"),
     );
-    const constant = /const RESERVED: \[&str; \d+\] = \[([^\]]*)\]/.exec(source)?.[1];
-    expect(constant).toBeDefined();
-    const cliNames = [...constant!.matchAll(/"([^"]+)"/g)].map((match) => match[1]);
-    expect([...RESERVED_NAMES].sort()).toEqual(cliNames.sort());
+    expect([...RESERVED_NAMES].sort()).toEqual([...shared].sort());
   });
 });

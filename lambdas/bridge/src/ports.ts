@@ -28,9 +28,16 @@ export interface TunnelItem {
   protocolVersion?: number;
 }
 
+export interface RegistryRead {
+  /** `undefined` when the name is not claimed. */
+  tunnel: TunnelItem | undefined;
+  /** The `KILL` item exists. */
+  killed: boolean;
+}
+
 export interface Registry {
-  /** Strongly consistent; `undefined` when the name is not claimed. */
-  getTunnel(name: string): Promise<TunnelItem | undefined>;
+  /** One strongly consistent read of the Tunnel item and the kill flag together. */
+  read(name: string): Promise<RegistryRead>;
 }
 
 export type PageKey = "offline" | "busy" | "timeout" | "update" | "error";

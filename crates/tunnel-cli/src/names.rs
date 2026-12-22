@@ -7,8 +7,8 @@ use thiserror::Error;
 const MIN_LEN: usize = 3;
 const MAX_LEN: usize = 32;
 
-/// Held here until the registry package ships `reserved-names.json`, the one
-/// constant the CLI and CDK are meant to share.
+/// Must equal `spec/reserved-names.json`; the `reserved_names_match_the_shared_list`
+/// test enforces it.
 const RESERVED: [&str; 9] = [
     "auth", "www", "api", "admin", "mail", "static", "tunnel", "login", "logout",
 ];
@@ -93,6 +93,18 @@ mod tests {
         assert_eq!(validate("Abc"), Err(NameError::Malformed));
         assert_eq!(validate("xn--abc"), Err(NameError::Malformed));
         assert_eq!(validate("auth"), Err(NameError::Reserved("auth".into())));
+    }
+
+    #[test]
+    fn reserved_names_match_the_shared_list() {
+        let shared: Vec<String> =
+            serde_json::from_str(include_str!("../../../spec/reserved-names.json"))
+                .expect("spec/reserved-names.json is a JSON array of strings");
+        let mut shared: Vec<&str> = shared.iter().map(String::as_str).collect();
+        let mut local = RESERVED.to_vec();
+        shared.sort_unstable();
+        local.sort_unstable();
+        assert_eq!(local, shared);
     }
 
     #[test]

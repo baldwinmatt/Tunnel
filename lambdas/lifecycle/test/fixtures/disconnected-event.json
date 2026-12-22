@@ -1,0 +1,10 @@
+{
+  "clientId": "demo-0123456789abcdef0123456789abcdef",
+  "timestamp": 1800000000000,
+  "eventType": "disconnected",
+  "sessionIdentifier": "00000000-0000-0000-0000-000000000000",
+  "principalIdentifier": "example-principal",
+  "clientInitiatedDisconnect": false,
+  "disconnectReason": "CONNECTION_LOST",
+  "versionNumber": 0
+}
