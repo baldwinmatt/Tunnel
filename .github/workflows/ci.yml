@@ -103,3 +103,18 @@ jobs:
         run: |
           npm ci
           bash tests/shared-broker/run.sh
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: End-to-end test (real bridge code against the real CLI)
+        run: |
+          npm ci
+          bash tests/e2e/run.sh
