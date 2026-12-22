@@ -261,11 +261,12 @@ pages/     static Visitor pages
 spec/      golden vectors shared by the Rust and TypeScript codecs
 ```
 
-**Two stacks, no stages.**
+**Three stacks, no stages.**
 - `TunnelEdgeCert` (`us-east-1`): hosted zone, delegation record, CAA record, wildcard certificate.
-- `Tunnel` (home region, fixed stack name): both distributions, the CloudFront Functions and KeyValueStore, Lambdas, DynamoDB, Cognito user pool and identity pool, IoT policy, IoT lifecycle-event rule, alias records, pages bucket, logging and alarms.
+- `Tunnel` (home region, fixed stack name): both distributions, the CloudFront Functions and KeyValueStore, Lambdas, DynamoDB, Cognito user pool and identity pool, IoT policy, IoT lifecycle-event rule, alias records, pages bucket, log groups, budget and alarms.
+- `TunnelEdgeLogs` (`us-east-1`): the private access-log bucket and the CloudFront standard logging v2 deliveries for both distributions. It is separate because the deliveries must be in us-east-1 and need the distribution ARNs, so they cannot live in `TunnelEdgeCert` (it would create a cycle) or in `Tunnel` (the home region is a parameter). Deploy order is `TunnelEdgeCert`, `Tunnel`, `TunnelEdgeLogs`; destroy in reverse.
 
-**Data safety.** Table and user pool are `RETAIN`; the table has point-in-time recovery; both stacks have termination protection.
+**Data safety.** Table and user pool are `RETAIN`; the table has point-in-time recovery; all stacks have termination protection.
 
 **Parameters.** A gitignored `deploy.config.json` at the CDK app root holds `parentDomain`, `parentZoneName`, `homeRegion` and `ownerEmail`, plus the budget amount and recipient and the bridge reserved concurrency. A committed `deploy.config.example.json` holds placeholders. The app validates at synth and names any missing key. `-c key=value` overrides one run. `cdk.context.json` and `cdk.out/` are gitignored because `HostedZone.fromLookup` writes the domain and zone id there. The account id comes from the active AWS profile.
 
