@@ -229,6 +229,58 @@ async fn exact_duplicate_content_frames_are_dropped_without_failing_the_stream()
     assert_eq!(seen.body.as_ref(), b"abcdef");
 }
 
+#[tokio::test]
+async fn a_closing_frame_that_overtakes_its_head_still_completes_the_request() {
+    let mut origin = TestOrigin::start(|_| (200, vec![], Bytes::new())).await;
+    let mut rig = Rig::start(origin.port).await;
+    let id = stream(7);
+
+    rig.bridge.send_frame(&tunnel_proto::frame::Frame {
+        kind: FrameType::End,
+        direction: tunnel_proto::frame::Direction::BridgeToCli,
+        stream_id: id,
+        seq: 1,
+        payload: Vec::new(),
+    });
+    rig.bridge.req_head(
+        id,
+        &get("/overtaken", None, &[("host", "demo.t.example.test")]),
+    );
+
+    let seen = tokio::time::timeout(Duration::from_secs(5), origin.requests.recv())
+        .await
+        .expect("the request never reached the Origin")
+        .unwrap();
+    assert_eq!(seen.target, "/overtaken");
+}
+
+#[tokio::test]
+async fn body_frames_that_overtake_their_head_are_replayed_in_order() {
+    let mut origin = TestOrigin::start(|_| (200, vec![], Bytes::new())).await;
+    let mut rig = Rig::start(origin.port).await;
+    let id = stream(8);
+    let mut head = get("/overtaken-body", None, &[("host", "demo.t.example.test")]);
+    head.method = "POST".into();
+
+    rig.bridge.send_frame(&tunnel_proto::frame::Frame {
+        kind: FrameType::End,
+        direction: tunnel_proto::frame::Direction::BridgeToCli,
+        stream_id: id,
+        seq: 3,
+        payload: Vec::new(),
+    });
+    rig.bridge.data_with_seq(id, 2, b"def");
+    rig.bridge.data_with_seq(id, 1, b"abc");
+    rig.bridge.data_with_seq(id, 1, b"abc");
+    rig.bridge.req_head(id, &head);
+
+    let seen = tokio::time::timeout(Duration::from_secs(5), origin.requests.recv())
+        .await
+        .expect("the request never reached the Origin")
+        .unwrap();
+    assert_eq!(seen.body.as_ref(), b"abcdef");
+}
+
 #[tokio::test(start_paused = true)]
 async fn incomplete_request_is_answered_with_error_timeout_after_30_seconds() {
     let mut rig = Rig::start(1).await;
