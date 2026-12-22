@@ -49,6 +49,12 @@ describe("checkAccessLog", () => {
     expect(checkAccessLog(record("/v1.2/items"), fields)).toBeUndefined();
   });
 
+  it("reports a line that is not JSON without echoing it", () => {
+    expect(checkAccessLog("not json at all secret-value", fields)).toBe(
+      "the log object is neither W3C with a #Fields header nor JSON lines",
+    );
+  });
+
   it("refuses an empty object", () => {
     expect(checkAccessLog("", fields)).toMatch(/no records/);
   });

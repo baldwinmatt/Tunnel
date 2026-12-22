@@ -5,17 +5,11 @@ import { fileURLToPath } from "node:url";
 import { runCapacity, writeCapacityReport } from "./capacity.ts";
 import { ALL_CHECKS } from "./checks/index.ts";
 import { MANUAL_CHECKS } from "./checks/manual.ts";
+import { assertSameAccount } from "./lib/account-guard.ts";
 import { UsageError, parseRunArgs } from "./lib/args.ts";
 import { createCtx } from "./lib/ctx.ts";
 import { findPlaceholders, loadDeployEnv, parseEnvFile, type EnvDefaults } from "./lib/envfile.ts";
-import {
-  exitCode,
-  formatLine,
-  renderMatrix,
-  renderSkips,
-  summarize,
-  type CheckResult,
-} from "./lib/matrix.ts";
+import { exitCode, formatLine, renderMatrix, summarize, type CheckResult } from "./lib/matrix.ts";
 import { outputsToEnvLines, parseStackOutputs } from "./lib/outputs.ts";
 import { runPhases } from "./lib/phases.ts";
 import { askResult } from "./lib/prompt.ts";
@@ -48,6 +42,15 @@ function timestamp(): string {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
+/** Everything below needs a Session, so without a source for one nearly every check would skip. */
+function requireSessionSource(env: ReturnType<typeof loadEnv>, needsSession: boolean): void {
+  if (needsSession && !env.ownerSession) {
+    throw new UsageError(
+      "no way to sign in the checks: set SIGNING_KEY_STORE_ARN in env.local and the Owner's email (OWNER_EMAIL or infra/deploy.config.json), or SESSION_COOKIE",
+    );
+  }
+}
+
 function createRunCtx(env: ReturnType<typeof loadEnv>) {
   const ctx = createCtx(env);
   ctx.secrets.push(
@@ -56,6 +59,26 @@ function createRunCtx(env: ReturnType<typeof loadEnv>) {
     ),
   );
   return ctx;
+}
+
+/** On a second signal the first cleanup is still running: killing it could leave the stack changed. */
+function onInterrupt(cleanUp: () => Promise<void>): void {
+  let interrupted = false;
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      if (interrupted) {
+        console.log("Cleaning up what the checks changed; wait for it to finish.");
+        return;
+      }
+      interrupted = true;
+      void cleanUp().finally(() => process.exit(130));
+    });
+  }
+}
+
+async function guardAccount(ctx: ReturnType<typeof createRunCtx>): Promise<void> {
+  const { Account } = (await ctx.awsJson(["sts", "get-caller-identity"])) as { Account: string };
+  assertSameAccount([ctx.env.signingKeyStoreArn, ctx.env.alarmTopicArn], Account);
 }
 
 async function run(argv: string[]): Promise<number> {
@@ -68,7 +91,12 @@ async function run(argv: string[]): Promise<number> {
   }
 
   const env = loadEnv();
+  requireSessionSource(
+    env,
+    scripted.some((check) => check.needs?.includes("ownerSession")),
+  );
   const ctx = createRunCtx(env);
+  await guardAccount(ctx);
   const startedAt = new Date().toISOString();
   const results: CheckResult[] = [];
   const finish = () => {
@@ -76,20 +104,15 @@ async function run(argv: string[]): Promise<number> {
     const file = join(resultsDir, `${timestamp()}.md`);
     writeFileSync(file, renderMatrix(results, { startedAt, tunnelDomain: env.tunnelDomain }));
     const counts = summarize(results);
-    for (const line of renderSkips(results)) console.log(line);
     console.log(
       `\nPASS ${counts.PASS}, FAIL ${counts.FAIL}, SKIP ${counts.SKIP}, MANUAL ${counts.MANUAL}\nResults: ${file}`,
     );
     if (counts.MANUAL > 0) console.log("Manual checks pending: answer them to finish the release.");
   };
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.once(signal, () => {
-      void ctx.dispose().finally(() => {
-        finish();
-        process.exit(130);
-      });
-    });
-  }
+  onInterrupt(async () => {
+    await ctx.dispose();
+    finish();
+  });
 
   const record = (result: CheckResult) => {
     results.push(result);
@@ -121,10 +144,9 @@ async function capacity(): Promise<number> {
     throw new UsageError("capacity needs SIGNING_KEY_STORE_ARN or SESSION_COOKIE in env.local");
   }
   const ctx = createRunCtx(env);
+  await guardAccount(ctx);
   const startedAt = new Date().toISOString();
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.once(signal, () => void ctx.dispose().finally(() => process.exit(130)));
-  }
+  onInterrupt(() => ctx.dispose());
   try {
     const reports = await runCapacity(ctx);
     const { file, text } = writeCapacityReport(reports, startedAt);

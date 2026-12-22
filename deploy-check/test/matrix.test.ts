@@ -33,9 +33,13 @@ const results: CheckResult[] = [
 ];
 
 describe("results", () => {
-  it("exits nonzero only when a scripted check failed", () => {
+  it("exits nonzero when a check failed or was skipped for any reason but --fast", () => {
     expect(exitCode(results)).toBe(1);
-    expect(exitCode(results.filter((r) => r.status !== "FAIL"))).toBe(0);
+    const clean = results.filter((r) => r.status === "PASS" || r.status === "MANUAL");
+    expect(exitCode(clean)).toBe(0);
+    const skipped = results.filter((r) => r.status === "SKIP");
+    expect(exitCode(skipped)).toBe(1);
+    expect(exitCode(skipped.map((r) => ({ ...r, byFast: true })))).toBe(0);
   });
 
   it("counts every status", () => {

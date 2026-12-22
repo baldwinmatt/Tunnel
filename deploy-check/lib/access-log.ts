@@ -33,7 +33,12 @@ export function parseAccessLog(text: string): AccessLog {
  * allow-listed fields, and a URI stem with no query string and no address.
  */
 export function checkAccessLog(text: string, allowedFields: readonly string[]): string | undefined {
-  const log = parseAccessLog(text);
+  let log: AccessLog;
+  try {
+    log = parseAccessLog(text);
+  } catch {
+    return "the log object is neither W3C with a #Fields header nor JSON lines";
+  }
   if (log.rows.length === 0) return "the log object holds no records";
   const unexpected = log.rows.flatMap((row) =>
     Object.keys(row).filter((field) => !allowedFields.includes(field)),

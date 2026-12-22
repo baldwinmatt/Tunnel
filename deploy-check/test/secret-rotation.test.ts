@@ -35,6 +35,7 @@ function fakeStack(
 
   const ctx = {
     env: { bridgeFunctionName: "bridge-fn", bridgeFunctionUrl: "https://bridge.example.test/" },
+    secrets: [] as string[],
     serving: async () => ({}),
     say: (line: string) => said.push(line),
     onDispose: (cleanup: () => Promise<void>) => cleanups.push(cleanup),

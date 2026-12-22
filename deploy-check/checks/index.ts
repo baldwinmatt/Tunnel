@@ -14,7 +14,7 @@ import { streams } from "./streams.ts";
 import type { DeployCheck } from "./support.ts";
 import { takeoverChecks } from "./takeover.ts";
 
-/** In run order: later areas change the Tunnel's claim or the stack, so they come last, and `revoke --all` (in first-deploy) ends the Sessions of everything before it. Manual items are in `manual.ts`. */
+/** In run order: later areas change the stack, and `revoke --all` in first-deploy ends every earlier Session. */
 export const ALL_CHECKS: DeployCheck[] = [
   ...baseline,
   ...ingress,

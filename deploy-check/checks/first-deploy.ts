@@ -6,6 +6,7 @@ import { CLI_IOT_POLICY_NAME } from "../../infra/lib/identity.ts";
 import { checkAccessLog } from "../lib/access-log.ts";
 import type { Ctx } from "../lib/ctx.ts";
 import { matchReply } from "../lib/expect.ts";
+import { redact } from "../lib/redact.ts";
 import { secondsUntilRefused } from "../lib/propagation.ts";
 import { fail, pass } from "../lib/runner.ts";
 import { readLogObject } from "./logs.ts";
@@ -19,7 +20,8 @@ const LOG_DELIVERY_BOUND_MS = 15 * 60_000;
 const REVOKE_HARD_TIMEOUT_MS = 120_000;
 const MIN_ACCOUNT_CONCURRENCY = 150;
 const BUDGET_THRESHOLDS = [50, 100];
-const ROTATE_CONFLICT = /changed/;
+/** `KeysError::Conflict` and `KeyStoreError::Conflict` in `crates/tunnel-cli/src/signing_keys.rs`. */
+const ROTATE_CONFLICT = /the key store changed/;
 
 interface TriggerOutcome {
   accepted: boolean;
@@ -217,17 +219,19 @@ export const firstDeploy: DeployCheck[] = [
   {
     id: "first-deploy.account-concurrency",
     area: "first-deploy",
-    title: "The account has at least 150 Lambda concurrent executions",
+    title:
+      "The account had at least 150 unreserved Lambda executions before the bridge's reservation",
     async run(ctx) {
       const { AccountLimit: limit } = (await ctx.awsJson(["lambda", "get-account-settings"])) as {
         AccountLimit?: { ConcurrentExecutions?: number; UnreservedConcurrentExecutions?: number };
       };
-      const total = limit?.ConcurrentExecutions ?? 0;
-      return total >= MIN_ACCOUNT_CONCURRENCY
-        ? pass(
-            `${total} concurrent executions, ${limit?.UnreservedConcurrentExecutions} unreserved`,
-          )
-        : fail(`${total} concurrent executions, below ${MIN_ACCOUNT_CONCURRENCY}`);
+      const unreserved = limit?.UnreservedConcurrentExecutions ?? 0;
+      const beforeReserving = unreserved + ctx.env.bridgeReservedConcurrency;
+      return beforeReserving >= MIN_ACCOUNT_CONCURRENCY
+        ? pass(`${unreserved} unreserved now, ${beforeReserving} before the bridge's reservation`)
+        : fail(
+            `${unreserved} unreserved plus the bridge's ${ctx.env.bridgeReservedConcurrency} is below ${MIN_ACCOUNT_CONCURRENCY}`,
+          );
     },
   },
   {
@@ -337,15 +341,22 @@ export const firstDeploy: DeployCheck[] = [
       const elapsed = Date.now() - started;
       const succeeded = runs.filter((run) => run.code === 0).length;
       const unexplained = runs.filter((run) => run.code !== 0 && !ROTATE_CONFLICT.test(run.stderr));
-      const status = await ctx.http("/echo");
+      // The edge learns the new keys eventually, so a Session signed with them is refused until then.
+      const answered = await poll(
+        async () => ((await ctx.http("/echo")).status === 200 ? true : undefined),
+        PROPAGATION_BOUND_MS,
+        PROPAGATION_PROBE_MS,
+      );
       return allOf(
         [
           elapsed >= REVOKE_HARD_TIMEOUT_MS ? "a run hit the hard timeout" : undefined,
           succeeded === 0 ? "neither run succeeded" : undefined,
           unexplained.length > 0
-            ? `a run failed without reporting a conflict: ${unexplained[0]!.stderr.trim().slice(0, 120)}`
+            ? `a run failed without reporting a conflict: ${redact(unexplained[0]!.stderr, ctx.secrets).trim().slice(0, 120)}`
             : undefined,
-          matchReply(status, { status: 200 })?.replace(/^/, "after the rotations: "),
+          answered
+            ? undefined
+            : `after the rotations no request succeeded within ${PROPAGATION_BOUND_MS / 1000} s`,
         ],
         `${succeeded} of 2 succeeded, a failure was a reported conflict, in ${Math.round(elapsed / 1000)} s; the Tunnel still answers`,
       );

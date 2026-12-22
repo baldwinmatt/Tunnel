@@ -94,9 +94,14 @@ export function loadDeployEnv(raw: Record<string, string>, defaults: EnvDefaults
   const canMint = signingKeyStoreArn !== undefined && ownerEmail !== undefined;
   const sessionCookie = optional(raw, "SESSION_COOKIE");
   const visitorSessionCookie = optional(raw, "VISITOR_SESSION_COOKIE");
+  const namedVisitor = optional(raw, "VISITOR_EMAIL");
+  if (namedVisitor !== undefined && !namedVisitor.endsWith("@example.test")) {
+    throw new Error(
+      "VISITOR_EMAIL must be an @example.test address: the checks remove it from the Allow-list when they finish",
+    );
+  }
   const visitorEmail =
-    optional(raw, "VISITOR_EMAIL") ??
-    (canMint ? `visitor-${defaults.runId}@example.test` : undefined);
+    namedVisitor ?? (canMint ? `visitor-${defaults.runId}@example.test` : undefined);
 
   return {
     tunnelDomain,

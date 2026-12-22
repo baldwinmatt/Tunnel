@@ -1,5 +1,5 @@
 import type { Area } from "./args.ts";
-import type { CheckResult } from "./matrix.ts";
+import { incompleteSkips, renderSkips, type CheckResult } from "./matrix.ts";
 import { runChecks, type Check, type RunOptions } from "./runner.ts";
 
 export type Answer = "yes" | "no" | "skip";
@@ -33,12 +33,17 @@ const answerResult = {
 
 /**
  * Scripted checks first, unattended. Any FAIL ends the run before a human is asked for anything;
- * a SKIP does not, since it only means a documented prerequisite is missing.
+ * so does a SKIP other than `--fast`, which means a prerequisite is missing and coverage is short.
  */
 export async function runPhases<Ctx, Env>(options: PhaseOptions<Ctx, Env>): Promise<CheckResult[]> {
   const results = await runChecks(options.scripted, options.run);
+  for (const line of renderSkips(results)) options.say(line);
   if (results.some((result) => result.status === "FAIL")) {
     options.say("\nScripted checks failed: the manual checks were not started.");
+    return results;
+  }
+  if (incompleteSkips(results).length > 0) {
+    options.say("\nThe scripted checks are incomplete: the manual checks were not started.");
     return results;
   }
   if (options.manual.length === 0) return results;

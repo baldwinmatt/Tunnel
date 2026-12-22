@@ -1,4 +1,5 @@
-import { matchReply } from "../lib/expect.ts";
+import { headerValues, matchReply, type Reply } from "../lib/expect.ts";
+import { redact } from "../lib/redact.ts";
 import type { LiveResponse } from "../lib/http.ts";
 import { fail } from "../lib/runner.ts";
 import {
@@ -13,8 +14,13 @@ const HOLD_MS = 12_000;
 const THROTTLED_TO = 1;
 const THROTTLE_TAKES_EFFECT_MS = 90_000;
 
-/** Lambda answers a throttled Function URL call with 429; CloudFront may surface its own 5xx for the origin. */
-const isNativeThrottle = (status: number) => [429, 502, 503, 504].includes(status);
+const SERVICE_RETURNS_WITHIN_MS = 180_000;
+/**
+ * Only 429 is accepted: it is what Lambda answers a throttled Function URL call with. The bridge's
+ * own busy page is 503 and CloudFront's origin failures are 502 and 504, so those would prove nothing
+ * about throttling. Unverified: whether CloudFront rewrites the 429 on a real deployment.
+ */
+const THROTTLE_STATUS = 429;
 
 export const edgeErrors: DeployCheck[] = [
   {
@@ -79,6 +85,11 @@ export const edgeErrors: DeployCheck[] = [
       const original = parseReservedConcurrency(
         await ctx.awsJson(["lambda", "get-function-concurrency", "--function-name", functionName]),
       );
+      if (original === 0) {
+        return fail(
+          "the bridge's reserved concurrency is already 0: an earlier run may have left the kill switch engaged; resume it with docs/runbooks.md",
+        );
+      }
       const restore = reservedConcurrencyCommand(functionName, original);
 
       // Registered before the first change, so an interrupt at any point still restores the reservation.
@@ -109,31 +120,44 @@ export const edgeErrors: DeployCheck[] = [
           timeoutMs: 180_000,
         });
         if (held.status !== 200) return fail(`the first request got ${held.status}, not a stream`);
-        const degraded = await poll(
+        let lastOther: Reply | undefined;
+        const throttled = await poll(
           async () => {
             const reply = await ctx.http("/echo");
-            return reply.status === 200 ? undefined : reply;
+            if (reply.status === THROTTLE_STATUS) return reply;
+            if (reply.status !== 200) lastOther = reply;
+            return undefined;
           },
           THROTTLE_TAKES_EFFECT_MS,
           3_000,
         );
-        if (!degraded) {
+        if (!throttled) {
           return fail(
-            `requests still succeeded ${THROTTLE_TAKES_EFFECT_MS / 1000} s after limiting`,
+            lastOther
+              ? `no 429 within ${THROTTLE_TAKES_EFFECT_MS / 1000} s; the last other response was ${lastOther.status}`
+              : `requests still succeeded ${THROTTLE_TAKES_EFFECT_MS / 1000} s after limiting`,
           );
         }
-        const problem = isNativeThrottle(degraded.status)
-          ? undefined
-          : `status ${degraded.status} is not AWS's throttling response`;
+        const bridged = headerValues(throttled, "x-tunnel-request-id").length > 0;
         return allOf(
-          [problem],
-          `second request got ${degraded.status} with body "${degraded.body.trim().slice(0, 80)}"`,
+          [bridged ? "the 429 came from the bridge, not from Lambda throttling" : undefined],
+          `second request got ${throttled.status} with body "${redact(throttled.body, ctx.secrets).trim().slice(0, 80)}"`,
         );
       } finally {
         held?.request.destroy();
         const problem = await restoreOnce();
         if (problem) {
           throw new Error(`CONCURRENCY NOT RESTORED, run: ${renderShell(restore)} (${problem})`);
+        }
+        const back = await poll(
+          async () => ((await ctx.http("/echo")).status === 200 ? true : undefined),
+          SERVICE_RETURNS_WITHIN_MS,
+          5_000,
+        );
+        if (!back) {
+          throw new Error(
+            `service did not return within ${SERVICE_RETURNS_WITHIN_MS / 1000} s of restoring concurrency`,
+          );
         }
       }
     },

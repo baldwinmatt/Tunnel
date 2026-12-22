@@ -18,7 +18,10 @@ let heldCli: string;
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), "ctx-test-"));
   heldCli = join(dir, "tunnel");
-  writeFileSync(heldCli, `#!/bin/sh\necho "${HELD_MESSAGE}" >&2\nexit 1\n`);
+  writeFileSync(
+    heldCli,
+    `#!/bin/sh\nif [ "$1" = names ]; then echo "no names claimed"; exit 0; fi\necho "${HELD_MESSAGE}" >&2\nexit 1\n`,
+  );
   chmodSync(heldCli, 0o755);
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -82,6 +85,7 @@ describe("minted Sessions", () => {
       tunnelBin: "tunnel",
       tunnelName: "deploycheck",
       tunnelHost: "deploycheck.t.example.test",
+      tunnelDomain: "t.example.test",
       awsRegion: "example-region-1",
       signingKeyStoreArn: "arn:aws:cloudfront::123456789012:key-value-store/example",
       ownerEmail: "owner@example.test",
@@ -151,5 +155,84 @@ describe("minted Sessions", () => {
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toMatch(/AccessDenied/);
     expect((failure as Error).message).not.toContain(keyValue);
+  });
+});
+
+describe("host restriction", () => {
+  const env = {
+    tunnelBin: "tunnel",
+    tunnelName: "deploycheck",
+    tunnelHost: "deploycheck.t.example.test",
+    tunnelDomain: "t.example.test",
+    ownerSession: "pasted",
+    sessionCookie: "pasted-value",
+  } as unknown as DeployEnv;
+
+  it("refuses to send or sign a Session for a host outside the Tunnel domain", async () => {
+    const ctx = createCtx(env);
+    await expect(ctx.session("owner", "evil.example.org")).rejects.toThrow(
+      /not under t\.example\.test/,
+    );
+    await expect(ctx.grant("evil.example.org")).rejects.toThrow(/not under/);
+    await expect(ctx.http("/", { host: "evil.example.org" })).rejects.toThrow(/not under/);
+  });
+
+  it("fails loudly rather than send a pasted Session unauthenticated to another host", async () => {
+    const ctx = createCtx(env);
+    await expect(ctx.session("owner", "other.t.example.test")).rejects.toThrow(/pasted Session/);
+    expect(await ctx.session("owner")).toBe("pasted-value");
+  });
+});
+
+describe("claiming names", () => {
+  it("refuses a name that already exists, and releases nothing it did not claim", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "ctx-names-"));
+    const log = join(bin, "calls");
+    const tunnel = join(bin, "tunnel");
+    writeFileSync(
+      tunnel,
+      `#!/bin/sh\necho "$@" >> "${log}"\nif [ "$1 $2" = "names ls" ]; then printf 'deploycheck-b  online\\n'; fi\n`,
+    );
+    chmodSync(tunnel, 0o755);
+    const ctx = createCtx({
+      tunnelBin: tunnel,
+      tunnelName: "deploycheck",
+      fixturePort: 0,
+    } as DeployEnv);
+    await expect(ctx.serveNamed("deploycheck-b", "S")).rejects.toThrow(/already exists.*dedicated/);
+    await ctx.dispose();
+    expect(readFileSync(log, "utf8")).not.toMatch(/release/);
+    rmSync(bin, { recursive: true, force: true });
+  });
+});
+
+describe("a failed key read", () => {
+  it("is not cached: the next request reads the store again", async () => {
+    const bin = mkdtempSync(join(tmpdir(), "ctx-retry-"));
+    const flag = join(bin, "fail-once");
+    writeFileSync(flag, "");
+    const value = Buffer.alloc(32, 5).toString("base64");
+    writeFileSync(
+      join(bin, "aws"),
+      `#!/bin/sh\nif [ -f "${flag}" ]; then rm "${flag}"; echo denied >&2; exit 1; fi\necho '{"Value":"${value}"}'\n`,
+    );
+    chmodSync(join(bin, "aws"), 0o755);
+    const previous = process.env["PATH"];
+    process.env["PATH"] = `${bin}:${previous}`;
+    try {
+      const ctx = createCtx({
+        tunnelBin: "tunnel",
+        tunnelHost: "deploycheck.t.example.test",
+        tunnelDomain: "t.example.test",
+        signingKeyStoreArn: "arn:aws:cloudfront::123456789012:key-value-store/example",
+        ownerEmail: "owner@example.test",
+        ownerSession: "minted",
+      } as unknown as DeployEnv);
+      await expect(ctx.session("owner")).rejects.toThrow(/denied/);
+      expect(await ctx.session("owner")).toMatch(/^v1\./);
+    } finally {
+      process.env["PATH"] = previous;
+      rmSync(bin, { recursive: true, force: true });
+    }
   });
 });

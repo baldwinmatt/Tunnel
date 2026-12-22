@@ -26,7 +26,9 @@ The Session is an HMAC-signed token (`docs/auth-tokens.md`) bound to one host. W
 
 The key and every minted token are credentials: they never go in a process argument, a log line, the matrix or an error message. They are registered for redaction as soon as they exist. After `tunnel revoke` the run forgets its key and signs again with the new one.
 
-`SESSION_COOKIE` (and `VISITOR_SESSION_COOKIE` with `VISITOR_EMAIL`) still work as overrides for the first Tunnel host, for a run against a store you cannot read.
+`SESSION_COOKIE` (and `VISITOR_SESSION_COOKIE` with `VISITOR_EMAIL`) still work as overrides for the first Tunnel host, for a run against a store you cannot read. A request for another host with only a pasted cookie fails instead of going out unauthenticated. Sessions and Grants are only ever signed for hosts under `TUNNEL_DOMAIN`. `VISITOR_EMAIL` must be an `@example.test` address, because the checks remove it from the Allow-list when they finish.
+
+Both names, `TUNNEL_NAME` and `SECOND_TUNNEL_NAME`, must be **dedicated to the checks**: they are claimed, and released with `--force`, which deletes a name and its visitor list. A name that already exists makes the run stop (`TUNNEL_NAME`) or the check fail (`SECOND_TUNNEL_NAME`) before anything is claimed. A run also stops at the start if the account behind `SIGNING_KEY_STORE_ARN` is not the account your AWS credentials belong to, and if no Session source is configured.
 
 ## How a run works
 
@@ -35,7 +37,9 @@ The key and every minted token are credentials: they never go in a process argum
 1. **Scripted checks**, all of them, in order, with no prompt and no waiting for a person. This includes the checks that change the stack and restore it (kill switch, ingress secret rotation, `names release --force`, throttling the bridge, `tunnel revoke`): you consent to them by running the script, and each puts things back even when interrupted (a recovery command is printed if even that fails). `--fast` leaves out the ones that take ten minutes or more (the 880 s cut, the streamed 180 MB case, secret rotation, the capacity gate) for a quick iteration.
 2. **Manual checks**, only if every scripted check passed: the few that need a human (below), together, at the end. All instructions print first, then you answer each: `y` records PASS, `n` FAIL, Enter leaves it MANUAL. Without a terminal they are recorded as MANUAL, `Manual checks pending` is printed, and the exit status is still 0.
 
-If any scripted check FAILs the script prints the summary, writes the matrix and exits 1 without starting phase 2.
+If any scripted check FAILs, or is SKIPped for any reason but `--fast`, the script prints the summary (skips listed first, as `incomplete: N scripted checks were skipped`), writes the matrix and exits 1 without starting phase 2: a skip means a prerequisite is missing and coverage is short.
+
+Interrupting a run (Ctrl-C) restores what the checks changed; press it once and wait, a second press is ignored while that runs. If a run is killed anyway, the kill switch or the bridge's reserved concurrency may be left changed: `docs/runbooks.md` has the resume commands, and the checks refuse to start from a reservation of 0. Also be aware that `tunnel revoke --all` in `first-deploy` logs the Owner out of real browser Sessions too. The ingress secret rotation does not heal itself after a failed `cdk deploy`: it prints how to finish by hand, and that `cdk deploy` runs with CDK's default approval, so it fails if an IAM change appears in the diff.
 
 Each check prints `PASS`, `FAIL`, `SKIP` or `MANUAL` with a one-line reason. A matrix is written to `deploy-check/results/<timestamp>.md` (gitignored). **SKIP** means a documented prerequisite is missing (the reason names it: an unset `env.local` value, `infra/deploy.config.json`, `--fast`); every SKIP is listed again in the summary because it means that part was not covered. Session cookies, tokens and keys are redacted from everything printed or recorded.
 
@@ -47,7 +51,7 @@ The scripts start a local fixture Origin (`fixture/origin.ts`) and the real CLI 
 |---|---|---|
 | `baseline` | claim and online, 200 with identity, stranger redirected, SSE, 5 MB intact, offline page | |
 | `ingress` | no or wrong secret refused (direct Function URL), 4 MB POST and PUT, 413 above, 60 s origin timeout in the distribution, bridge 504 at about 50 s, secret rotation (below) | |
-| `edge-errors` | Origin 429, 502, 503 pass through, busy page with `Retry-After: 2` for the 9th request, throttling: bridge concurrency limited to 1, the second request gets AWS's native error, the original reservation restored | |
+| `edge-errors` | Origin 429, 502, 503 pass through, busy page with `Retry-After: 2` for the 9th request, throttling: bridge concurrency limited to 1, the second request must get Lambda's 429, the original reservation restored and service confirmed back (only 429 is accepted; whether CloudFront passes it through unchanged is unverified) | |
 | `grant-session` | forged Grant refused, hostile `return_to` values, a minted Grant: first use redirects with a working Session, a replay, a missing nonce and another host get 403 and no Session | |
 | `hostile-origins` | `Set-Cookie` with Domain or `__Host-tunnel` dropped, Session hidden from the Origin, forged `X-Tunnel-User` overwritten, cross-site and same-site POSTs rejected, cookie tossing against a second Tunnel (a modelled cookie jar carries what the first host set to the sibling) | |
 | `streams` | quiet SSE past 60 s, tab close cancels the Origin request, mid-body cut, slow viewer, declared and streamed 180 MB limit, the 880 s clean cut | |

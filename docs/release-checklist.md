@@ -13,7 +13,7 @@ Fill the tables in a copy of this file kept outside the repository (or in the re
 
 ## 2. Browser fidelity
 
-With the CLI serving the fixture (`deploy-check/run.sh --only browser-fidelity` starts it, or run `node --no-warnings --experimental-transform-types deploy-check/fixture/origin.ts 18080 A` and `tunnel 18080 --name <TUNNEL_NAME>`), open `https://<TUNNEL_NAME>.<TUNNEL_DOMAIN>/` signed in and work down the page. Duplicate and ordered headers and multiple `Set-Cookie` are recorded as observed, not pass/fail; add any limit to the docs.
+With the CLI serving the fixture (`deploy-check/run.sh --only manual` starts it, or run `node --no-warnings --experimental-transform-types deploy-check/fixture/origin.ts 18080 A` and `tunnel 18080 --name <TUNNEL_NAME>`), open `https://<TUNNEL_NAME>.<TUNNEL_DOMAIN>/` signed in and work down the page. Duplicate and ordered headers and multiple `Set-Cookie` are recorded as observed, not pass/fail; add any limit to the docs.
 
 | Row | Expect | Observed | Pass |
 |---|---|---|---|
@@ -59,7 +59,7 @@ These cannot be checked offline. `deploy-check/run.sh` asserts the ones marked S
 | Keyring on headless Ubuntu | Manual (section 3): with no secret service, `tunnel login` warns once and writes `~/.config/tunnel/credentials.json` with mode 600 | |
 | Identity-pool negative tests | a non-Owner Google account gets no CLI-client token; a web-client ID token is refused by the identity pool; the Owner's refresh still works; `email_verified=false` is refused; an SSM read failure fails closed | |
 | Real IoT CONNECT | the CLI comes online; the `iot-codecs` check passes; a client id outside the policy is refused | |
-| Lambda concurrency at least 150 unreserved | Scripted: `first-deploy.account-concurrency`. Otherwise: `aws lambda get-account-settings --query 'AccountLimit.UnreservedConcurrentExecutions'` | |
+| Lambda concurrency at least 150 unreserved before the bridge's reservation | Scripted: `first-deploy.account-concurrency` (unreserved now plus `BRIDGE_RESERVED_CONCURRENCY`, since a deployed stack has the reservation deducted already). Otherwise: `aws lambda get-account-settings --query 'AccountLimit.UnreservedConcurrentExecutions'` and add the bridge's reservation | |
 | CloudFront standard logging v2 delivers | Scripted: `first-deploy.access-logs-delivered` (waits up to 15 minutes for the first object, then checks the field list and the URI stem). Otherwise: log objects appear in the log bucket within about 15 minutes with only the listed fields; `logs.cloudfront` passes | |
 | SNS email confirmation | Scripted: `first-deploy.alarm-subscription`. Otherwise: the confirmation link was followed; `aws sns list-subscriptions-by-topic --topic-arn <AlarmTopicArn output>` shows no `PendingConfirmation` | |
 | Budgets | Scripted: `first-deploy.budget-alerts`. Otherwise: `aws budgets describe-budgets --account-id <account-id>` shows the monthly budget with 50% and 100% alerts | |

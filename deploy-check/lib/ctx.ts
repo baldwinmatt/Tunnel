@@ -1,5 +1,7 @@
 import { join } from "node:path";
 import { startFixture, type Fixture } from "../fixture/origin.ts";
+import { parseClaimedNames } from "./names.ts";
+import { redact } from "./redact.ts";
 import type { DeployEnv } from "./envfile.ts";
 import type { Reply } from "./expect.ts";
 import { open, send, type HttpOptions, type LiveResponse } from "./http.ts";
@@ -86,6 +88,7 @@ export function createCtx(env: DeployEnv): Ctx {
   const secondaries: Serving[] = [];
   /** After a takeover or release the old lease may still be live, so the next primary takes over. */
   let primaryMustTakeOver = false;
+  let primaryClaimed = false;
 
   const secrets: string[] = [];
   const remember = (secret: string) => {
@@ -119,14 +122,34 @@ export function createCtx(env: DeployEnv): Ctx {
     remember(Buffer.from(key).toString("base64url"));
     return key;
   };
-  const key = () => (signingKey ??= readSigningKey());
+  const key = () =>
+    (signingKey ??= readSigningKey().catch((error: unknown) => {
+      signingKey = undefined;
+      throw error;
+    }));
+
+  /** Sessions and Grants are signed only for hosts under the stack's own Tunnel domain. */
+  const ownHost = (host: string): string => {
+    if (host !== env.tunnelHost && !host.endsWith(`.${env.tunnelDomain}`)) {
+      throw new Error(
+        `refusing to sign or send a Session for ${host}: not under ${env.tunnelDomain}`,
+      );
+    }
+    return host;
+  };
 
   const sessionFor = async (identity: Identity, host: string): Promise<string | undefined> => {
     if (identity === "stranger") return undefined;
     const source = identity === "owner" ? env.ownerSession : env.visitorSession;
     const pasted = identity === "owner" ? env.sessionCookie : env.visitorSessionCookie;
+    ownHost(host);
     if (source === undefined) return undefined;
-    if (source === "pasted") return host === env.tunnelHost ? pasted : undefined;
+    if (source === "pasted") {
+      if (host !== env.tunnelHost) {
+        throw new Error(`a pasted Session is bound to ${env.tunnelHost}, not ${host}`);
+      }
+      return pasted;
+    }
 
     const cacheKey = `${identity}@${host}`;
     const cached = sessions.get(cacheKey);
@@ -158,7 +181,7 @@ export function createCtx(env: DeployEnv): Ctx {
     return { ...request, headers: { ...request.headers, ...(cookie ? { cookie } : {}) } };
   };
   const tunnelUrl = (path: string, host: string | undefined) =>
-    `https://${host ?? env.tunnelHost}${path}`;
+    `https://${ownHost(host ?? env.tunnelHost)}${path}`;
 
   async function startServing(
     fixtureId: string,
@@ -167,7 +190,11 @@ export function createCtx(env: DeployEnv): Ctx {
     name = env.tunnelName,
   ): Promise<Serving> {
     const fixture = await startFixture({ id: fixtureId, port });
-    const cli = spawnLogged(env.tunnelBin, [String(fixture.port), "--name", name, ...cliArgs], {});
+    const cli = spawnLogged(
+      env.tunnelBin,
+      [String(fixture.port), "--name", name, ...cliArgs],
+      awsEnv,
+    );
     const serving = { fixture, cli };
     cleanups.push(() => stopServing(serving));
     try {
@@ -184,6 +211,24 @@ export function createCtx(env: DeployEnv): Ctx {
     return serving;
   }
 
+  /**
+   * Names the checks claim are released when the run ends, so one that already exists is never
+   * ours to claim: it may be a real Tunnel with a visitor list.
+   */
+  async function claimOnlyIfUnused(name: string): Promise<void> {
+    const listing = await exec(env.tunnelBin, ["names", "ls"], { env: awsEnv });
+    if (listing.code !== 0) throw new Error(`could not list names: ${listing.stderr.trim()}`);
+    if (parseClaimedNames(listing.stdout).includes(name)) {
+      throw new Error(
+        `the name ${name} already exists; names used by the checks must be dedicated to them (release it with \`tunnel names release ${name}\` if it is a leftover)`,
+      );
+    }
+    cleanups.push(
+      async () =>
+        void (await exec(env.tunnelBin, ["names", "release", name, "--force"], { env: awsEnv })),
+    );
+  }
+
   async function stopServing(serving: Serving): Promise<void> {
     await serving.cli.stop();
     await serving.fixture.stop();
@@ -196,6 +241,7 @@ export function createCtx(env: DeployEnv): Ctx {
     stream: async (path, extra) => open(tunnelUrl(path, extra?.host), await tunnelOptions(extra)),
     session: (identity, host) => sessionFor(identity, host ?? env.tunnelHost),
     async grant(host, identity = "visitor") {
+      ownHost(host);
       const email = identity === "owner" ? env.ownerEmail : env.visitorEmail;
       const grant = mintGrant(await key(), {
         email: email!,
@@ -230,7 +276,9 @@ export function createCtx(env: DeployEnv): Ctx {
       cleanups.push(() => child.stop());
       let forwarded = 0;
       const forward = () => {
-        for (const line of child.lines.slice(forwarded)) console.log(`  cdk: ${line}`);
+        for (const line of child.lines.slice(forwarded)) {
+          console.log(`  cdk: ${redact(line, secrets)}`);
+        }
         forwarded = child.lines.length;
       };
       const progress = setInterval(forward, CDK_PROGRESS_POLL_MS);
@@ -249,6 +297,10 @@ export function createCtx(env: DeployEnv): Ctx {
         primaryMustTakeOver = true;
       }
       if (!primary || primary.cli.hasExited()) {
+        if (!primaryClaimed) {
+          await claimOnlyIfUnused(env.tunnelName);
+          primaryClaimed = true;
+        }
         primary = await startServing(
           "A",
           env.fixturePort,
@@ -273,14 +325,11 @@ export function createCtx(env: DeployEnv): Ctx {
       primaryMustTakeOver = true;
     },
     async serveNamed(name, fixtureId) {
-      cleanups.push(
-        async () =>
-          void (await exec(env.tunnelBin, ["names", "release", name, "--force"], { env: awsEnv })),
-      );
+      await claimOnlyIfUnused(name);
       return startServing(fixtureId, 0, [], name);
     },
     onDispose: (cleanup) => void cleanups.push(cleanup),
-    say: (line) => console.log(line),
+    say: (line) => console.log(redact(line, secrets)),
     async dispose() {
       const pending = cleanups.splice(0).reverse();
       for (const cleanup of pending) await cleanup().catch(() => undefined);

@@ -26,17 +26,10 @@ export function resumeCommands({
   functionName,
   table,
   concurrency,
-}: KillTarget & { concurrency: number }): AwsCommand[] {
+}: KillTarget & { concurrency: number | undefined }): AwsCommand[] {
   return [
     ["dynamodb", "delete-item", "--table-name", table, "--key", KILL_KEY],
-    [
-      "lambda",
-      "put-function-concurrency",
-      "--function-name",
-      functionName,
-      "--reserved-concurrent-executions",
-      String(concurrency),
-    ],
+    reservedConcurrencyCommand(functionName, concurrency),
   ];
 }
 

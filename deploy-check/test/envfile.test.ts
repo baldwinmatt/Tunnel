@@ -74,6 +74,12 @@ describe("loadDeployEnv", () => {
     expect(env).toMatchObject({ ownerSession: undefined, visitorEmail: undefined });
   });
 
+  it("accepts only an @example.test VISITOR_EMAIL, since the checks remove it afterwards", () => {
+    expect(() =>
+      loadDeployEnv({ ...complete, VISITOR_EMAIL: "someone@mail.invalid" }, defaults),
+    ).toThrow(/VISITOR_EMAIL must be an @example\.test/);
+  });
+
   it("derives a valid second name and rejects an invalid one", () => {
     expect(loadDeployEnv(complete, defaults).secondTunnelName).toBe("deploycheck-b");
     expect(() => loadDeployEnv({ ...complete, SECOND_TUNNEL_NAME: "No_Good" }, defaults)).toThrow(

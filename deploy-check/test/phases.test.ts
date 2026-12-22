@@ -97,8 +97,21 @@ describe("runPhases", () => {
     expect(t.said.join("\n")).toMatch(/Manual checks pending/);
   });
 
-  it("lets SKIPs through to the manual phase", async () => {
-    const t = setup({ checks: [scripted("ingress.a", "SKIP")], interactive: false });
+  it("treats a SKIP as incomplete: it is listed first and no manual check starts", async () => {
+    const t = setup({ checks: [scripted("ingress.a", "SKIP", "needs X")], interactive: true });
+    expect((await t.run()).map((r) => r.status)).toEqual(["SKIP"]);
+    expect(t.asked).toEqual([]);
+    expect(t.said.join("\n")).toMatch(
+      /incomplete: 1 scripted checks were skipped[\s\S]*ingress\.a: needs X/,
+    );
+  });
+
+  it("lets a SKIP caused by --fast through to the manual phase", async () => {
+    const fastSkip: Check<Ctx, typeof env> = {
+      ...scripted("ingress.a", "SKIP"),
+      run: async () => ({ status: "SKIP", reason: "left out by --fast", byFast: true }),
+    };
+    const t = setup({ checks: [fastSkip], interactive: false });
     expect((await t.run()).map((r) => r.status)).toEqual(["SKIP", "MANUAL", "MANUAL"]);
   });
 

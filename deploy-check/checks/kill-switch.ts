@@ -1,4 +1,9 @@
-import { killCommands, resumeCommands, type AwsCommand } from "../lib/runbook-commands.ts";
+import {
+  killCommands,
+  parseReservedConcurrency,
+  resumeCommands,
+  type AwsCommand,
+} from "../lib/runbook-commands.ts";
 import { drain } from "../lib/streams.ts";
 import type { Ctx } from "../lib/ctx.ts";
 import { matchReply } from "../lib/expect.ts";
@@ -27,6 +32,19 @@ export const killSwitch: DeployCheck[] = [
     async run(ctx) {
       const target = { functionName: ctx.env.bridgeFunctionName!, table: ctx.env.registryTable! };
       await ctx.serving();
+      const original = parseReservedConcurrency(
+        await ctx.awsJson([
+          "lambda",
+          "get-function-concurrency",
+          "--function-name",
+          target.functionName,
+        ]),
+      );
+      if (original === 0) {
+        return fail(
+          "the bridge's reserved concurrency is already 0: an earlier run may have left the kill switch engaged; resume it with docs/runbooks.md",
+        );
+      }
       const problems: string[] = [];
       const open = await ctx.stream("/sse?count=0&interval=2000", {
         headers: { accept: "text/event-stream" },
@@ -38,8 +56,7 @@ export const killSwitch: DeployCheck[] = [
       );
 
       // Registered before the first kill command, so an interrupt at any point still resumes service.
-      const resumeAll = () =>
-        runAll(ctx, resumeCommands({ ...target, concurrency: ctx.env.bridgeReservedConcurrency }));
+      const resumeAll = () => runAll(ctx, resumeCommands({ ...target, concurrency: original }));
       let resumed = false;
       ctx.onDispose(async () => {
         if (resumed) return;

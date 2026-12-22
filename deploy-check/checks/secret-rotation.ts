@@ -113,6 +113,11 @@ export const secretRotation: DeployCheck[] = [
         ])) as { SecretString: string };
         const old = parsePair(stored.SecretString);
         const rotated = rotatedPair(old);
+        ctx.secrets.push(
+          ...[old.current, old.previous, rotated.current].filter(
+            (value): value is string => value !== undefined,
+          ),
+        );
 
         stage = "pair-written";
         versionId = await writePair(ctx, secretArn, rotated);

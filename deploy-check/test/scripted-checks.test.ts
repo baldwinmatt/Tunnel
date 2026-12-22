@@ -125,13 +125,15 @@ describe("edge-errors.throttling", () => {
     const destroyed = vi.fn();
     const ctx = {
       env: { bridgeFunctionName: "bridge-fn" },
+      secrets: [] as string[],
       serving: async () => ({}),
       say: (line: string) => said.push(line),
       onDispose: (cleanup: () => Promise<void>) => disposers.push(cleanup),
       awsJson: async () => ({ ReservedConcurrentExecutions: 50 }),
       aws: async (args: string[]) => {
         calls.push(args);
-        const restoring = args.includes("50");
+        const restoring = args.includes("50") || args.includes("delete-function-concurrency");
+        if (restoring) held = false;
         return { code: restoring && options.restoreFails ? 1 : 0, stdout: "", stderr: "denied" };
       },
       stream: async () => {
@@ -186,9 +188,33 @@ describe("edge-errors.throttling", () => {
     expect(lambda.calls.at(-1)!.slice(0, 2)).toEqual(["lambda", "delete-function-concurrency"]);
   });
 
-  it("fails when the second request is not a throttling response", async () => {
-    const lambda = fakeLambda({ throttledStatus: 418 });
-    expect(await check.run(lambda.ctx)).toMatchObject({ status: "FAIL" });
+  it.each([503, 502, 504])(
+    "does not take a %s, such as the bridge's busy page or an origin failure, for throttling",
+    async (status) => {
+      vi.useFakeTimers();
+      try {
+        const lambda = fakeLambda({ throttledStatus: status });
+        const running = check.run(lambda.ctx);
+        await vi.advanceTimersByTimeAsync(400_000);
+        expect(await running).toMatchObject({
+          status: "FAIL",
+          reason: expect.stringContaining(`last other response was ${status}`),
+        });
+        expect(lambda.calls.map(concurrencyOf)).toEqual(["1", "50"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("refuses to start from a reservation of 0, which an earlier crashed run may have left", async () => {
+    const lambda = fakeLambda({});
+    lambda.ctx.awsJson = async () => ({ ReservedConcurrentExecutions: 0 });
+    expect(await check.run(lambda.ctx)).toMatchObject({
+      status: "FAIL",
+      reason: expect.stringMatching(/already 0/),
+    });
+    expect(lambda.calls).toEqual([]);
   });
 });
 
@@ -295,6 +321,7 @@ describe("first-deploy.revoke-rotate-concurrent", () => {
   const check = find(firstDeploy, "first-deploy.revoke-rotate-concurrent");
   const ctxWith = (runs: { code: number; stderr: string }[]) =>
     ({
+      secrets: [] as string[],
       serving: async () => ({}),
       forgetSessions: vi.fn(),
       cli: async () => ({ stdout: "", ...runs.shift()! }),
@@ -312,9 +339,11 @@ describe("first-deploy.revoke-rotate-concurrent", () => {
   });
 
   it("fails when both fail, or one fails without naming a conflict", async () => {
+    const conflict =
+      "the key store changed twice while it was being updated; run the command again";
     const bothFail = [
-      { code: 1, stderr: "changed" },
-      { code: 1, stderr: "changed" },
+      { code: 1, stderr: conflict },
+      { code: 1, stderr: conflict },
     ];
     expect((await check.run(ctxWith(bothFail))).status).toBe("FAIL");
     const mystery = [

@@ -62,6 +62,16 @@ describe("runChecks", () => {
     const [skipped] = await runChecks([slow], { ...options, fast: true });
     expect(skipped).toMatchObject({ status: "SKIP" });
     expect(skipped!.reason).toMatch(/--fast/);
+    expect(skipped!.byFast).toBe(true);
+  });
+
+  it("marks a skip for a missing setting as not caused by --fast, even for a slow check", async () => {
+    const [skipped] = await runChecks(
+      [check({ slowMinutes: 15, needs: ["ownerSession"] })],
+      options,
+    );
+    expect(skipped).toMatchObject({ status: "SKIP" });
+    expect(skipped!.byFast).toBeUndefined();
   });
 
   it("redacts a secret added to the list after the run began", async () => {

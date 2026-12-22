@@ -1,11 +1,13 @@
 import { drain } from "../lib/streams.ts";
 import type { Ctx } from "../lib/ctx.ts";
+import { fail } from "../lib/runner.ts";
 import { matchReply } from "../lib/expect.ts";
 import { measureCancellation } from "../lib/cancellation.ts";
 import { allOf, secondServing, sleep, type DeployCheck } from "./support.ts";
 
 const CANCEL_LIMIT_MS = 45_000;
-const INTERRUPT_AFTER_MS = 250;
+/** Tried in turn until the command is still running when interrupted. */
+const INTERRUPT_AFTER_MS = [250, 100, 30, 0];
 const NEEDS = ["ownerSession", "visitorSession", "visitorEmail"] as const;
 
 /** A Visitor stream opened before the change; `endedAt` is a `performance.now()` value once it ends. */
@@ -58,7 +60,7 @@ async function authorizationChange(
   return problems;
 }
 
-export const authzChanges: DeployCheck[] = [
+const authzScenarios: DeployCheck[] = [
   {
     id: "authz-changes.visitors-rm",
     area: "authz-changes",
@@ -139,7 +141,7 @@ export const authzChanges: DeployCheck[] = [
 ];
 
 /** Whether `email` appears in the output of a listing command. */
-async function lists(ctx: Ctx, args: readonly string[], email: string): Promise<boolean> {
+export async function lists(ctx: Ctx, args: readonly string[], email: string): Promise<boolean> {
   const result = await ctx.cli(args);
   if (result.code !== 0)
     throw new Error(`tunnel ${args.join(" ")} failed: ${result.stderr.trim()}`);
@@ -163,7 +165,7 @@ async function addToEveryTunnel(ctx: Ctx, names: readonly string[], email: strin
   }
 }
 
-export const allowRmAcrossTunnels: DeployCheck[] = [
+const acrossTunnelsScenarios: DeployCheck[] = [
   {
     id: "authz-changes.allow-rm-several-tunnels",
     area: "authz-changes",
@@ -205,11 +207,18 @@ export const allowRmAcrossTunnels: DeployCheck[] = [
       const names = [ctx.env.tunnelName, ctx.env.secondTunnelName];
       const email = ctx.env.visitorEmail!;
       try {
-        await addToEveryTunnel(ctx, names, email);
-        const interrupted = ctx.spawnCli(["allow", "rm", email]);
-        await sleep(INTERRUPT_AFTER_MS);
-        await interrupted.stop();
-        const midway = await presence(ctx, names, email);
+        let midway: boolean[] | undefined;
+        for (const delay of INTERRUPT_AFTER_MS) {
+          await addToEveryTunnel(ctx, names, email);
+          const interrupted = ctx.spawnCli(["allow", "rm", email]);
+          await sleep(delay);
+          const stillRunning = !interrupted.hasExited();
+          await interrupted.stop();
+          if (!stillRunning) continue;
+          midway = await presence(ctx, names, email);
+          break;
+        }
+        if (!midway) return fail("allow rm finished before it could be interrupted");
         const rerun = await ctx.cli(["allow", "rm", email]);
         const after = await presence(ctx, names, email);
         return allOf(
@@ -228,3 +237,22 @@ export const allowRmAcrossTunnels: DeployCheck[] = [
     },
   },
 ];
+
+/** A fixed address that is already on the Allow-list is somebody's, and the scenarios remove it when they finish. */
+function startingClean(check: DeployCheck): DeployCheck {
+  return {
+    ...check,
+    async run(ctx) {
+      const email = ctx.env.visitorEmail!;
+      if (await lists(ctx, ["allow", "ls"], email)) {
+        return fail(
+          `${email} is already on the Allow-list; remove it or use another VISITOR_EMAIL`,
+        );
+      }
+      return check.run(ctx);
+    },
+  };
+}
+
+export const authzChanges = authzScenarios.map(startingClean);
+export const allowRmAcrossTunnels = acrossTunnelsScenarios.map(startingClean);

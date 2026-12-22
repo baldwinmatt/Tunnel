@@ -8,6 +8,8 @@ export interface CheckResult {
   title: string;
   status: Status;
   reason: string;
+  /** Set on a SKIP caused by `--fast`. */
+  byFast?: boolean;
 }
 
 export interface RunMeta {
@@ -21,16 +23,22 @@ export function summarize(results: readonly CheckResult[]): Record<Status, numbe
   return counts;
 }
 
+/** Checks skipped for any reason but `--fast` leave the run incomplete. */
+export function incompleteSkips(results: readonly CheckResult[]): CheckResult[] {
+  return results.filter((result) => result.status === "SKIP" && !result.byFast);
+}
+
 export function exitCode(results: readonly CheckResult[]): number {
-  return results.some((result) => result.status === "FAIL") ? 1 : 0;
+  const failed = results.some((result) => result.status === "FAIL");
+  return failed || incompleteSkips(results).length > 0 ? 1 : 0;
 }
 
 /** Skipped checks are listed by themselves: a skip means a prerequisite is missing, so coverage is lower. */
 export function renderSkips(results: readonly CheckResult[]): string[] {
-  const skipped = results.filter((result) => result.status === "SKIP");
+  const skipped = incompleteSkips(results);
   if (skipped.length === 0) return [];
   return [
-    `SKIPPED ${skipped.length} check(s), so this run did not cover them:`,
+    `incomplete: ${skipped.length} scripted checks were skipped, so this run did not cover them:`,
     ...skipped.map((result) => `  ${result.id}: ${result.reason}`),
   ];
 }

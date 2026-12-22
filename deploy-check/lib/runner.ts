@@ -5,6 +5,8 @@ import { redact } from "./redact.ts";
 export interface Outcome {
   status: Status;
   reason: string;
+  /** A SKIP the Owner asked for with `--fast`, which does not make the run incomplete. */
+  byFast?: boolean;
 }
 
 export interface Check<Ctx, Env> {
@@ -52,6 +54,7 @@ export async function runChecks<Ctx, Env>(
       title: check.title,
       status: outcome.status,
       reason: redact(outcome.reason, options.secrets),
+      ...(outcome.byFast ? { byFast: true } : {}),
     };
     results.push(result);
     options.onResult?.(result);
@@ -63,12 +66,15 @@ async function runOne<Ctx, Env>(
   check: Check<Ctx, Env>,
   { env, ctx, fast }: RunOptions<Ctx, Env>,
 ): Promise<Outcome> {
+  if (check.slowMinutes !== undefined && fast) {
+    return {
+      ...skip(`takes about ${check.slowMinutes} minutes; left out by --fast`),
+      byFast: true,
+    };
+  }
   const missing = (check.needs ?? []).filter((key) => env[key] === undefined);
   if (missing.length > 0)
     return skip(`needs ${missing.map(String).join(", ")} (see deploy-check/README.md)`);
-  if (check.slowMinutes !== undefined && fast) {
-    return skip(`takes about ${check.slowMinutes} minutes; left out by --fast`);
-  }
   try {
     return await check.run(ctx);
   } catch (error) {
