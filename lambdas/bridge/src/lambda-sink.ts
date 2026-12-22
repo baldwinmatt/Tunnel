@@ -18,6 +18,11 @@ declare global {
 /** Adapts the Lambda response stream; `write` resolves when the runtime has taken the chunk. */
 export function createLambdaSink(responseStream: Writable): ResponseSink {
   let stream: Writable = responseStream;
+  // A Visitor or CloudFront dropping mid-stream surfaces as 'error' (`socket hang up`); an 'error' event
+  // with no listener is an uncaught exception that kills the execution environment. This listener exists
+  // from creation so the event is never fatal, even before anyone calls `onClose`; `onClose` also listens
+  // for 'error' so the departure is reported even if the runtime's stream does not emit 'close' after it.
+  responseStream.on("error", () => undefined);
   return {
     start(head: ResponseStart) {
       stream = awslambda.HttpResponseStream.from(responseStream, {
@@ -34,11 +39,16 @@ export function createLambdaSink(responseStream: Writable): ResponseSink {
     end() {
       stream.end();
     },
+    // Destroying with an error, rather than ending, is meant to make CloudFront reset the connection so the
+    // browser sees a failed transfer; deploy-check `streams.mid-body-interruption` verifies that. A stream
+    // already ended or destroyed is left alone, so a late abort cannot turn a clean response into an error.
     destroy() {
-      stream.destroy();
+      if (stream.destroyed || stream.writableEnded) return;
+      stream.destroy(new Error("response aborted"));
     },
     onClose(listener) {
       responseStream.on("close", listener);
+      responseStream.on("error", listener);
     },
   };
 }
