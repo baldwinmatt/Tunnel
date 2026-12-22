@@ -127,7 +127,7 @@ Node (streaming responses are Node-only), bundled by `NodejsFunction`/esbuild, s
 Per request:
 1. Reject any request without a current or previous secret origin header.
 2. Generate a request id; send it to the Origin as `X-Tunnel-Request-Id`.
-3. Strongly consistent `GetItem` on the Tunnel item: visitor list (the Owner always passes), state, generation and supported protocol version. No caching, so removal is seen as soon as the update commits. Unclaimed, `connecting` or offline returns the "Not Active" page; a protocol version the bridge does not speak returns the "update your CLI" page.
+3. Strongly consistent `BatchGetItem` of the Tunnel item and the kill flag (a set kill flag returns the Not Active page first): visitor list (the Owner always passes), state, generation and supported protocol version. No caching, so removal is seen as soon as the update commits. Unclaimed, `connecting` or offline returns the "Not Active" page; a protocol version the bridge does not speak returns the "update your CLI" page.
 4. Reject request bodies over 4 MB with 413 before touching MQTT. The cap is below Lambda's 6 MB invocation limit because the event body is base64-encoded.
 5. Generate a `stream_id`, subscribe to `t/v1/{name}/s/{stream_id}`, then publish `REQ_HEAD` and body `DATA` to `t/v1/{name}/g/{gen}/req`.
 6. Wait up to 3 s for the CLI's `ACK` or `ERROR`. No `ACK` sends `CANCEL` and returns the "Not Active" 504. A CLI `ERROR` maps to its status and page.
