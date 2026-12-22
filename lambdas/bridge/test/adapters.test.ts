@@ -360,7 +360,7 @@ describe("Lambda sink", () => {
     expect(Buffer.concat(received)).toEqual(Buffer.from([1, 2, 3]));
   });
 
-  it("reports the Visitor's connection closing and destroys on abort", async () => {
+  it("reports the Visitor's connection closing", async () => {
     const responseStream = new PassThrough();
     Object.assign(globalThis, {
       awslambda: {
@@ -372,9 +372,8 @@ describe("Lambda sink", () => {
     const closed = vi.fn();
     sink.onClose(closed);
     sink.start({ status: 200, headers: {}, cookies: [] });
-    sink.destroy();
+    responseStream.destroy();
     await new Promise((resolve) => setImmediate(resolve));
     expect(closed).toHaveBeenCalled();
-    expect(responseStream.destroyed).toBe(true);
   });
 });

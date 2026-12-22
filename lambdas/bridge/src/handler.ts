@@ -8,6 +8,8 @@ const deps = createRuntimeDeps(process.env);
 /** Lambda entry point: a response-streaming Function URL handler. */
 export const handler = awslambda.streamifyResponse<FunctionUrlEvent>(
   async (event, responseStream) => {
-    await handleVisitorRequest(event, createLambdaSink(responseStream), deps);
+    const sink = createLambdaSink(responseStream);
+    await handleVisitorRequest(event, sink, deps);
+    sink.throwIfAborted();
   },
 );

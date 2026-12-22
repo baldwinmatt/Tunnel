@@ -15,14 +15,26 @@ declare global {
   var awslambda: AwsLambdaGlobal;
 }
 
+export interface LambdaSink extends ResponseSink {
+  /**
+   * Throws if a failure aborted the response. The handler calls it as its last step: the runtime then ends
+   * the response with an error trailer, which is how a streamed response is made to fail.
+   */
+  throwIfAborted(): void;
+}
+
 /** Adapts the Lambda response stream; `write` resolves when the runtime has taken the chunk. */
-export function createLambdaSink(responseStream: Writable): ResponseSink {
+export function createLambdaSink(responseStream: Writable): LambdaSink {
   let stream: Writable = responseStream;
+  let viewerGone = false;
+  let aborted = false;
   // A Visitor or CloudFront dropping mid-stream surfaces as 'error' (`socket hang up`); an 'error' event
   // with no listener is an uncaught exception that kills the execution environment. This listener exists
   // from creation so the event is never fatal, even before anyone calls `onClose`; `onClose` also listens
   // for 'error' so the departure is reported even if the runtime's stream does not emit 'close' after it.
   responseStream.on("error", () => undefined);
+  responseStream.on("close", () => (viewerGone = true));
+  responseStream.on("error", () => (viewerGone = true));
   return {
     start(head: ResponseStart) {
       stream = awslambda.HttpResponseStream.from(responseStream, {
@@ -39,12 +51,16 @@ export function createLambdaSink(responseStream: Writable): ResponseSink {
     end() {
       stream.end();
     },
-    // Destroying with an error, rather than ending, is meant to make CloudFront reset the connection so the
-    // browser sees a failed transfer; deploy-check `streams.mid-body-interruption` verifies that. A stream
-    // already ended or destroyed is left alone, so a late abort cannot turn a clean response into an error.
+    // The runtime's stream must never be destroyed: that rejects its internal response promise before
+    // anything awaits it, and the resulting unhandled rejection kills the whole execution environment,
+    // streams of other Visitors included. A Visitor already gone has nobody to tell, so only a live
+    // response is marked aborted; a late abort of an ended one is ignored.
     destroy() {
-      if (stream.destroyed || stream.writableEnded) return;
-      stream.destroy(new Error("response aborted"));
+      if (viewerGone || stream.destroyed || stream.writableEnded) return;
+      aborted = true;
+    },
+    throwIfAborted() {
+      if (aborted) throw new Error("response aborted");
     },
     onClose(listener) {
       responseStream.on("close", listener);
