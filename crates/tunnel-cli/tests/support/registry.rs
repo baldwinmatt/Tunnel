@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use tokio::time::Instant;
-use tunnel_cli::registry::{PresenceError, Registry, LEASE};
+use tunnel_cli::registry::{ClaimMode, PresenceError, Registry, LEASE};
 
 /// The presence part of a Tunnel item, with the same conditions the DynamoDB
 /// implementation writes.
@@ -27,6 +27,8 @@ pub enum Write {
 
 #[derive(Clone, Default)]
 pub struct StubRegistry {
+    /// Claims made with `--takeover`.
+    pub takeover_claims: Arc<Mutex<usize>>,
     pub item: Arc<Mutex<Item>>,
     pub writes: Arc<Mutex<Vec<Write>>>,
     /// Claims that fail as if the registry were unreachable.
@@ -67,6 +69,14 @@ impl StubRegistry {
         item.lease_until = Some(Instant::now() + LEASE);
     }
 
+    /// What the lifecycle rule does when a connection drops.
+    pub fn clear_presence(&self) {
+        let mut item = self.item.lock().unwrap();
+        item.generation = None;
+        item.ready = false;
+        item.lease_until = None;
+    }
+
     pub fn release(&self) {
         *self.item.lock().unwrap() = Item::default();
     }
@@ -77,7 +87,7 @@ impl Registry for StubRegistry {
         &self,
         _name: &str,
         generation: &str,
-        previous: Option<&str>,
+        mode: ClaimMode<'_>,
     ) -> Result<(), PresenceError> {
         if *self.hang_claims.lock().unwrap() {
             std::future::pending::<()>().await;
@@ -90,12 +100,30 @@ impl Registry for StubRegistry {
             }
         }
         let mut item = self.item.lock().unwrap();
+        if !item.exists {
+            return Err(PresenceError::Released);
+        }
+        let previous = match mode {
+            ClaimMode::Continue { previous } => Some(previous),
+            ClaimMode::Fresh | ClaimMode::Takeover => None,
+        };
         let lease_live = item.lease_until.is_some_and(|until| until > Instant::now());
         let held_by_previous = previous.is_some() && item.generation.as_deref() == previous;
-        if item.generation.is_some() && lease_live && !held_by_previous {
-            return Err(PresenceError::NameInUse);
+        if mode != ClaimMode::Takeover
+            && item.generation.is_some()
+            && lease_live
+            && !held_by_previous
+        {
+            return Err(PresenceError::NameInUse {
+                state: if item.ready { "ready" } else { "connecting" }.to_owned(),
+                lease_remaining_secs: item
+                    .lease_until
+                    .map_or(0, |until| (until - Instant::now()).as_secs()),
+            });
         }
-        item.exists = true;
+        if mode == ClaimMode::Takeover {
+            *self.takeover_claims.lock().unwrap() += 1;
+        }
         item.generation = Some(generation.to_owned());
         item.ready = false;
         item.lease_until = Some(Instant::now() + LEASE);
@@ -110,6 +138,9 @@ impl Registry for StubRegistry {
         let mut item = self.item.lock().unwrap();
         if !item.exists {
             return Err(PresenceError::Released);
+        }
+        if item.generation.is_none() {
+            return Err(PresenceError::Cleared);
         }
         if item.generation.as_deref() != Some(generation) {
             return Err(PresenceError::Displaced);

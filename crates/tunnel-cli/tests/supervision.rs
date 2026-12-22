@@ -141,7 +141,98 @@ async fn a_name_with_a_live_lease_elsewhere_is_refused() {
     rig.registry.take_over("someone-else");
 
     let result = rig.supervisor.await.unwrap();
-    assert!(matches!(result, Err(SupervisorError::NameInUse(name)) if name == "demo"));
+    let Err(SupervisorError::NameInUse {
+        name,
+        state,
+        lease_remaining_secs,
+    }) = result
+    else {
+        panic!("{result:?}");
+    };
+    assert_eq!(name, "demo");
+    assert_eq!(state, "connecting");
+    assert!(
+        (85..=90).contains(&lease_remaining_secs),
+        "{lease_remaining_secs}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_refusal_names_the_state_the_lease_and_the_takeover_flag() {
+    let rig = Rig::start_offline(1).await;
+    rig.registry.take_over("someone-else");
+
+    let error = rig.supervisor.await.unwrap().unwrap_err().to_string();
+    assert!(
+        error.contains("`demo` is already online elsewhere"),
+        "{error}"
+    );
+    assert!(error.contains("state connecting"), "{error}");
+    assert!(error.contains("lease expires in"), "{error}");
+    assert!(error.contains("--takeover"), "{error}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_overwrites_a_live_lease_and_displaces_the_other_cli() {
+    let mut rig = Rig::start_offline_takeover(1).await;
+    rig.registry.take_over("someone-else");
+    rig.wait_until_ready().await;
+
+    assert_ne!(rig.registry.generation().as_deref(), Some("someone-else"));
+    assert_eq!(*rig.registry.takeover_claims.lock().unwrap(), 1);
+    assert!(!rig.supervisor.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_applies_to_the_first_claim_only() {
+    let mut rig = Rig::start_offline_takeover(1).await;
+    rig.wait_until_ready().await;
+    let connection = rig.connect_log.lock().unwrap().cutters[0];
+    rig.hub.cut(connection);
+    advance(Duration::from_secs(30)).await;
+    rig.wait_until_ready().await;
+
+    assert_eq!(*rig.registry.takeover_claims.lock().unwrap(), 1);
+    assert_eq!(rig.registry.writes.lock().unwrap().len(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_on_a_released_name_ends_the_run_as_released() {
+    let mut rig = Rig::start(1).await;
+    let connection = rig.connect_log.lock().unwrap().cutters[0];
+    rig.registry.release();
+
+    rig.hub.cut(connection);
+    advance(Duration::from_secs(3)).await;
+
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+    assert_eq!(exit, Exit::Released);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_heartbeat_after_the_lifecycle_rule_cleared_presence_reconnects_with_a_fresh_claim() {
+    let mut rig = Rig::start(1).await;
+    let first = rig.registry.generation().unwrap();
+    rig.registry.clear_presence();
+
+    advance(HEARTBEAT + Duration::from_secs(5)).await;
+    rig.wait_until_ready().await;
+
+    assert!(!rig.supervisor.is_finished(), "cleared is not displaced");
+    let second = rig.registry.generation().unwrap();
+    assert_ne!(first, second);
+    let claims: Vec<Option<String>> = rig
+        .registry
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|write| match write {
+            Write::Claim { previous, .. } => Some(previous.clone()),
+            Write::Renew { .. } => None,
+        })
+        .collect();
+    assert_eq!(claims, [None, Some(first)]);
 }
 
 #[tokio::test(start_paused = true)]

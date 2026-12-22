@@ -18,6 +18,7 @@ use tunnel_cli::registry::DynamoRegistry;
 use tunnel_cli::report::Reporter;
 use tunnel_cli::shutdown;
 use tunnel_cli::supervisor::{Exit, Supervisor};
+use tunnel_cli::table::DynamoTable;
 use tunnel_cli::timing::Timing;
 
 #[derive(Parser)]
@@ -258,8 +259,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
 
     let supervisor = Supervisor {
         name,
+        takeover: false,
         connector: MqttConnector::new(args.iot_endpoint, args.region, credentials),
-        registry: DynamoRegistry::new(aws_sdk_dynamodb::Client::new(&sdk_config), args.table),
+        registry: DynamoRegistry::new(DynamoTable::new(
+            aws_sdk_dynamodb::Client::new(&sdk_config),
+            args.table,
+        )),
         origin: Origin::new(args.port),
         reporter,
         timing: Timing::default(),

@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use crate::backoff::Backoff;
 use crate::connection::{Connection, ConnectionEnd};
 use crate::origin::Origin;
-use crate::registry::{PresenceError, Registry, HEARTBEAT_INTERVAL};
+use crate::registry::{ClaimMode, PresenceError, Registry, HEARTBEAT_INTERVAL};
 use crate::report::{ConnectionState, Reporter};
 use crate::shutdown::Shutdown;
 use crate::timing::Timing;
@@ -28,12 +28,22 @@ pub enum Exit {
 
 #[derive(Debug, Error)]
 pub enum SupervisorError {
-    #[error("another CLI holds the name {0}; stop it, or retry in about 90 seconds if it crashed")]
-    NameInUse(String),
+    #[error(
+        "`{name}` is already online elsewhere (state {state}, lease expires in \
+         {lease_remaining_secs} s); stop that CLI, wait for the lease, or pass --takeover"
+    )]
+    NameInUse {
+        name: String,
+        state: String,
+        lease_remaining_secs: u64,
+    },
 }
 
 pub struct Supervisor<C, R> {
     pub name: String,
+    /// Overwrite whoever holds the name on the first claim only; reconnects
+    /// continue this CLI's own generation.
+    pub takeover: bool,
     pub connector: C,
     pub registry: R,
     pub origin: Origin,
@@ -128,21 +138,34 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
         shutdown: Shutdown,
     ) -> Result<Attempt, SupervisorError> {
         held.pending = Some(generation.to_owned());
-        let claim = self
-            .registry
-            .claim(&self.name, generation, held.confirmed.as_deref())
-            .await;
+        let mode = match held.confirmed.as_deref() {
+            Some(previous) => ClaimMode::Continue { previous },
+            None if self.takeover => ClaimMode::Takeover,
+            None => ClaimMode::Fresh,
+        };
+        let claim = self.registry.claim(&self.name, generation, mode).await;
         match claim {
             Ok(()) => {
                 held.confirmed = held.pending.take();
             }
-            Err(PresenceError::NameInUse) if held.confirmed.is_some() => {
+            Err(PresenceError::NameInUse { .. }) if held.confirmed.is_some() => {
                 held.pending = None;
                 return Ok(Attempt::Ended(Exit::Displaced));
             }
-            Err(PresenceError::NameInUse) => {
+            Err(PresenceError::NameInUse {
+                state,
+                lease_remaining_secs,
+            }) => {
                 held.pending = None;
-                return Err(SupervisorError::NameInUse(self.name.clone()));
+                return Err(SupervisorError::NameInUse {
+                    name: self.name.clone(),
+                    state,
+                    lease_remaining_secs,
+                });
+            }
+            Err(PresenceError::Released) => {
+                held.pending = None;
+                return Ok(Attempt::Ended(Exit::Released));
             }
             Err(error) => {
                 warn!(%error, "claim failed");
@@ -204,7 +227,13 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                     Attempt::Refresh
                 }
             }),
-            exit = &mut heartbeats => Ok(Attempt::Ended(exit)),
+            end = &mut heartbeats => Ok(match end {
+                HeartbeatEnd::Exit(exit) => Attempt::Ended(exit),
+                HeartbeatEnd::Cleared => {
+                    warn!("the lifecycle rule cleared this presence; claiming again");
+                    Attempt::Retry { was_online: true }
+                }
+            }),
         }
     }
 }
@@ -229,10 +258,17 @@ async fn subscribe_and_mark_ready<T: Transport>(
     Ok(())
 }
 
+enum HeartbeatEnd {
+    Exit(Exit),
+    /// The item is still there with no generation: the connection dropped and
+    /// the lifecycle rule cleared presence, so a fresh claim is in order.
+    Cleared,
+}
+
 /// Renews the lease every [`HEARTBEAT_INTERVAL`]. Returns only when the
 /// registry says this CLI no longer holds the name; a transient failure is
 /// retried on the next beat, since the lease outlasts three of them.
-async fn heartbeat(registry: &impl Registry, name: &str, generation: &str) -> Exit {
+async fn heartbeat(registry: &impl Registry, name: &str, generation: &str) -> HeartbeatEnd {
     let mut beats = interval(HEARTBEAT_INTERVAL);
     beats.set_missed_tick_behavior(MissedTickBehavior::Delay);
     beats.reset();
@@ -240,8 +276,9 @@ async fn heartbeat(registry: &impl Registry, name: &str, generation: &str) -> Ex
         beats.tick().await;
         match registry.renew(name, generation).await {
             Ok(()) => {}
-            Err(PresenceError::Displaced) => return Exit::Displaced,
-            Err(PresenceError::Released) => return Exit::Released,
+            Err(PresenceError::Displaced) => return HeartbeatEnd::Exit(Exit::Displaced),
+            Err(PresenceError::Released) => return HeartbeatEnd::Exit(Exit::Released),
+            Err(PresenceError::Cleared) => return HeartbeatEnd::Cleared,
             Err(error) => warn!(%error, "heartbeat failed"),
         }
     }

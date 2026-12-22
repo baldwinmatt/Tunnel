@@ -173,24 +173,48 @@ impl Rig {
             limits: IotLimits::unlimited(),
             ..BrokerConfig::default()
         };
-        let mut rig = Self::start_offline_with(origin_port, config, Timing::default()).await;
+        let mut rig = Self::start_offline_with(origin_port, config, Timing::default(), false).await;
         rig.wait_until_ready().await;
         rig
     }
 
     pub async fn start_with_timing(origin_port: u16, timing: Timing) -> Self {
-        let mut rig = Self::start_offline_with(origin_port, BrokerConfig::default(), timing).await;
+        let mut rig =
+            Self::start_offline_with(origin_port, BrokerConfig::default(), timing, false).await;
         rig.wait_until_ready().await;
         rig
     }
 
     pub async fn start_offline(origin_port: u16) -> Self {
-        Self::start_offline_with(origin_port, BrokerConfig::default(), Timing::default()).await
+        Self::start_offline_with(
+            origin_port,
+            BrokerConfig::default(),
+            Timing::default(),
+            false,
+        )
+        .await
     }
 
-    async fn start_offline_with(origin_port: u16, config: BrokerConfig, timing: Timing) -> Self {
+    /// Like `start_offline`, as `tunnel --takeover` would run.
+    pub async fn start_offline_takeover(origin_port: u16) -> Self {
+        Self::start_offline_with(
+            origin_port,
+            BrokerConfig::default(),
+            Timing::default(),
+            true,
+        )
+        .await
+    }
+
+    async fn start_offline_with(
+        origin_port: u16,
+        config: BrokerConfig,
+        timing: Timing,
+        takeover: bool,
+    ) -> Self {
         let hub = Hub::new(config);
         let registry = StubRegistry::default();
+        registry.item.lock().unwrap().exists = true;
         let mut bridge_endpoint = hub.endpoint();
         bridge_endpoint.subscribe_now(&format!("t/v1/{NAME}/s/+"));
         let _ = &mut bridge_endpoint;
@@ -202,6 +226,7 @@ impl Rig {
         let (trigger, shutdown) = shutdown::channel();
         let supervisor = Supervisor {
             name: NAME.to_owned(),
+            takeover,
             connector,
             registry: registry.clone(),
             origin: Origin::new(origin_port),

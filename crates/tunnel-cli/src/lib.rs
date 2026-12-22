@@ -14,5 +14,6 @@ pub mod report;
 pub mod shutdown;
 pub mod stream;
 pub mod supervisor;
+pub mod table;
 pub mod timing;
 pub mod transport;
