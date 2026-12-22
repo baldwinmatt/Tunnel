@@ -11,6 +11,7 @@ import { allOf, poll, sleep, type DeployCheck } from "./support.ts";
 
 const MAX_STREAMS = 8;
 const HOLD_MS = 12_000;
+const WARM_UP_HOLD_MS = 1_500;
 const THROTTLED_TO = 1;
 const THROTTLE_TAKES_EFFECT_MS = 90_000;
 
@@ -50,6 +51,13 @@ export const edgeErrors: DeployCheck[] = [
     needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
+      // Every in-flight request occupies its own Bridge execution environment, so the 9th request
+      // would otherwise start a cold one, and its start-up would be timed against the 1 s limit.
+      await Promise.all(
+        Array.from({ length: MAX_STREAMS + 1 }, () =>
+          ctx.http(`/sleep/${WARM_UP_HOLD_MS}`).catch(() => undefined),
+        ),
+      );
       // Each holder's error is captured at creation, so one failing early cannot go unobserved.
       const holders = Array.from({ length: MAX_STREAMS }, () =>
         ctx.http(`/sleep/${HOLD_MS}`).then(
