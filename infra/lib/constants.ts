@@ -21,5 +21,13 @@ export const BRIDGE_ENTRY = fileURLToPath(
   new URL("../../lambdas/bridge/src/handler.ts", import.meta.url),
 );
 
+export const AUTH_ENTRY = fileURLToPath(
+  new URL("../../lambdas/auth/src/handler.ts", import.meta.url),
+);
+
+export const SEED_ENTRY = fileURLToPath(
+  new URL("../functions/kvs-seed/handler.ts", import.meta.url),
+);
+
 /** Bridge MQTT client ids start with this; Tunnel names are [a-z0-9-], so a CLI id can never match. */
 export const BRIDGE_CLIENT_PREFIX = "br_";

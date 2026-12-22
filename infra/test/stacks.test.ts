@@ -1,8 +1,12 @@
 import { existsSync, readFileSync } from "node:fs";
 import { Template, Match } from "aws-cdk-lib/assertions";
+import { build } from "esbuild";
 import { beforeAll, describe, expect, it } from "vitest";
 import { TunnelApp } from "../lib/app.ts";
 import { parseDeployConfig } from "../lib/config.ts";
+import { AUTH_ENTRY, SEED_ENTRY } from "../lib/constants.ts";
+import { MAX_FUNCTION_BYTES } from "../lib/edge-function.ts";
+import { BUNDLED_AWS_SDK } from "../lib/edge-signing-keys.ts";
 import { OFFLINE_ACCOUNT } from "../lib/offline.ts";
 
 const exampleConfig = parseDeployConfig(
@@ -24,16 +28,6 @@ function synth(overrides: Partial<typeof exampleConfig> = {}) {
 
 describe("stack skeleton", () => {
   const { app, edge, tunnel } = synth();
-
-  it("refuses a non-offline build without allowInsecureStub", () => {
-    expect(
-      () =>
-        new TunnelApp(
-          { ...exampleConfig, parentDomain: "example.invalid", parentZoneName: "example.invalid" },
-          { offline: false, skipBundling: true },
-        ),
-    ).toThrow(/INSECURE STUB/);
-  });
 
   it("has the two named stacks with termination protection", () => {
     expect(app.edgeStack.stackName).toBe("TunnelEdgeCert");
@@ -158,7 +152,7 @@ describe("stack skeleton", () => {
       );
       const actions = dynamo.flatMap(actionsOf).sort();
       expect(actions).toEqual(["dynamodb:BatchGetItem", "dynamodb:GetItem"]);
-      expect(JSON.stringify(tunnel.toJSON())).not.toMatch(/dynamodb:(Scan|Query|PutItem|\*)/);
+      expect(JSON.stringify(bridgeStatements())).not.toMatch(/dynamodb:(Scan|Query|PutItem|\*)/);
     });
 
     it("passes OWNER_EMAIL to the bridge", () => {
@@ -276,26 +270,14 @@ describe("stack skeleton", () => {
       }
     });
 
-    it("attaches the viewer-request stub to the Tunnel default behaviour only", () => {
-      tunnel.hasResourceProperties("AWS::CloudFront::Function", {
-        FunctionConfig: { Runtime: "cloudfront-js-2.0" },
-      });
-      const tunnelDistribution = distributions().find((config) =>
-        config.Aliases.includes("t.example.test"),
-      );
-      expect(tunnelDistribution.DefaultCacheBehavior.FunctionAssociations).toHaveLength(1);
-      expect(tunnelDistribution.DefaultCacheBehavior.FunctionAssociations[0].EventType).toBe(
-        "viewer-request",
-      );
-    });
-
     it("serves shared assets from the pages bucket under /_tunnel/assets/*", () => {
       const tunnelDistribution = distributions().find((config) =>
         config.Aliases.includes("t.example.test"),
       );
-      expect(
-        tunnelDistribution.CacheBehaviors.map((b: { PathPattern: string }) => b.PathPattern),
-      ).toEqual(["/_tunnel/assets/*"]);
+      const paths = tunnelDistribution.CacheBehaviors.map(
+        (b: { PathPattern: string }) => b.PathPattern,
+      );
+      expect(paths).toContain("/_tunnel/assets/*");
     });
   });
 
@@ -305,9 +287,9 @@ describe("stack skeleton", () => {
         (resource) => resource.Properties.DistributionConfig,
       );
 
-    it("serves index.html at the Auth distribution root", () => {
+    it("has no default root object on the Auth distribution, so / reaches the Auth Lambda", () => {
       const auth = distributions().find((config) => config.Aliases.includes("auth.t.example.test"));
-      expect(auth.DefaultRootObject).toBe("index.html");
+      expect(auth.DefaultRootObject).toBeUndefined();
     });
 
     it("sends HSTS and nosniff on every behaviour of both distributions", () => {
@@ -326,21 +308,6 @@ describe("stack skeleton", () => {
       }
     });
 
-    it("runs the stub on the default behaviour, overwriting identity headers", () => {
-      const tunnelDistribution = distributions().find((config) =>
-        config.Aliases.includes("t.example.test"),
-      );
-      const stubRef = tunnelDistribution.DefaultCacheBehavior.FunctionAssociations[0].FunctionARN;
-      const [stubId] = Object.entries(tunnel.findResources("AWS::CloudFront::Function")).find(
-        ([id]) => JSON.stringify(stubRef).includes(id),
-      )!;
-      const code = tunnel.toJSON().Resources[stubId].Properties.FunctionCode as string;
-      expect(code).toContain('delete request.headers["x-tunnel-user"]');
-      expect(code).toContain('delete request.headers["x-tunnel-host"]');
-      expect(code).toContain('request.headers["x-tunnel-user"] = ');
-      expect(code).toContain('request.headers["x-tunnel-host"] = ');
-    });
-
     it("reads the pages bucket only through OAC and never allows a wildcard principal", () => {
       for (const config of distributions()) {
         const origins = config.Origins.filter(
@@ -354,6 +321,190 @@ describe("stack skeleton", () => {
         for (const statement of policy.Properties.PolicyDocument.Statement) {
           if (statement.Effect !== "Allow") continue;
           expect(JSON.stringify(statement.Principal)).not.toMatch(/"\*"/);
+        }
+      }
+    });
+  });
+
+  describe("Tunnel stack: edge Function, signing keys and Auth routing", () => {
+    const distribution = (alias: string) =>
+      Object.values(tunnel.findResources("AWS::CloudFront::Distribution"))
+        .map((resource) => resource.Properties.DistributionConfig)
+        .find((config) => config.Aliases.includes(alias));
+    const tunnelDistribution = () => distribution("t.example.test");
+    const behaviours = (config: { DefaultCacheBehavior: object; CacheBehaviors?: object[] }) =>
+      [config.DefaultCacheBehavior, ...(config.CacheBehaviors ?? [])] as Array<{
+        PathPattern?: string;
+        TargetOriginId: string;
+        AllowedMethods: string[];
+        FunctionAssociations?: Array<{ EventType: string; FunctionARN: unknown }>;
+      }>;
+    const originFor = (
+      config: { Origins: Array<{ Id: string }> },
+      behaviour: { TargetOriginId: string },
+    ) =>
+      config.Origins.find((origin) => origin.Id === behaviour.TargetOriginId) as {
+        DomainName?: unknown;
+        OriginCustomHeaders?: Array<{ HeaderName: string; HeaderValue: unknown }>;
+        S3OriginConfig?: unknown;
+      };
+    const functions = () => Object.values(tunnel.findResources("AWS::CloudFront::Function"));
+    const functionCode = () =>
+      functions()
+        .map((fn) => fn.Properties.FunctionCode as string)
+        .find((code) => code.includes("tunnel-session-v1"))!;
+
+    it("associates one viewer-request Function with the default and every behaviour", () => {
+      tunnel.resourceCountIs("AWS::CloudFront::Function", 2);
+      const all = behaviours(tunnelDistribution());
+      expect(all.map((b) => b.PathPattern).sort()).toEqual(
+        [undefined, "/_tunnel/assets/*", "/_tunnel/grant", "/_tunnel/logout"].sort(),
+      );
+      const arns = new Set<string>();
+      for (const behaviour of all) {
+        expect(behaviour.FunctionAssociations).toHaveLength(1);
+        expect(behaviour.FunctionAssociations?.[0]?.EventType).toBe("viewer-request");
+        arns.add(JSON.stringify(behaviour.FunctionAssociations?.[0]?.FunctionARN));
+      }
+      expect(arns.size).toBe(1);
+    });
+
+    it("gives the Auth distribution its own header-scrubbing Function without the key store", () => {
+      const sessionArn = JSON.stringify(
+        behaviours(tunnelDistribution())[0]?.FunctionAssociations?.[0]?.FunctionARN,
+      );
+      const authBehaviours = behaviours(distribution("auth.t.example.test"));
+      expect(authBehaviours).toHaveLength(2);
+      for (const behaviour of authBehaviours) {
+        expect(behaviour.FunctionAssociations).toHaveLength(1);
+        expect(behaviour.FunctionAssociations?.[0]?.EventType).toBe("viewer-request");
+        expect(JSON.stringify(behaviour.FunctionAssociations?.[0]?.FunctionARN)).not.toBe(
+          sessionArn,
+        );
+      }
+      const scrubber = functions().find(
+        (fn) => !fn.Properties.FunctionConfig.KeyValueStoreAssociations,
+      );
+      expect(scrubber?.Properties.FunctionCode).toContain("not_found");
+      expect(functions()).toHaveLength(2);
+    });
+
+    it("keeps the public assets path on the pages bucket as its only origin", () => {
+      const config = tunnelDistribution();
+      const assets = behaviours(config).find((b) => b.PathPattern === "/_tunnel/assets/*")!;
+      const origin = originFor(config, assets);
+      expect(origin.S3OriginConfig).toBeDefined();
+      expect(origin.OriginCustomHeaders).toBeUndefined();
+    });
+
+    it.each([
+      ["seeding", SEED_ENTRY],
+      ["Auth", AUTH_ENTRY],
+    ])("bundles the AWS SDK client and SigV4A signer into the %s Lambda", async (_name, entry) => {
+      expect(BUNDLED_AWS_SDK.externalModules).toEqual([]);
+      const result = await build({
+        entryPoints: [entry],
+        bundle: true,
+        write: false,
+        platform: "node",
+        target: "node22",
+        format: "cjs",
+        external: BUNDLED_AWS_SDK.externalModules,
+      });
+      const output = result.outputFiles[0]?.text ?? "";
+      expect(output).not.toMatch(/[=(]\s*require\("@aws-sdk\//);
+      expect(output).toContain("AWS4-ECDSA-P256-SHA256");
+    });
+
+    it("deploys the real Auth handler with no placeholder and no Cognito values guessed", () => {
+      const [, fn] = authFunction();
+      expect(fn.Properties.Handler).toBe("index.handler");
+      expect(JSON.stringify(tunnel.toJSON())).not.toContain("auth not built");
+      expect(
+        Object.keys(fn.Properties.Environment.Variables).filter((k) => k.startsWith("COGNITO")),
+      ).toEqual([]);
+    });
+
+    it("exposes the key store ARN for the CLI", () => {
+      expect(tunnel.toJSON().Outputs).toHaveProperty("SigningKeyStoreArn");
+    });
+
+    const authFunction = () =>
+      Object.entries(tunnel.findResources("AWS::Lambda::Function")).find(([, fn]) =>
+        Boolean(fn.Properties.Environment?.Variables?.KVS_ARN),
+      )!;
+
+    it("runs the Auth Lambda with its environment and a NONE-auth Function URL", () => {
+      const [, fn] = authFunction();
+      expect(Object.keys(fn.Properties.Environment.Variables)).toEqual(
+        expect.arrayContaining([
+          "PARENT_DOMAIN",
+          "LOGIN_HOST",
+          "OWNER_EMAIL",
+          "TABLE_NAME",
+          "INGRESS_SECRET_ARN",
+          "KVS_ARN",
+        ]),
+      );
+      expect(fn.Properties.Environment.Variables.PARENT_DOMAIN).toBe("example.test");
+      expect(fn.Properties.Environment.Variables.LOGIN_HOST).toBe("auth.t.example.test");
+      expect(fn.Properties.ReservedConcurrentExecutions).toBeUndefined();
+      tunnel.resourceCountIs("AWS::Lambda::Url", 2);
+    });
+
+    it("lets the Auth Lambda read keys but never write them", () => {
+      const [id] = authFunction();
+      const roleId = id.replace(/^(\w+?)[A-F0-9]{8}$/, "$1");
+      const policies = Object.values(tunnel.findResources("AWS::IAM::Policy")).filter((policy) =>
+        JSON.stringify(policy).includes(`${roleId}ServiceRole`),
+      );
+      const actions = policies.flatMap((policy) =>
+        (
+          policy.Properties.PolicyDocument.Statement as Array<{ Action: string | string[] }>
+        ).flatMap((statement) => [statement.Action].flat()),
+      );
+      expect(actions).toContain("cloudfront-keyvaluestore:GetKey");
+      expect(actions.filter((a) => a.startsWith("cloudfront-keyvaluestore:"))).toEqual([
+        "cloudfront-keyvaluestore:GetKey",
+      ]);
+      expect(actions).toEqual(expect.arrayContaining(["dynamodb:GetItem", "dynamodb:PutItem"]));
+      expect(actions.filter((a) => /dynamodb:(Scan|Query|Delete|Update|\*)/.test(a))).toEqual([]);
+      expect(actions).toContain("secretsmanager:GetSecretValue");
+    });
+
+    it("routes only grant and logout to the Auth Lambda on the Tunnel distribution", () => {
+      const config = tunnelDistribution();
+      for (const behaviour of behaviours(config)) {
+        const origin = originFor(config, behaviour);
+        const toAuth = JSON.stringify(origin.DomainName ?? "").includes("AuthFunctionUrl");
+        expect(toAuth).toBe(
+          behaviour.PathPattern === "/_tunnel/grant" || behaviour.PathPattern === "/_tunnel/logout",
+        );
+        if (toAuth) expect(behaviour.AllowedMethods).toEqual(["GET", "HEAD"]);
+      }
+    });
+
+    it("makes the Auth Lambda the default origin of the Auth distribution", () => {
+      const config = distribution("auth.t.example.test");
+      const [defaultBehaviour] = behaviours(config);
+      const origin = originFor(config, defaultBehaviour!);
+      expect(JSON.stringify(origin.DomainName)).toContain("AuthFunctionUrl");
+      const assets = behaviours(config).find((b) => b.PathPattern === "/_tunnel/assets/*");
+      expect(originFor(config, assets!).S3OriginConfig).toBeDefined();
+    });
+
+    it("sends the ingress secret header to every Auth Lambda origin", () => {
+      for (const alias of ["t.example.test", "auth.t.example.test"]) {
+        const config = distribution(alias);
+        const authOrigins = config.Origins.filter((origin: { DomainName: unknown }) =>
+          JSON.stringify(origin.DomainName).includes("AuthFunctionUrl"),
+        );
+        expect(authOrigins.length).toBeGreaterThan(0);
+        for (const origin of authOrigins) {
+          const header = origin.OriginCustomHeaders.find(
+            (entry: { HeaderName: string }) => entry.HeaderName === "x-tunnel-ingress",
+          );
+          expect(JSON.stringify(header.HeaderValue)).toContain("{{resolve:secretsmanager:");
         }
       }
     });

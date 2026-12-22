@@ -12,8 +12,6 @@ export interface BuildOptions {
   offline: boolean;
   /** Skip esbuild bundling of Lambda code (tests). */
   skipBundling?: boolean;
-  /** Acknowledges that the viewer-request Function does not verify the Session (until P9). */
-  allowInsecureStub?: boolean;
 }
 
 export class TunnelApp extends App {
@@ -23,7 +21,6 @@ export class TunnelApp extends App {
   constructor(config: DeployConfig, options: BuildOptions) {
     assertBuildAllowed({
       offline: options.offline,
-      allowInsecureStub: options.allowInsecureStub ?? false,
       bridgeEntryExists: existsSync(BRIDGE_ENTRY),
     });
     super(options.skipBundling ? { context: { "aws:cdk:bundling-stacks": [] } } : {});

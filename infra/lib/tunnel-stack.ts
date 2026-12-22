@@ -26,7 +26,10 @@ import * as secretsmanager from "aws-cdk-lib/aws-secretsmanager";
 import * as cr from "aws-cdk-lib/custom-resources";
 import type { Construct } from "constructs";
 import type { DeployConfig } from "./config.ts";
+import { authViewerRequestSource, viewerRequestSource } from "./edge-function.ts";
+import { BUNDLED_AWS_SDK, SigningKeyStore } from "./edge-signing-keys.ts";
 import {
+  AUTH_ENTRY,
   BRIDGE_CLIENT_PREFIX,
   BRIDGE_ENTRY,
   INGRESS_HEADER,
@@ -37,12 +40,10 @@ import {
 } from "./constants.ts";
 
 const REPO_LOCKFILE = fileURLToPath(new URL("../../package-lock.json", import.meta.url));
-const VIEWER_REQUEST_STUB = fileURLToPath(
-  new URL("../functions/viewer-request-stub.js", import.meta.url),
-);
 const PAGES_DIR = fileURLToPath(new URL("../../pages", import.meta.url));
 
 const ASSETS_PATH = "/_tunnel/assets/*";
+const AUTH_ROUTE_PATHS = ["/_tunnel/grant", "/_tunnel/logout"];
 const BRIDGE_ORIGIN_TIMEOUT = Duration.seconds(60);
 
 /** Statuses whose CloudFront error cache must be off so a transient failure never sticks. */
@@ -67,6 +68,10 @@ export class TunnelStack extends Stack {
     this.createCliIotPolicy();
     this.createLifecycleRulePlaceholder();
 
+    const signingKeys = new SigningKeyStore(this, "SigningKeys", {
+      depsLockFilePath: REPO_LOCKFILE,
+    });
+
     const bridgeUrl = this.createBridge({
       config,
       table,
@@ -74,14 +79,17 @@ export class TunnelStack extends Stack {
       ingressSecret,
       iotEndpoint,
     });
+    const authUrl = this.createAuth({ config, table, ingressSecret, signingKeys, domain });
 
+    // CloudFormation resolves this reference at deploy time; the secret value is never in the template.
+    const ingressHeaders = {
+      [INGRESS_HEADER]: ingressHeaderValue(ingressSecret, config.ingressSecretVersion),
+    };
     const bridgeOrigin = new origins.FunctionUrlOrigin(bridgeUrl, {
       readTimeout: BRIDGE_ORIGIN_TIMEOUT,
-      customHeaders: {
-        // CloudFormation resolves this reference at deploy time; the secret value is never in the template.
-        [INGRESS_HEADER]: ingressHeaderValue(ingressSecret, config.ingressSecretVersion),
-      },
+      customHeaders: ingressHeaders,
     });
+    const authOrigin = new origins.FunctionUrlOrigin(authUrl, { customHeaders: ingressHeaders });
     const pagesOrigin = origins.S3BucketOrigin.withOriginAccessControl(pagesBucket);
 
     const securityHeaders = new cloudfront.ResponseHeadersPolicy(this, "SecurityHeaders", {
@@ -95,11 +103,35 @@ export class TunnelStack extends Stack {
       },
     });
 
-    const viewerRequestStub = new cloudfront.Function(this, "ViewerRequestStub", {
-      code: cloudfront.FunctionCode.fromFile({ filePath: VIEWER_REQUEST_STUB }),
+    const viewerRequest = new cloudfront.Function(this, "ViewerRequest", {
+      code: cloudfront.FunctionCode.fromInline(viewerRequestSource(domain)),
       runtime: cloudfront.FunctionRuntime.JS_2_0,
-      comment: "INSECURE STUB: cookie presence only, no HMAC check. Replaced by P9.",
+      keyValueStore: signingKeys.store,
+      comment: "Verifies the Session, overwrites identity headers, redirects to login",
     });
+    const authViewerRequest = new cloudfront.Function(this, "AuthViewerRequest", {
+      code: cloudfront.FunctionCode.fromInline(authViewerRequestSource()),
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      comment: "Strips proxy identity headers and keeps Tunnel-host routes off the login host",
+    });
+    const authFunctionAssociations = [
+      { function: authViewerRequest, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+    ];
+    const functionAssociations = [
+      { function: viewerRequest, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+    ];
+    const authRoutes = Object.fromEntries(
+      AUTH_ROUTE_PATHS.map((path) => [
+        path,
+        {
+          origin: authOrigin,
+          ...sharedBehaviorProps(securityHeaders),
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+          originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+          functionAssociations,
+        },
+      ]),
+    );
 
     const tunnelDistribution = new cloudfront.Distribution(this, "TunnelDistribution", {
       ...sharedDistributionProps(props.certificate),
@@ -109,24 +141,35 @@ export class TunnelStack extends Stack {
         ...sharedBehaviorProps(securityHeaders),
         allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-        functionAssociations: [
-          {
-            function: viewerRequestStub,
-            eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
-          },
-        ],
+        functionAssociations,
       },
       additionalBehaviors: {
-        [ASSETS_PATH]: { origin: pagesOrigin, ...sharedBehaviorProps(securityHeaders) },
+        [ASSETS_PATH]: {
+          origin: pagesOrigin,
+          ...sharedBehaviorProps(securityHeaders),
+          functionAssociations,
+        },
+        ...authRoutes,
       },
     });
 
-    // Placeholder until P8 adds the Auth Lambda origin; the host serves only static pages.
     const authDistribution = new cloudfront.Distribution(this, "AuthDistribution", {
       ...sharedDistributionProps(props.certificate),
       domainNames: [`auth.${domain}`],
-      defaultRootObject: "index.html",
-      defaultBehavior: { origin: pagesOrigin, ...sharedBehaviorProps(securityHeaders) },
+      defaultBehavior: {
+        origin: authOrigin,
+        ...sharedBehaviorProps(securityHeaders),
+        allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+        functionAssociations: authFunctionAssociations,
+      },
+      additionalBehaviors: {
+        [ASSETS_PATH]: {
+          origin: pagesOrigin,
+          ...sharedBehaviorProps(securityHeaders),
+          functionAssociations: authFunctionAssociations,
+        },
+      },
     });
 
     this.createAliasRecords(props.zone, domain, tunnelDistribution, authDistribution);
@@ -137,6 +180,7 @@ export class TunnelStack extends Stack {
     new CfnOutput(this, "IotDataEndpoint", { value: iotEndpoint });
     new CfnOutput(this, "RegistryTableName", { value: table.tableName });
     new CfnOutput(this, "SchemaVersion", { value: SCHEMA_VERSION });
+    new CfnOutput(this, "SigningKeyStoreArn", { value: signingKeys.store.keyValueStoreArn });
   }
 
   private createRegistryTable(): dynamodb.Table {
@@ -334,6 +378,54 @@ export class TunnelStack extends Stack {
       authType: lambda.FunctionUrlAuthType.NONE,
       invokeMode: lambda.InvokeMode.RESPONSE_STREAM,
     });
+  }
+
+  private createAuth(deps: {
+    config: DeployConfig;
+    table: dynamodb.Table;
+    ingressSecret: secretsmanager.Secret;
+    signingKeys: SigningKeyStore;
+    domain: string;
+  }): lambda.FunctionUrl {
+    const common = {
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.ARM_64,
+      memorySize: 256,
+      timeout: Duration.seconds(10),
+      logGroup: new logs.LogGroup(this, "AuthLogs", {
+        retention: logs.RetentionDays.TWO_WEEKS,
+        removalPolicy: RemovalPolicy.DESTROY,
+      }),
+      environment: {
+        PARENT_DOMAIN: deps.config.parentDomain,
+        LOGIN_HOST: `auth.${deps.domain}`,
+        OWNER_EMAIL: deps.config.ownerEmail,
+        TABLE_NAME: deps.table.tableName,
+        INGRESS_SECRET_ARN: deps.ingressSecret.secretArn,
+        INGRESS_HEADER,
+        KVS_ARN: deps.signingKeys.store.keyValueStoreArn,
+      },
+    };
+
+    const auth = new NodejsFunction(this, "Auth", {
+      ...common,
+      entry: AUTH_ENTRY,
+      handler: "handler",
+      depsLockFilePath: REPO_LOCKFILE,
+      bundling: BUNDLED_AWS_SDK,
+    });
+
+    auth.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["dynamodb:GetItem", "dynamodb:PutItem"],
+        resources: [deps.table.tableArn],
+      }),
+    );
+    deps.ingressSecret.grantRead(auth);
+    deps.signingKeys.grantRead(auth);
+
+    // Auth NONE for the same reason as the bridge: the secret origin header is the gate.
+    return auth.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.NONE });
   }
 
   private createAliasRecords(

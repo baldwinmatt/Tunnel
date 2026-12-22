@@ -3,28 +3,18 @@ import { assertBuildAllowed } from "../lib/guards.ts";
 import { isOfflineConfig } from "../lib/offline.ts";
 
 describe("assertBuildAllowed", () => {
-  it("allows offline synth with the stub and without a bridge", () => {
-    expect(() =>
-      assertBuildAllowed({ offline: true, allowInsecureStub: false, bridgeEntryExists: false }),
-    ).not.toThrow();
+  it("allows offline synth without either handler", () => {
+    expect(() => assertBuildAllowed({ offline: true, bridgeEntryExists: false })).not.toThrow();
   });
 
-  it("refuses a real deploy without allowInsecureStub, naming P9", () => {
-    expect(() =>
-      assertBuildAllowed({ offline: false, allowInsecureStub: false, bridgeEntryExists: true }),
-    ).toThrow(/INSECURE STUB.*P9.*allowInsecureStub=true/s);
-  });
-
-  it("allows a real deploy that opts in and has a bridge", () => {
-    expect(() =>
-      assertBuildAllowed({ offline: false, allowInsecureStub: true, bridgeEntryExists: true }),
-    ).not.toThrow();
+  it("allows a real deploy when the bridge handler exists", () => {
+    expect(() => assertBuildAllowed({ offline: false, bridgeEntryExists: true })).not.toThrow();
   });
 
   it("refuses a real deploy without the bridge handler", () => {
-    expect(() =>
-      assertBuildAllowed({ offline: false, allowInsecureStub: true, bridgeEntryExists: false }),
-    ).toThrow(/handler\.ts is missing/);
+    expect(() => assertBuildAllowed({ offline: false, bridgeEntryExists: false })).toThrow(
+      /bridge\/src\/handler\.ts is missing/,
+    );
   });
 });
 
