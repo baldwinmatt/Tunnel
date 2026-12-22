@@ -101,5 +101,7 @@ export class TunnelEdgeLogsStack extends Stack {
     });
     // The destination must not exist before the bucket policy lets the delivery service write to it.
     delivery.node.addDependency(bucket);
+    // The source is named by a literal string, so CloudFormation sees no reference to order on.
+    delivery.node.addDependency(source);
   }
 }

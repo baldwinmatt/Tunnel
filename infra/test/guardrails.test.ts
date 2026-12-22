@@ -349,6 +349,23 @@ describe("guardrails: CloudFront access logs", () => {
     }
   });
 
+  it("creates each delivery only after its source, which it names by a literal string", () => {
+    const resources = logs.toJSON().Resources as Record<
+      string,
+      { Type: string; DependsOn?: string[]; Properties?: Record<string, any> }
+    >;
+    const deliveries = Object.values(resources).filter((r) => r.Type === "AWS::Logs::Delivery");
+    expect(deliveries).toHaveLength(2);
+    for (const delivery of deliveries) {
+      const [sourceId] = Object.entries(resources).find(
+        ([, r]) =>
+          r.Type === "AWS::Logs::DeliverySource" &&
+          r.Properties?.Name === delivery.Properties?.DeliverySourceName,
+      )!;
+      expect(delivery.DependsOn).toContain(sourceId);
+    }
+  });
+
   it("selects exactly the nine allowed fields and none that carry query, cookie, referer or agent", () => {
     const allowed = [
       "timestamp",

@@ -369,6 +369,21 @@ describe("stack skeleton", () => {
       expect(arns.size).toBe(1);
     });
 
+    it("creates the Session Function only after the signing keys are seeded", () => {
+      const resources = tunnel.toJSON().Resources as Record<
+        string,
+        { Type: string; DependsOn?: string[] }
+      >;
+      const idOf = (type: string, pattern: RegExp) =>
+        Object.keys(resources).filter((id) => resources[id]?.Type === type && pattern.test(id));
+      const [viewerRequest] = idOf("AWS::CloudFront::Function", /^ViewerRequest/);
+      const [store] = idOf("AWS::CloudFront::KeyValueStore", /^SigningKeysStore/);
+      const [seed] = idOf("AWS::CloudFormation::CustomResource", /^SigningKeysSeed/);
+      const dependsOn = resources[viewerRequest!]?.DependsOn ?? [];
+      expect(dependsOn).toContain(seed);
+      expect(JSON.stringify(resources[seed!])).toContain(store!);
+    });
+
     it("gives the Auth distribution its own header-scrubbing Function without the key store", () => {
       const sessionArn = JSON.stringify(
         behaviours(tunnelDistribution())[0]?.FunctionAssociations?.[0]?.FunctionARN,

@@ -134,6 +134,9 @@ export class Identity extends Construct {
     this.allowSigningKeyRotation(props.signingKeys);
     new cognito.CfnIdentityPoolRoleAttachment(this, "RoleMapping", {
       identityPoolId: this.identityPool.ref,
+      // Cognito requires `roles`. It is the fallback for an identity that no mapping covers, so it
+      // must grant nothing: the Owner role is reachable only through the Rules mapping below.
+      roles: { authenticated: this.createUnmappedRole().roleArn },
       roleMappings: {
         // The key is only a label: `identityProvider` names the provider.
         CliClient: {
@@ -223,17 +226,28 @@ export class Identity extends Construct {
     });
   }
 
+  private authenticatedIdentityPrincipal(): iam.FederatedPrincipal {
+    return new iam.FederatedPrincipal(
+      "cognito-identity.amazonaws.com",
+      {
+        StringEquals: { "cognito-identity.amazonaws.com:aud": this.identityPool.ref },
+        "ForAnyValue:StringLike": { "cognito-identity.amazonaws.com:amr": "authenticated" },
+      },
+      "sts:AssumeRoleWithWebIdentity",
+    );
+  }
+
+  private createUnmappedRole(): iam.Role {
+    return new iam.Role(this, "UnmappedRole", {
+      assumedBy: this.authenticatedIdentityPrincipal(),
+      description: "Permits nothing: the identity pool's default for an identity no Rule maps.",
+    });
+  }
+
   private createOwnerRole(table: dynamodb.ITable): iam.Role {
     const stack = Stack.of(this);
     const role = new iam.Role(this, "OwnerRole", {
-      assumedBy: new iam.FederatedPrincipal(
-        "cognito-identity.amazonaws.com",
-        {
-          StringEquals: { "cognito-identity.amazonaws.com:aud": this.identityPool.ref },
-          "ForAnyValue:StringLike": { "cognito-identity.amazonaws.com:amr": "authenticated" },
-        },
-        "sts:AssumeRoleWithWebIdentity",
-      ),
+      assumedBy: this.authenticatedIdentityPrincipal(),
       description: "The Owner's CLI: IoT on the Tunnel topics and the registry table.",
     });
     const iotArn = (resource: string) =>
