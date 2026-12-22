@@ -41,6 +41,7 @@ export interface Ctx {
 
 const ONLINE_LINE = /state: online/;
 const ONLINE_TIMEOUT_MS = 90_000;
+const NAME_HELD_LINE = /already online elsewhere/;
 
 export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
   const awsEnv: NodeJS.ProcessEnv = {
@@ -87,6 +88,9 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
     try {
       await cli.waitForLine(ONLINE_LINE, ONLINE_TIMEOUT_MS);
     } catch (error) {
+      const held = cli.lines.find((line) => NAME_HELD_LINE.test(line));
+      if (held !== undefined)
+        throw new Error(`${held} (stop the other CLI or wait for the lease to expire)`);
       const tail = cli.lines.slice(-5).join(" | ");
       throw new Error(
         `the CLI did not come online: ${(error as Error).message}; last output: ${tail}`,

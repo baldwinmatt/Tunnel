@@ -80,3 +80,11 @@ describe("fixture Origin", () => {
     expect(page).toContain("multipart/form-data");
   });
 });
+
+describe("fixture Origin port clash", () => {
+  it("names the port and the setting when it is already in use", async () => {
+    await expect(startFixture({ id: "B", port: fixture.port })).rejects.toThrow(
+      new RegExp(`port ${fixture.port} is in use by another process.*FIXTURE_PORT`),
+    );
+  });
+});

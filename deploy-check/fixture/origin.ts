@@ -42,7 +42,18 @@ export async function startFixture(options: { id: string; port: number }): Promi
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
   });
-  await new Promise<void>((resolve) => server.listen(options.port, "127.0.0.1", resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", (error: NodeJS.ErrnoException) => {
+      reject(
+        error.code === "EADDRINUSE"
+          ? new Error(
+              `port ${options.port} is in use by another process: stop it or set FIXTURE_PORT to a free port`,
+            )
+          : error,
+      );
+    });
+    server.listen(options.port, "127.0.0.1", resolve);
+  });
 
   return {
     port: (server.address() as AddressInfo).port,
@@ -201,6 +212,11 @@ function delay(ms: number): Promise<void> {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const port = Number(process.argv[2] ?? 18080);
-  const fixture = await startFixture({ id: process.argv[3] ?? "fixture", port });
-  console.log(`fixture Origin listening on http://127.0.0.1:${fixture.port}`);
+  try {
+    const fixture = await startFixture({ id: process.argv[3] ?? "fixture", port });
+    console.log(`fixture Origin listening on http://127.0.0.1:${fixture.port}`);
+  } catch (error) {
+    console.error(`fixture: ${(error as Error).message}`);
+    process.exit(1);
+  }
 }
