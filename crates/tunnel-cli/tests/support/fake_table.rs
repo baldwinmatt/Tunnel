@@ -212,11 +212,39 @@ fn placeholders(expression: &str, prefix: char) -> BTreeSet<String> {
         .collect()
 }
 
+/// A few of DynamoDB's reserved words that an attribute here could be mistaken
+/// for; DynamoDB refuses them unless aliased with `#name`.
+const RESERVED_WORDS: [&str; 14] = [
+    "STATE",
+    "NAME",
+    "STATUS",
+    "DATA",
+    "TTL",
+    "VALUE",
+    "VALUES",
+    "KEY",
+    "KEYS",
+    "TYPE",
+    "USER",
+    "SIZE",
+    "ROLE",
+    "TIMESTAMP",
+];
+
 fn check_placeholders(write: &Write) {
     let mut expression = write.condition.clone().unwrap_or_default();
     if let Action::Update(update) = &write.action {
         expression.push(' ');
         expression.push_str(update);
+    }
+    for token in tokens(&expression) {
+        if let Token::Word(word) = token {
+            assert!(
+                !RESERVED_WORDS.contains(&word.to_ascii_uppercase().as_str())
+                    || word.starts_with(['#', ':']),
+                "`{word}` is a DynamoDB reserved word and needs an alias in {expression}"
+            );
+        }
     }
     let carried_values: BTreeSet<String> = write.values.keys().cloned().collect();
     assert_eq!(
