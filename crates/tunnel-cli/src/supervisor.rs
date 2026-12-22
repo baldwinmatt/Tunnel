@@ -3,9 +3,11 @@
 //! fresh generation, claims it, connects, subscribes, marks the Tunnel ready
 //! and then serves until the connection is lost.
 
+use std::time::Duration;
+
 use rand::Rng;
 use thiserror::Error;
-use tokio::time::{interval, sleep, MissedTickBehavior};
+use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tracing::{info, warn};
 
 use crate::backoff::Backoff;
@@ -14,6 +16,7 @@ use crate::origin::Origin;
 use crate::registry::{PresenceError, Registry, HEARTBEAT_INTERVAL};
 use crate::report::{ConnectionState, Reporter};
 use crate::shutdown::Shutdown;
+use crate::timing::Timing;
 use crate::transport::{client_id, request_topic, Connector, Transport, TransportError};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +38,7 @@ pub struct Supervisor<C, R> {
     pub registry: R,
     pub origin: Origin,
     pub reporter: Reporter,
+    pub timing: Timing,
 }
 
 /// A fresh random generation: never a counter, so it cannot repeat after the
@@ -47,36 +51,61 @@ pub fn new_generation() -> String {
 enum Attempt {
     Ended(Exit),
     /// The attempt failed before or while serving; reconnect after a backoff.
-    /// `claimed` says whether this attempt's generation reached the registry.
     Retry {
-        claimed: bool,
         was_online: bool,
     },
+    /// The connection was retired on schedule and is healthy: claim its
+    /// replacement now, with no backoff.
+    Refresh,
 }
+
+/// Generations this CLI may have written. A claim cut short by Ctrl-C may or
+/// may not have landed, so the one in flight is cleared too.
+#[derive(Default)]
+struct Held {
+    confirmed: Option<String>,
+    pending: Option<String>,
+}
+
+/// How long shutdown waits for the presence clear before leaving it to the
+/// lease; Ctrl-C must not hang on an unreachable registry.
+const CLEAR_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl<C: Connector, R: Registry> Supervisor<C, R> {
     pub async fn run(mut self, mut shutdown: Shutdown) -> Result<Exit, SupervisorError> {
+        let mut held = Held::default();
+        let exit = self.serve(&mut held, &mut shutdown).await?;
+        if exit == Exit::Shutdown {
+            // Best effort: a lost condition or a slow registry leaves the lease to expire.
+            for generation in held.confirmed.iter().chain(&held.pending) {
+                let _ = timeout(CLEAR_TIMEOUT, self.registry.clear(&self.name, generation)).await;
+            }
+        }
+        Ok(exit)
+    }
+
+    async fn serve(
+        &mut self,
+        held: &mut Held,
+        shutdown: &mut Shutdown,
+    ) -> Result<Exit, SupervisorError> {
         let mut backoff = Backoff::default();
-        let mut previous_generation: Option<String> = None;
         self.reporter.state(ConnectionState::Connecting);
 
         loop {
             let generation = new_generation();
             let attempt = tokio::select! {
-                attempt = self.attempt(&generation, previous_generation.as_deref(), shutdown.clone()) => attempt?,
+                attempt = self.attempt(&generation, held, shutdown.clone()) => attempt?,
                 () = shutdown.requested() => return Ok(Exit::Shutdown),
             };
             let was_online = match attempt {
                 Attempt::Ended(exit) => return Ok(exit),
-                Attempt::Retry {
-                    claimed,
-                    was_online,
-                } => {
-                    if claimed {
-                        previous_generation = Some(generation);
-                    }
-                    was_online
+                Attempt::Refresh => {
+                    backoff.reset();
+                    self.reporter.state(ConnectionState::Connecting);
+                    continue;
                 }
+                Attempt::Retry { was_online } => was_online,
             };
             if was_online {
                 backoff.reset();
@@ -95,23 +124,29 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
     async fn attempt(
         &mut self,
         generation: &str,
-        previous: Option<&str>,
+        held: &mut Held,
         shutdown: Shutdown,
     ) -> Result<Attempt, SupervisorError> {
-        match self.registry.claim(&self.name, generation, previous).await {
-            Ok(()) => {}
-            Err(PresenceError::NameInUse) if previous.is_some() => {
+        held.pending = Some(generation.to_owned());
+        let claim = self
+            .registry
+            .claim(&self.name, generation, held.confirmed.as_deref())
+            .await;
+        match claim {
+            Ok(()) => {
+                held.confirmed = held.pending.take();
+            }
+            Err(PresenceError::NameInUse) if held.confirmed.is_some() => {
+                held.pending = None;
                 return Ok(Attempt::Ended(Exit::Displaced));
             }
             Err(PresenceError::NameInUse) => {
+                held.pending = None;
                 return Err(SupervisorError::NameInUse(self.name.clone()));
             }
             Err(error) => {
                 warn!(%error, "claim failed");
-                return Ok(Attempt::Retry {
-                    claimed: false,
-                    was_online: false,
-                });
+                return Ok(Attempt::Retry { was_online: false });
             }
         }
         let mut transport = match self
@@ -122,10 +157,7 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
             Ok(transport) => transport,
             Err(error) => {
                 warn!(%error, "connect failed");
-                return Ok(Attempt::Retry {
-                    claimed: true,
-                    was_online: false,
-                });
+                return Ok(Attempt::Retry { was_online: false });
             }
         };
         let topic = request_topic(&self.name, generation);
@@ -143,10 +175,7 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                 ReadyError::Presence(PresenceError::Released) => Attempt::Ended(Exit::Released),
                 other => {
                     warn!(error = %other, "could not become ready");
-                    Attempt::Retry {
-                        claimed: true,
-                        was_online: false,
-                    }
+                    Attempt::Retry { was_online: false }
                 }
             });
         }
@@ -158,6 +187,7 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
             self.name.clone(),
             self.origin.clone(),
             self.reporter.clone(),
+            self.timing,
         );
         let serving = connection.run(from_streams, shutdown);
         let heartbeats = heartbeat(&self.registry, &self.name, generation);
@@ -167,7 +197,11 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                 ConnectionEnd::Shutdown => Attempt::Ended(Exit::Shutdown),
                 ConnectionEnd::Lost => {
                     warn!("connection lost");
-                    Attempt::Retry { claimed: true, was_online: true }
+                    Attempt::Retry { was_online: true }
+                }
+                ConnectionEnd::Refresh => {
+                    info!("replacing the connection before its credentials expire");
+                    Attempt::Refresh
                 }
             }),
             exit = &mut heartbeats => Ok(Attempt::Ended(exit)),

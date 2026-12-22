@@ -28,7 +28,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_QUEUE: usize = 64;
-const INCOMING_QUEUE: usize = 64;
+const INCOMING_QUEUE: usize = 128;
 /// Largest packet accepted or sent: a frame is at most 100 KB plus the topic.
 const MAX_PACKET_BYTES: usize = 128 * 1024;
 
@@ -292,6 +292,7 @@ impl Transport for MqttTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tunnel_proto::limits::{MAX_STREAMS, MAX_UPLOADS, SEND_WINDOW};
 
     fn message(n: u8) -> Driven {
         Driven::Message {
@@ -308,7 +309,7 @@ mod tests {
         }
         assert!(
             !forward(&events_tx, message(0)),
-            "the 65th event must not wait"
+            "an event past the queue must not wait"
         );
         drop(events_tx);
 
@@ -320,6 +321,23 @@ mod tests {
             delivered, INCOMING_QUEUE,
             "queued events are still delivered, then the channel closes"
         );
+    }
+
+    #[tokio::test]
+    async fn the_worst_burst_the_admission_caps_allow_fits_with_double_headroom() {
+        // Uploads hold a head, a full send window of DATA and END each; the
+        // other streams a head and END. Every stream may also have three PINGs
+        // (the 45 s lease at one per 15 s) and two ACKs queued behind a slow publish.
+        let uploads = MAX_UPLOADS * (1 + SEND_WINDOW as usize + 1);
+        let others = (MAX_STREAMS - MAX_UPLOADS) * 2;
+        let controls = MAX_STREAMS * (3 + 2);
+        let worst = uploads + others + controls;
+        assert!(INCOMING_QUEUE >= 2 * worst, "worst case {worst} frames");
+
+        let (events_tx, _events) = mpsc::channel(INCOMING_QUEUE);
+        for n in 0..worst {
+            assert!(forward(&events_tx, message(n as u8)), "dropped event {n}");
+        }
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ use tunnel_proto::seq::{Arrival, Receiver, SeqError};
 
 use crate::origin::{response_header_pairs, Origin, OriginError, OriginRequest, OriginResponse};
 use crate::report::Reporter;
+use crate::timing::Timing;
 
 /// Cumulative `ACK`s for the request body go out once this many content
 /// frames have arrived since the last one.
@@ -57,6 +58,7 @@ pub struct StreamTask {
     /// True while the connection task can take more response bytes.
     pub writable: watch::Receiver<bool>,
     pub reporter: Reporter,
+    pub timing: Timing,
 }
 
 /// Why a stream stopped before its response ended.
@@ -161,15 +163,19 @@ impl StreamTask {
     /// few frames.
     async fn receive_request(&mut self) -> Result<Bytes, Failure> {
         let epoch = Instant::now();
-        let deadline = epoch + REQUEST_COMPLETE_TIMEOUT;
+        let deadline = epoch + self.timing.wall(REQUEST_COMPLETE_TIMEOUT);
         let mut receiver: Receiver<(FrameType, Vec<u8>)> = Receiver::new();
-        let mut gap_check = interval(GAP_CHECK_INTERVAL);
+        let mut gap_check = interval(self.timing.wall(GAP_CHECK_INTERVAL));
         gap_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut body: Vec<u8> = Vec::new();
         let mut last_acked = 0;
 
         receiver
-            .accept(0, (FrameType::ReqHead, Vec::new()), epoch.elapsed())
+            .accept(
+                0,
+                (FrameType::ReqHead, Vec::new()),
+                self.protocol_elapsed(epoch),
+            )
             .map_err(|e| seq_failure(&e))?;
         self.send(StreamOut::Ack(0)).await;
 
@@ -183,7 +189,7 @@ impl StreamTask {
                         Inbound::Cancel => return Err(Failure::Cancelled),
                     };
                     let arrival = receiver
-                        .accept(seq, (kind, payload), epoch.elapsed())
+                        .accept(seq, (kind, payload), self.protocol_elapsed(epoch))
                         .map_err(|e| seq_failure(&e))?;
                     let delivered = match arrival {
                         Arrival::Delivered(items) => items,
@@ -224,7 +230,7 @@ impl StreamTask {
                     ));
                 }
                 _ = gap_check.tick() => {
-                    receiver.check_gap(epoch.elapsed()).map_err(|e| seq_failure(&e))?;
+                    receiver.check_gap(self.protocol_elapsed(epoch)).map_err(|e| seq_failure(&e))?;
                 }
             }
         }
@@ -237,7 +243,7 @@ impl StreamTask {
         request: OriginRequest,
         status: &mut Option<u16>,
     ) -> Result<(), Failure> {
-        let mut lease = Instant::now() + LEASE_TIMEOUT;
+        let mut lease = self.new_lease();
         let response = {
             let call = self.origin.send(request);
             tokio::pin!(call);
@@ -326,12 +332,20 @@ impl StreamTask {
     fn on_control(&self, message: Option<Inbound>, lease: Instant) -> Result<Instant, Failure> {
         match message {
             None | Some(Inbound::Cancel) => Err(Failure::Cancelled),
-            Some(Inbound::Ack | Inbound::Ping) => Ok(Instant::now() + LEASE_TIMEOUT),
+            Some(Inbound::Ack | Inbound::Ping) => Ok(self.new_lease()),
             Some(Inbound::Content { seq, .. }) => {
                 debug!(stream = ?self.id, seq, "ignored request frame after the request completed");
                 Ok(lease)
             }
         }
+    }
+
+    fn new_lease(&self) -> Instant {
+        Instant::now() + self.timing.wall(LEASE_TIMEOUT)
+    }
+
+    fn protocol_elapsed(&self, since: Instant) -> Duration {
+        self.timing.protocol(since.elapsed())
     }
 
     async fn send(&self, message: StreamOut) {

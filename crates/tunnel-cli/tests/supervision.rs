@@ -209,3 +209,87 @@ async fn shutdown_during_a_claim_that_never_returns_stops_the_run() {
     let exit = (&mut rig.supervisor).await.unwrap().unwrap();
     assert_eq!(exit, Exit::Shutdown);
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_clears_the_held_presence_so_a_quick_restart_needs_no_lease_expiry() {
+    let mut rig = Rig::start(1).await;
+    let held = rig.registry.generation().unwrap();
+
+    rig.trigger.request();
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+
+    assert_eq!(exit, Exit::Shutdown);
+    assert_eq!(*rig.registry.clears.lock().unwrap(), [held]);
+    assert_eq!(rig.registry.generation(), None);
+    assert!(!rig.registry.is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_that_loses_its_condition_is_ignored() {
+    let mut rig = Rig::start(1).await;
+    rig.registry.take_over("someone-else");
+
+    rig.trigger.request();
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+
+    assert_eq!(exit, Exit::Shutdown);
+    assert_eq!(rig.registry.clears.lock().unwrap().len(), 1);
+    assert_eq!(rig.registry.generation().as_deref(), Some("someone-else"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clear_that_never_returns_does_not_hold_up_shutdown() {
+    let mut rig = Rig::start(1).await;
+    *rig.registry.hang_clears.lock().unwrap() = true;
+
+    rig.trigger.request();
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+
+    assert_eq!(exit, Exit::Shutdown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_reconnect_wait_clears_the_last_claimed_generation() {
+    let mut rig = Rig::start(1).await;
+    let connection = rig.connect_log.lock().unwrap().cutters[0];
+    *rig.fail_next_connects.lock().unwrap() = 10;
+    rig.hub.cut(connection);
+    advance(Duration::from_secs(2)).await;
+    let latest = rig.registry.generation().unwrap();
+
+    rig.trigger.request();
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+
+    assert_eq!(exit, Exit::Shutdown);
+    assert_eq!(rig.registry.clears.lock().unwrap().last(), Some(&latest));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_displaced_or_released_run_does_not_clear_anything() {
+    let mut rig = Rig::start(1).await;
+    rig.registry.take_over("someone-else");
+    advance(HEARTBEAT + Duration::from_secs(1)).await;
+
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+
+    assert_eq!(exit, Exit::Displaced);
+    assert!(rig.registry.clears.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_claim_that_never_returns_still_clears_the_pending_generation() {
+    let mut rig = Rig::start(1).await;
+    let confirmed = rig.registry.generation().unwrap();
+    let connection = rig.connect_log.lock().unwrap().cutters[0];
+    *rig.registry.hang_claims.lock().unwrap() = true;
+    rig.hub.cut(connection);
+    advance(Duration::from_secs(3)).await;
+
+    rig.trigger.request();
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+
+    assert_eq!(exit, Exit::Shutdown);
+    let clears = rig.registry.clears.lock().unwrap().clone();
+    assert_eq!(clears.len(), 2, "pending and confirmed: {clears:?}");
+    assert!(clears.contains(&confirmed));
+}

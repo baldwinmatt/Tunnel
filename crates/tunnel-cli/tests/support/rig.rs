@@ -9,6 +9,7 @@ use tunnel_cli::origin::Origin;
 use tunnel_cli::report::Reporter;
 use tunnel_cli::shutdown::{self, ShutdownTrigger};
 use tunnel_cli::supervisor::{Exit, Supervisor, SupervisorError};
+use tunnel_cli::timing::Timing;
 use tunnel_cli::transport::Event;
 use tunnel_proto::frame::{ack_payload, Direction, Frame, FrameType, StreamId};
 use tunnel_proto::head::{self, HeaderPairs, RequestHead};
@@ -172,16 +173,22 @@ impl Rig {
             limits: IotLimits::unlimited(),
             ..BrokerConfig::default()
         };
-        let mut rig = Self::start_offline_with(origin_port, config).await;
+        let mut rig = Self::start_offline_with(origin_port, config, Timing::default()).await;
+        rig.wait_until_ready().await;
+        rig
+    }
+
+    pub async fn start_with_timing(origin_port: u16, timing: Timing) -> Self {
+        let mut rig = Self::start_offline_with(origin_port, BrokerConfig::default(), timing).await;
         rig.wait_until_ready().await;
         rig
     }
 
     pub async fn start_offline(origin_port: u16) -> Self {
-        Self::start_offline_with(origin_port, BrokerConfig::default()).await
+        Self::start_offline_with(origin_port, BrokerConfig::default(), Timing::default()).await
     }
 
-    async fn start_offline_with(origin_port: u16, config: BrokerConfig) -> Self {
+    async fn start_offline_with(origin_port: u16, config: BrokerConfig, timing: Timing) -> Self {
         let hub = Hub::new(config);
         let registry = StubRegistry::default();
         let mut bridge_endpoint = hub.endpoint();
@@ -199,6 +206,7 @@ impl Rig {
             registry: registry.clone(),
             origin: Origin::new(origin_port),
             reporter,
+            timing,
         };
         Self {
             hub,

@@ -189,27 +189,6 @@ async fn response_hop_headers_and_connection_named_headers_are_stripped() {
 }
 
 #[tokio::test]
-async fn a_body_of_unknown_length_counts_as_an_upload() {
-    let origin = HangingOrigin::start().await;
-    let mut rig = Rig::start(origin.port).await;
-    let id = |n| stream(n);
-
-    for n in 1..=2 {
-        let mut head = request("POST", "/chunked");
-        head.headers.retain(|(name, _)| name != "content-length");
-        rig.bridge.req_head(id(n), &head);
-        assert_eq!(rig.bridge.recv_for(id(n)).await.kind, FrameType::Ack);
-    }
-    rig.bridge.req_head(id(3), &request("POST", "/chunked"));
-    let frame = rig.bridge.recv_for(id(3)).await;
-    assert_eq!(frame.kind, FrameType::Error);
-    assert_eq!(
-        head::decode::<ErrorBody>(&frame.payload).unwrap().code,
-        ErrorCode::Busy
-    );
-}
-
-#[tokio::test]
 async fn a_stream_that_sends_a_second_data_frame_is_reclassified_as_an_upload() {
     let origin = HangingOrigin::start().await;
     let mut rig = Rig::start(origin.port).await;
@@ -232,5 +211,31 @@ async fn a_stream_that_sends_a_second_data_frame_is_reclassified_as_an_upload() 
     assert_eq!(
         head::decode::<ErrorBody>(&frame.payload).unwrap().code,
         ErrorCode::Busy
+    );
+}
+
+#[tokio::test]
+async fn double_slashes_after_the_first_segment_and_urls_in_the_query_are_ordinary_input() {
+    let mut origin = TestOrigin::start(|_| (200, vec![], Bytes::new())).await;
+    let mut rig = Rig::start(origin.port).await;
+
+    let mut with_query = request("GET", "/login");
+    with_query.query = Some("next=https://app.example.test/home".to_owned());
+    for (n, head) in [request("GET", "/a//b"), with_query]
+        .into_iter()
+        .enumerate()
+    {
+        let id = stream(n as u8 + 1);
+        rig.bridge.req_head(id, &head);
+        rig.bridge.end(id);
+    }
+
+    let first = origin.requests.recv().await.unwrap();
+    let second = origin.requests.recv().await.unwrap();
+    let mut targets = [first.target, second.target];
+    targets.sort();
+    assert_eq!(
+        targets,
+        ["/a//b", "/login?next=https://app.example.test/home"]
     );
 }

@@ -7,18 +7,19 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
+use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
 use tracing::{debug, trace, warn};
 use tunnel_proto::admission::{accepts_event_stream, admit, is_long, Load, NewRequest};
 use tunnel_proto::frame::{parse_ack_payload, Frame, FrameType, Role, StreamId};
 use tunnel_proto::head::{self, ErrorBody, ErrorCode, RequestHead};
-use tunnel_proto::limits::{LEASE_TIMEOUT, MAX_PAYLOAD, PING_INTERVAL, SEND_WINDOW};
+use tunnel_proto::limits::{LEASE_TIMEOUT, MAX_PAYLOAD, MAX_UPLOADS, PING_INTERVAL, SEND_WINDOW};
 use tunnel_proto::scheduler::{Poll, Scheduler};
 
 use crate::origin::{check_request, Origin};
 use crate::report::Reporter;
 use crate::shutdown::Shutdown;
 use crate::stream::{Inbound, StreamOut, StreamTask};
+use crate::timing::Timing;
 use crate::transport::{stream_topic, Event, Transport, TransportError};
 
 const STREAM_QUEUE_FRAMES: usize = 8;
@@ -27,11 +28,15 @@ const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
 const TOMBSTONE_LIMIT: usize = 4096;
 const CLOSING_LIMIT: usize = 1024;
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
+const REFRESH_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConnectionEnd {
     Lost,
     Shutdown,
+    /// The connection is old enough to be replaced before its credentials
+    /// reach the 24 h cap.
+    Refresh,
 }
 
 /// Remembers ended stream ids so a redelivered `REQ_HEAD` does not start the
@@ -114,6 +119,7 @@ pub struct Connection<T: Transport> {
     origin: Origin,
     reporter: Reporter,
     scheduler: Scheduler,
+    timing: Timing,
     started: Instant,
     streams: HashMap<StreamId, LiveStream>,
     closing: HashMap<StreamId, Closing>,
@@ -129,6 +135,7 @@ impl<T: Transport> Connection<T> {
         name: String,
         origin: Origin,
         reporter: Reporter,
+        timing: Timing,
     ) -> (Self, mpsc::Receiver<(StreamId, StreamOut)>) {
         let (out_tx, out_rx) = mpsc::channel(SHARED_QUEUE_FRAMES);
         let connection = Self {
@@ -137,6 +144,7 @@ impl<T: Transport> Connection<T> {
             origin,
             reporter,
             scheduler: Scheduler::new(Role::Cli),
+            timing,
             started: Instant::now(),
             streams: HashMap::new(),
             closing: HashMap::new(),
@@ -155,10 +163,10 @@ impl<T: Transport> Connection<T> {
         mut from_streams: mpsc::Receiver<(StreamId, StreamOut)>,
         mut shutdown: Shutdown,
     ) -> ConnectionEnd {
-        let mut ping = interval(PING_INTERVAL);
+        let mut ping = interval(self.timing.wall(PING_INTERVAL));
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ping.reset();
-        let mut housekeeping = interval(HOUSEKEEPING_INTERVAL);
+        let mut housekeeping = interval(self.timing.wall(HOUSEKEEPING_INTERVAL));
         housekeeping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         housekeeping.reset();
 
@@ -167,6 +175,15 @@ impl<T: Transport> Connection<T> {
                 Ok(wake) => wake,
                 Err(_) => return ConnectionEnd::Lost,
             };
+            let age = self.started.elapsed();
+            if self.timing.refresh_due(age, self.streams.len()) {
+                self.cancel_open_streams().await;
+                return ConnectionEnd::Refresh;
+            }
+            let refresh_check = self
+                .timing
+                .next_refresh_check(age)
+                .map(|at| self.started + at);
             tokio::select! {
                 event = self.transport.next_event() => match event {
                     Event::Message { payload, .. } => self.on_payload(&payload),
@@ -175,6 +192,7 @@ impl<T: Transport> Connection<T> {
                 Some((stream, message)) = from_streams.recv() => self.on_stream_message(stream, message),
                 Some(joined) = self.tasks.join_next_with_id() => self.on_task_exit(joined),
                 _ = sleep_until(wake.unwrap_or(self.started)), if wake.is_some() => {}
+                _ = sleep_until(refresh_check.unwrap_or(self.started)), if refresh_check.is_some() => {}
                 _ = ping.tick() => self.ping_open_streams(),
                 _ = housekeeping.tick() => self.housekeeping(),
                 () = shutdown.requested() => return ConnectionEnd::Shutdown,
@@ -182,8 +200,26 @@ impl<T: Transport> Connection<T> {
         }
     }
 
+    /// Tells the bridge each open stream is over, so Visitors fail now and not
+    /// after the 45 s silence deadline. Best effort and bounded: the transport
+    /// is about to be dropped either way.
+    async fn cancel_open_streams(&mut self) {
+        let open: Vec<StreamId> = self.streams.keys().copied().collect();
+        for stream in open {
+            self.remove_live(stream);
+            let _ = self.scheduler.send_cancel(stream);
+        }
+        let flush = async {
+            while let Ok(Some(wake)) = self.drain_scheduler().await {
+                sleep_until(wake).await;
+            }
+        };
+        let _ = timeout(REFRESH_FLUSH_TIMEOUT, flush).await;
+    }
+
+    /// Protocol time since the connection started.
     fn now(&self) -> Duration {
-        self.started.elapsed()
+        self.timing.protocol(self.started.elapsed())
     }
 
     /// Publishes every frame the scheduler will release now. Returns when the
@@ -192,7 +228,7 @@ impl<T: Transport> Connection<T> {
         loop {
             match self.scheduler.poll(self.now()) {
                 Poll::Frame(frame) => self.publish(frame).await?,
-                Poll::WaitUntil(at) => return Ok(Some(self.started + at)),
+                Poll::WaitUntil(at) => return Ok(Some(self.started + self.timing.wall(at))),
                 Poll::Idle => return Ok(None),
                 Poll::SeqExhausted(stream) => {
                     self.abandon(stream, "ran out of sequence numbers");
@@ -281,7 +317,12 @@ impl<T: Transport> Connection<T> {
 
     fn route_to_stream(&mut self, frame: Frame) {
         let stream = frame.stream_id;
-        if frame.kind == FrameType::Data && frame.seq >= 2 {
+        if frame.kind == FrameType::Data && frame.seq >= 2 && !self.is_upload(&stream) {
+            if self.open_uploads() >= MAX_UPLOADS {
+                warn!(stream = ?stream, "rejected a body of unknown length: no upload slot");
+                self.fail_stream(stream, ErrorCode::Busy, "no upload capacity");
+                return;
+            }
             if let Some(live) = self.streams.get_mut(&stream) {
                 live.upload = true;
             }
@@ -379,6 +420,7 @@ impl<T: Transport> Connection<T> {
             out: self.out_tx.clone(),
             writable: writable_rx,
             reporter: self.reporter.clone(),
+            timing: self.timing,
         };
         let handle = self.tasks.spawn(task.run(request));
         self.task_streams.insert(handle.id(), stream);
@@ -398,12 +440,21 @@ impl<T: Transport> Connection<T> {
         );
     }
 
+    fn is_upload(&self, stream: &StreamId) -> bool {
+        self.streams.get(stream).is_some_and(|live| live.upload)
+    }
+
+    fn open_uploads(&self) -> usize {
+        self.streams.values().filter(|live| live.upload).count()
+    }
+
     fn load(&self, now: Instant) -> Load {
         let mut load = Load::default();
         for live in self.streams.values() {
             load.open += 1;
             load.uploads += usize::from(live.upload);
-            load.long += usize::from(is_long(live.event_stream, now.duration_since(live.started)));
+            let age = self.timing.protocol(now.duration_since(live.started));
+            load.long += usize::from(is_long(live.event_stream, age));
         }
         load
     }
@@ -412,7 +463,7 @@ impl<T: Transport> Connection<T> {
     /// map is capped so a flood of rejected requests cannot grow it: past the
     /// cap the stream waiting longest is closed without its last frame.
     fn start_closing(&mut self, stream: StreamId, terminal: FrameType, since: Instant) {
-        if self.closing.len() >= CLOSING_LIMIT {
+        if self.closing.len() >= CLOSING_LIMIT && !self.closing.contains_key(&stream) {
             let oldest = self
                 .closing
                 .iter()
@@ -561,7 +612,9 @@ impl<T: Transport> Connection<T> {
         let stale: Vec<StreamId> = self
             .closing
             .iter()
-            .filter(|(_, closing)| now.duration_since(closing.since) >= LEASE_TIMEOUT)
+            .filter(|(_, closing)| {
+                self.timing.protocol(now.duration_since(closing.since)) >= LEASE_TIMEOUT
+            })
             .map(|(stream, _)| *stream)
             .collect();
         for stream in stale {
@@ -571,9 +624,9 @@ impl<T: Transport> Connection<T> {
     }
 }
 
-/// An upload is a request body over one frame, or a body of unknown length:
-/// a method that carries a body with no `Content-Length`. Streams that turn
-/// out to carry more than one `DATA` frame are reclassified as they arrive.
+/// An upload is a request body over one frame. A body of unknown length (no
+/// `Content-Length`) is not one yet: an empty POST must not take an upload
+/// slot, so such a stream is reclassified when its second `DATA` frame arrives.
 fn looks_like_upload(request: &RequestHead) -> bool {
     let declared = request
         .headers
@@ -583,6 +636,126 @@ fn looks_like_upload(request: &RequestHead) -> bool {
     match declared {
         Some(Ok(length)) => length > MAX_PAYLOAD,
         Some(Err(_)) => true,
-        None => matches!(request.method.as_str(), "POST" | "PUT" | "PATCH"),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct SilentTransport {
+        published: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Transport for SilentTransport {
+        async fn subscribe(&mut self, _filter: &str) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        async fn publish(&mut self, _topic: &str, payload: Vec<u8>) -> Result<(), TransportError> {
+            self.published.lock().unwrap().push(payload);
+            Ok(())
+        }
+
+        async fn next_event(&mut self) -> Event {
+            std::future::pending().await
+        }
+    }
+
+    fn silent_connection() -> (Connection<SilentTransport>, SilentTransport) {
+        let transport = SilentTransport::default();
+        let (reporter, _lines) = Reporter::channel();
+        let (connection, _from_streams) = Connection::new(
+            transport.clone(),
+            "demo".to_owned(),
+            Origin::new(1),
+            reporter,
+            Timing::default(),
+        );
+        (connection, transport)
+    }
+
+    fn stream_number(n: u64) -> StreamId {
+        StreamId(n.to_be_bytes())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_frame_that_cannot_be_encoded_fails_its_stream_with_internal_and_cancel() {
+        let (mut connection, transport) = silent_connection();
+        let broken = stream_number(1);
+        let healthy = stream_number(2);
+        for stream in [broken, healthy] {
+            connection.scheduler.open_stream(stream);
+        }
+        connection
+            .scheduler
+            .send_head(broken, vec![0; MAX_PAYLOAD + 1])
+            .unwrap();
+        connection.scheduler.send_head(healthy, vec![0xa0]).unwrap();
+
+        while let Some(wake) = connection.drain_scheduler().await.unwrap() {
+            sleep_until(wake).await;
+        }
+
+        let frames: Vec<Frame> = transport
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|bytes| Frame::decode(bytes).unwrap())
+            .collect();
+        let of_broken: Vec<FrameType> = frames
+            .iter()
+            .filter(|frame| frame.stream_id == broken)
+            .map(|frame| frame.kind)
+            .collect();
+        assert_eq!(of_broken, [FrameType::Error, FrameType::Cancel]);
+        let error = frames.iter().find(|f| f.kind == FrameType::Error).unwrap();
+        assert_eq!(
+            head::decode::<ErrorBody>(&error.payload).unwrap().code,
+            ErrorCode::Internal
+        );
+        assert!(frames
+            .iter()
+            .any(|frame| frame.stream_id == healthy && frame.kind == FrameType::ResHead));
+        assert!(connection.tombstones.contains(&broken));
+    }
+
+    #[tokio::test]
+    async fn closing_a_stream_again_at_the_cap_evicts_nobody() {
+        let (mut connection, _transport) = silent_connection();
+        let start = Instant::now();
+        for n in 0..CLOSING_LIMIT as u64 {
+            connection.start_closing(stream_number(n), FrameType::Error, start);
+        }
+
+        connection.start_closing(stream_number(1), FrameType::Cancel, Instant::now());
+
+        assert_eq!(connection.closing.len(), CLOSING_LIMIT);
+        assert!(connection.closing.contains_key(&stream_number(0)));
+        assert_eq!(
+            connection.closing[&stream_number(1)].terminal,
+            FrameType::Cancel
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_stream_at_the_cap_evicts_the_one_waiting_longest() {
+        let (mut connection, _transport) = silent_connection();
+        let start = Instant::now();
+        for n in 0..CLOSING_LIMIT as u64 {
+            let since = start + Duration::from_millis(n);
+            connection.start_closing(stream_number(n), FrameType::Error, since);
+        }
+
+        connection.start_closing(stream_number(5000), FrameType::Error, Instant::now());
+
+        assert_eq!(connection.closing.len(), CLOSING_LIMIT);
+        assert!(!connection.closing.contains_key(&stream_number(0)));
+        assert!(connection.closing.contains_key(&stream_number(5000)));
     }
 }

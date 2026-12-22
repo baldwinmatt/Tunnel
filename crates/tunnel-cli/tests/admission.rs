@@ -151,3 +151,65 @@ async fn busy_rejection_is_final_and_a_redelivered_head_is_not_answered_twice() 
         "{frames:?}"
     );
 }
+
+fn chunked_post_head(path: &str) -> RequestHead {
+    let mut head = get(path, None, &[HOST]);
+    head.method = "POST".into();
+    head
+}
+
+#[tokio::test]
+async fn a_post_without_content_length_and_without_a_body_is_not_an_upload() {
+    let origin = HangingOrigin::start().await;
+    let mut rig = Rig::start(origin.port).await;
+    rig.bridge.req_head(stream(1), &upload_head("/a"));
+    assert_admitted(&mut rig, stream(1)).await;
+    rig.bridge.req_head(stream(2), &upload_head("/b"));
+    assert_admitted(&mut rig, stream(2)).await;
+
+    rig.bridge
+        .req_head(stream(3), &chunked_post_head("/empty-post"));
+    rig.bridge.end(stream(3));
+
+    assert_admitted(&mut rig, stream(3)).await;
+}
+
+#[tokio::test]
+async fn a_body_of_unknown_length_counts_as_an_upload_once_a_second_data_frame_arrives() {
+    let origin = HangingOrigin::start().await;
+    let mut rig = Rig::start(origin.port).await;
+    for n in 1..=2 {
+        let id = stream(n);
+        rig.bridge.req_head(id, &chunked_post_head("/stream-up"));
+        rig.bridge.data(id, b"first");
+        assert_admitted(&mut rig, id).await;
+    }
+    rig.bridge.data(stream(1), b"second");
+    rig.bridge.data(stream(2), b"second");
+
+    rig.bridge.req_head(stream(3), &upload_head("/e"));
+    assert_busy(&mut rig, stream(3)).await;
+}
+
+#[tokio::test]
+async fn unknown_length_uploads_cannot_exceed_the_upload_cap() {
+    let origin = HangingOrigin::start().await;
+    let mut rig = Rig::start(origin.port).await;
+    for n in 1..=3 {
+        let id = stream(n);
+        rig.bridge.req_head(id, &chunked_post_head("/chunked"));
+        assert_admitted(&mut rig, id).await;
+    }
+    for n in 1..=3 {
+        rig.bridge.data(stream(n), b"one");
+        rig.bridge.data(stream(n), b"two");
+    }
+
+    assert_busy(&mut rig, stream(3)).await;
+    let cancel = rig.bridge.recv_for(stream(3)).await;
+    assert_eq!(cancel.kind, FrameType::Cancel);
+
+    // The two admitted uploads are untouched: a fourth upload is still refused.
+    rig.bridge.req_head(stream(4), &upload_head("/d"));
+    assert_busy(&mut rig, stream(4)).await;
+}

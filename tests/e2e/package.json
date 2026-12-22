@@ -1,0 +1,6 @@
+{
+  "name": "@tunnel/e2e",
+  "private": true,
+  "type": "module",
+  "description": "End-to-end test: the real bridge code against the real CLI. Not a workspace member; run it with tests/e2e/run.sh."
+}
