@@ -1,0 +1,22 @@
+{
+  "name": "@tunnel/lifecycle",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lifecycle Lambda: clears a Tunnel's presence when its CLI's MQTT connection ends.",
+  "main": "./src/handler.ts",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "gate": "npm run typecheck && npm test"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
+  },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1195.0"
+  }
+}
