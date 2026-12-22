@@ -1,5 +1,7 @@
 //! Rotation and revocation of the signing keys in the CloudFront KeyValueStore.
 
+mod support;
+
 use std::sync::Mutex;
 
 use base64::engine::general_purpose::STANDARD;
@@ -7,110 +9,12 @@ use base64::Engine;
 use loopback_pkce::Secret;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
+use support::fake_key_store::{Call, FakeStore};
 use tunnel_cli::signing_keys::{
-    change_keys, Change, KeyPut, KeyStore, KeyStoreError, KeysError, CURRENT, PREVIOUS,
+    change_keys, Change, KeyPut, KeyStoreError, KeysError, CURRENT, PREVIOUS,
 };
 
-const OLD_CURRENT: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-const OLD_PREVIOUS: &str = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
-
-#[derive(Debug, PartialEq)]
-enum Call {
-    Describe,
-    Read(String),
-    Update {
-        if_match: String,
-        slots: Vec<String>,
-    },
-}
-
-struct FakeStore {
-    etag: Mutex<u32>,
-    keys: Mutex<[(String, String); 2]>,
-    calls: Mutex<Vec<Call>>,
-    /// Updates answered with a conflict before one is accepted: another
-    /// writer changed the store since it was described.
-    conflicts: Mutex<usize>,
-    unavailable: bool,
-    missing_current: bool,
-}
-
-impl FakeStore {
-    fn seeded(current: &str, previous: &str) -> Self {
-        Self {
-            etag: Mutex::new(1),
-            keys: Mutex::new([
-                (CURRENT.to_owned(), current.to_owned()),
-                (PREVIOUS.to_owned(), previous.to_owned()),
-            ]),
-            calls: Mutex::default(),
-            conflicts: Mutex::new(0),
-            unavailable: false,
-            missing_current: false,
-        }
-    }
-
-    fn value(&self, slot: &str) -> String {
-        let keys = self.keys.lock().unwrap();
-        keys.iter()
-            .find(|(name, _)| name == slot)
-            .unwrap()
-            .1
-            .clone()
-    }
-
-    fn calls(&self) -> Vec<Call> {
-        std::mem::take(&mut self.calls.lock().unwrap())
-    }
-}
-
-impl KeyStore for FakeStore {
-    async fn describe(&self) -> Result<String, KeyStoreError> {
-        self.calls.lock().unwrap().push(Call::Describe);
-        if self.unavailable {
-            return Err(KeyStoreError::Unavailable("unreachable".to_owned()));
-        }
-        Ok(format!("etag-{}", self.etag.lock().unwrap()))
-    }
-
-    async fn read(&self, slot: &str) -> Result<Secret, KeyStoreError> {
-        self.calls.lock().unwrap().push(Call::Read(slot.to_owned()));
-        if self.missing_current {
-            return Err(KeyStoreError::Missing(slot.to_owned()));
-        }
-        Ok(Secret::new(self.value(slot)))
-    }
-
-    async fn update(&self, if_match: &str, puts: &[KeyPut]) -> Result<(), KeyStoreError> {
-        self.calls.lock().unwrap().push(Call::Update {
-            if_match: if_match.to_owned(),
-            slots: puts.iter().map(|put| put.slot.to_owned()).collect(),
-        });
-        {
-            let mut conflicts = self.conflicts.lock().unwrap();
-            if *conflicts > 0 {
-                *conflicts -= 1;
-                *self.etag.lock().unwrap() += 1;
-                return Err(KeyStoreError::Conflict);
-            }
-        }
-        let mut etag = self.etag.lock().unwrap();
-        assert_eq!(
-            if_match,
-            format!("etag-{etag}"),
-            "IfMatch is the described ETag"
-        );
-        *etag += 1;
-        let mut keys = self.keys.lock().unwrap();
-        for put in puts {
-            keys.iter_mut()
-                .find(|(name, _)| name == put.slot)
-                .unwrap()
-                .1 = put.value.expose().to_owned();
-        }
-        Ok(())
-    }
-}
+use support::fake_key_store::{OLD_CURRENT, OLD_PREVIOUS};
 
 fn rng() -> StdRng {
     StdRng::seed_from_u64(7)

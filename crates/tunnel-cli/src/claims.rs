@@ -5,8 +5,10 @@ use std::collections::HashMap;
 use std::fmt;
 
 use aws_sdk_dynamodb::types::AttributeValue;
+use rand::Rng;
 use thiserror::Error;
 
+use crate::names;
 use crate::registry::{iso8601, lease_remaining_secs, number, text};
 use crate::table::{tunnel_key, Action, Item, Table, TableError, Write, TUNNEL_PREFIX};
 
@@ -35,6 +37,31 @@ pub async fn claim_name(table: &impl Table, name: &str, now: u64) -> Result<Name
         Err(TableError::ConditionFailed { .. }) => Ok(NameClaim::AlreadyClaimed),
         Err(error) => Err(error),
     }
+}
+
+const RANDOM_CLAIM_ATTEMPTS: usize = 10;
+
+#[derive(Debug, Error, PartialEq)]
+pub enum ClaimRandomError {
+    #[error("every random name tried was taken; run the command again")]
+    Exhausted,
+    #[error(transparent)]
+    Table(#[from] TableError),
+}
+
+/// Claims a random name, drawing again when the name is taken.
+pub async fn claim_random(
+    table: &impl Table,
+    rng: &mut impl Rng,
+    now: u64,
+) -> Result<String, ClaimRandomError> {
+    for _ in 0..RANDOM_CLAIM_ATTEMPTS {
+        let name = names::random(rng);
+        if claim_name(table, &name, now).await? == NameClaim::Created {
+            return Ok(name);
+        }
+    }
+    Err(ClaimRandomError::Exhausted)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
