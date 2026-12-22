@@ -90,21 +90,32 @@ fn is_valid_key(value: &str) -> bool {
 }
 
 /// Describes the store, then writes both slots in one `UpdateKeys` with
-/// `IfMatch`. A conflict means another writer got in between, so the store is
-/// described again and the change made once more.
+/// `IfMatch`. A conflict means another writer got in between, or that our own
+/// request landed and its retry met the new ETag. So the store is described
+/// again, and a rotation that is already in place (`previous` is the `current`
+/// we read, and `current` has changed) counts as done; otherwise the change is
+/// made once more.
 pub async fn change_keys(
     store: &impl KeyStore,
     change: Change,
     rng: &mut (impl Rng + CryptoRng),
 ) -> Result<(), KeysError> {
+    let mut rotated_from: Option<Secret> = None;
     for _ in 0..2 {
         let etag = store.describe().await?;
         let previous = match change {
             Change::Rotate => {
                 let current = store.read(CURRENT).await?;
+                if let Some(old) = &rotated_from {
+                    let applied = current != *old && store.read(PREVIOUS).await? == *old;
+                    if applied {
+                        return Ok(());
+                    }
+                }
                 if !is_valid_key(current.expose()) {
                     return Err(KeysError::InvalidCurrent);
                 }
+                rotated_from = Some(current.clone());
                 current
             }
             Change::RevokeAll => generate_key(rng),

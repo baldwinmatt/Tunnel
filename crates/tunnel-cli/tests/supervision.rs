@@ -392,7 +392,10 @@ async fn a_claim_whose_response_was_lost_is_continued_not_refused() {
     advance(Duration::from_secs(10)).await;
     rig.wait_until_ready().await;
 
-    assert!(!rig.supervisor.is_finished(), "refused against its own write");
+    assert!(
+        !rig.supervisor.is_finished(),
+        "refused against its own write"
+    );
     let claims: Vec<(String, Option<String>)> = rig
         .registry
         .writes

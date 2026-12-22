@@ -25,6 +25,9 @@ pub struct FakeStore {
     /// Updates answered with a conflict before one is accepted: another
     /// writer changed the store since it was described.
     pub conflicts: Mutex<usize>,
+    /// The next update is applied, but the caller sees a conflict: its first
+    /// attempt landed and a retry of the same request met the new ETag.
+    pub apply_then_conflict: Mutex<bool>,
     pub unavailable: bool,
     pub missing_current: bool,
 }
@@ -39,6 +42,7 @@ impl FakeStore {
             ]),
             calls: Mutex::default(),
             conflicts: Mutex::new(0),
+            apply_then_conflict: Mutex::new(false),
             unavailable: false,
             missing_current: false,
         }
@@ -101,6 +105,9 @@ impl KeyStore for FakeStore {
                 .find(|(name, _)| name == put.slot)
                 .unwrap()
                 .1 = put.value.expose().to_owned();
+        }
+        if std::mem::take(&mut *self.apply_then_conflict.lock().unwrap()) {
+            return Err(KeyStoreError::Conflict);
         }
         Ok(())
     }

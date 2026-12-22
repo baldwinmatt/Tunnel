@@ -184,3 +184,33 @@ async fn no_error_or_debug_text_carries_a_key() {
     };
     assert!(!format!("{put:?}").contains("SECRET-KEY"));
 }
+
+#[tokio::test]
+async fn a_rotation_that_already_applied_is_not_applied_twice() {
+    let store = FakeStore::seeded(OLD_CURRENT, OLD_PREVIOUS);
+    *store.apply_then_conflict.lock().unwrap() = true;
+    change_keys(&store, Change::Rotate, &mut rng())
+        .await
+        .unwrap();
+
+    let after_first = store.value(CURRENT);
+    assert_eq!(store.value(PREVIOUS), OLD_CURRENT, "rotated exactly once");
+    assert_ne!(after_first, OLD_CURRENT);
+    let updates = store
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, Call::Update { .. }))
+        .count();
+    assert_eq!(updates, 1);
+}
+
+#[tokio::test]
+async fn another_writers_change_is_not_mistaken_for_our_rotation() {
+    let store = FakeStore::seeded(OLD_CURRENT, OLD_PREVIOUS);
+    *store.conflicts.lock().unwrap() = 1;
+    change_keys(&store, Change::Rotate, &mut rng())
+        .await
+        .unwrap();
+    assert_eq!(store.value(PREVIOUS), OLD_CURRENT);
+    assert_ne!(store.value(CURRENT), OLD_CURRENT);
+}
