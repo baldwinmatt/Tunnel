@@ -93,4 +93,6 @@ async fn main() {
     reporter.line(format!("exit: {exit:?}"));
     drop(reporter);
     let _ = printer.await;
+    // The runtime would otherwise wait for the blocking stdin read to finish.
+    std::process::exit(0);
 }
