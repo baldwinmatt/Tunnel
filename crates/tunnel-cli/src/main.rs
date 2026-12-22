@@ -18,6 +18,7 @@ use tunnel_cli::registry::DynamoRegistry;
 use tunnel_cli::report::Reporter;
 use tunnel_cli::shutdown;
 use tunnel_cli::supervisor::{Exit, Supervisor};
+use tunnel_cli::timing::Timing;
 
 #[derive(Parser)]
 #[command(
@@ -261,6 +262,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         registry: DynamoRegistry::new(aws_sdk_dynamodb::Client::new(&sdk_config), args.table),
         origin: Origin::new(args.port),
         reporter,
+        timing: Timing::default(),
     };
     let exit = tokio::select! {
         exit = supervisor.run(shutdown) => exit?,
