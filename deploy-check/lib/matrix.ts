@@ -25,6 +25,16 @@ export function exitCode(results: readonly CheckResult[]): number {
   return results.some((result) => result.status === "FAIL") ? 1 : 0;
 }
 
+/** Skipped checks are listed by themselves: a skip means a prerequisite is missing, so coverage is lower. */
+export function renderSkips(results: readonly CheckResult[]): string[] {
+  const skipped = results.filter((result) => result.status === "SKIP");
+  if (skipped.length === 0) return [];
+  return [
+    `SKIPPED ${skipped.length} check(s), so this run did not cover them:`,
+    ...skipped.map((result) => `  ${result.id}: ${result.reason}`),
+  ];
+}
+
 export function formatLine(result: CheckResult): string {
   return `${result.status.padEnd(6)} ${result.id}: ${result.reason}`;
 }

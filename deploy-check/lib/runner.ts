@@ -13,7 +13,7 @@ export interface Check<Ctx, Env> {
   title: string;
   /** Settings that must be present, else the check is skipped with a reason. */
   needs?: (keyof Env)[];
-  /** Expected duration of a check too long for a default run. */
+  /** Expected duration of a check that `--fast` leaves out. */
   slowMinutes?: number;
   run(ctx: Ctx): Promise<Outcome>;
 }
@@ -30,11 +30,11 @@ export function selectChecks<Ctx, Env>(
   return checks.filter((check) => areas.includes(check.area));
 }
 
-interface RunOptions<Ctx, Env> {
+export interface RunOptions<Ctx, Env> {
   env: Env;
   ctx: Ctx;
-  slow: boolean;
-  /** Values that must never reach the terminal or the results file. */
+  fast: boolean;
+  /** Values that must never reach the terminal or the results file; read again for each result. */
   secrets: readonly string[];
   onResult?: (result: CheckResult) => void;
 }
@@ -61,12 +61,13 @@ export async function runChecks<Ctx, Env>(
 
 async function runOne<Ctx, Env>(
   check: Check<Ctx, Env>,
-  { env, ctx, slow }: RunOptions<Ctx, Env>,
+  { env, ctx, fast }: RunOptions<Ctx, Env>,
 ): Promise<Outcome> {
   const missing = (check.needs ?? []).filter((key) => env[key] === undefined);
-  if (missing.length > 0) return skip(`needs ${missing.map(String).join(", ")} in env.local`);
-  if (check.slowMinutes !== undefined && !slow) {
-    return skip(`takes about ${check.slowMinutes} minutes; pass --slow`);
+  if (missing.length > 0)
+    return skip(`needs ${missing.map(String).join(", ")} (see deploy-check/README.md)`);
+  if (check.slowMinutes !== undefined && fast) {
+    return skip(`takes about ${check.slowMinutes} minutes; left out by --fast`);
   }
   try {
     return await check.run(ctx);

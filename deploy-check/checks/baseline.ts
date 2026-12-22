@@ -1,7 +1,7 @@
 import { matchReply } from "../lib/expect.ts";
 import { drain, patternDigest } from "../lib/streams.ts";
 import { fail, pass } from "../lib/runner.ts";
-import { allOf, echoedHeader, manualCheck, parseEcho, poll, type DeployCheck } from "./support.ts";
+import { allOf, echoedHeader, parseEcho, poll, type DeployCheck } from "./support.ts";
 
 const NAVIGATION = { accept: "text/html", "sec-fetch-mode": "navigate" };
 const BIG_RESPONSE_BYTES = 5 * 1024 * 1024;
@@ -24,7 +24,7 @@ export const baseline: DeployCheck[] = [
     id: "baseline.allowed-200",
     area: "baseline",
     title: "An allowed Visitor gets 200 and the Origin sees the identity",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const reply = await ctx.http("/echo");
@@ -63,7 +63,7 @@ export const baseline: DeployCheck[] = [
     id: "baseline.sse",
     area: "baseline",
     title: "An SSE stream delivers its events",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const reply = await ctx.http("/sse?count=3&interval=300", {
@@ -82,7 +82,7 @@ export const baseline: DeployCheck[] = [
     id: "baseline.multi-mb",
     area: "baseline",
     title: "A 5 MB response arrives intact",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const live = await ctx.stream(`/bytes/${BIG_RESPONSE_BYTES}`);
@@ -100,7 +100,7 @@ export const baseline: DeployCheck[] = [
     id: "baseline.offline",
     area: "baseline",
     title: "A stopped CLI gives the Not Active page",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       await ctx.stopServing();
@@ -121,13 +121,4 @@ export const baseline: DeployCheck[] = [
         : fail("still not 404 two and a half minutes after the CLI stopped");
     },
   },
-  manualCheck({
-    id: "baseline.google-login",
-    area: "baseline",
-    title: "Browser sign-in with Google reaches the Tunnel",
-    steps: `1. In a private window open the Tunnel URL (https://<TUNNEL_NAME>.<TUNNEL_DOMAIN>/) while the CLI serves it.
-2. Expect a redirect to the login host, Google sign-in, then the fixture page. Confirm the address bar returns to the Tunnel host.
-3. Sign in with a Google account that is not on the Allow-list: expect a generic page and no Tunnel content.
-4. Copy the value of the __Host-tunnel-session cookie (browser developer tools, Application, Cookies) into SESSION_COOKIE in env.local to enable the scripted checks.`,
-  }),
 ];

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deployed checks (docs/spec.md section 10). Run by hand against your own deployed stack, never in CI.
-# Usage: deploy-check/run.sh [--only <area>]... [--yes] [--slow] [--list]
+# Usage: deploy-check/run.sh [--only <area>]... [--fast] [--list]
 set -euo pipefail
 # shellcheck source=common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
