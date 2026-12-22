@@ -48,6 +48,15 @@ pub trait Registry: Send + Sync {
         name: &str,
         generation: &str,
     ) -> impl Future<Output = Result<(), PresenceError>> + Send;
+
+    /// Removes presence, conditioned on `generation`, so a restart within the
+    /// lease does not have to wait for it to expire. A lost condition is an
+    /// error the caller may ignore: someone else holds the name now.
+    fn clear(
+        &self,
+        name: &str,
+        generation: &str,
+    ) -> impl Future<Output = Result<(), PresenceError>> + Send;
 }
 
 /// One conditional presence write. DynamoDB rejects a request whose names or
@@ -89,6 +98,15 @@ pub fn renew_write(now: u64, generation: &str) -> PresenceWrite {
         condition: "generation = :generation".to_owned(),
         names: vec![("#state", "state")],
         values,
+    }
+}
+
+pub fn clear_write(generation: &str) -> PresenceWrite {
+    PresenceWrite {
+        update: "REMOVE generation, #state, leaseExpiresAt",
+        condition: "generation = :generation".to_owned(),
+        names: vec![("#state", "state")],
+        values: HashMap::from([(":generation".to_owned(), text(generation))]),
     }
 }
 
@@ -148,18 +166,29 @@ impl Registry for DynamoRegistry {
 
     async fn renew(&self, name: &str, generation: &str) -> Result<(), PresenceError> {
         let now = epoch_seconds(SystemTime::now());
-        match self.write(name, renew_write(now, generation)).await {
-            Ok(()) => Ok(()),
-            Err(UpdateItemError::ConditionalCheckFailedException(failed)) => {
-                // With ALL_OLD, a missing item means the name was released.
-                Err(if failed.item().is_none_or(HashMap::is_empty) {
-                    PresenceError::Released
-                } else {
-                    PresenceError::Displaced
-                })
-            }
-            Err(other) => Err(PresenceError::Unavailable(other.to_string())),
+        let written = self.write(name, renew_write(now, generation)).await;
+        held_generation_result(written)
+    }
+
+    async fn clear(&self, name: &str, generation: &str) -> Result<(), PresenceError> {
+        let written = self.write(name, clear_write(generation)).await;
+        held_generation_result(written)
+    }
+}
+
+/// Maps a write conditioned on the held generation. With ALL_OLD, a missing
+/// item means the name was released.
+fn held_generation_result(written: Result<(), UpdateItemError>) -> Result<(), PresenceError> {
+    match written {
+        Ok(()) => Ok(()),
+        Err(UpdateItemError::ConditionalCheckFailedException(failed)) => {
+            Err(if failed.item().is_none_or(HashMap::is_empty) {
+                PresenceError::Released
+            } else {
+                PresenceError::Displaced
+            })
         }
+        Err(other) => Err(PresenceError::Unavailable(other.to_string())),
     }
 }
 
@@ -201,6 +230,13 @@ mod tests {
     }
 
     #[test]
+    fn clear_removes_the_presence_attributes_only_while_the_generation_is_held() {
+        let clear = clear_write("g1");
+        assert_eq!(clear.condition, "generation = :generation");
+        assert_eq!(clear.update, "REMOVE generation, #state, leaseExpiresAt");
+    }
+
+    #[test]
     fn claim_needs_no_live_lease_unless_it_continues_the_previous_generation() {
         let first = claim_write(1000, "g2", None);
         assert_eq!(
@@ -224,6 +260,7 @@ mod tests {
             claim_write(1000, "g2", None),
             claim_write(1000, "g2", Some("g1")),
             renew_write(1000, "g2"),
+            clear_write("g2"),
         ];
         for write in writes {
             let expression = format!("{} {}", write.update, write.condition);

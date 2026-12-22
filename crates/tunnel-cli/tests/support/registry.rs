@@ -33,6 +33,10 @@ pub struct StubRegistry {
     pub fail_next_claims: Arc<Mutex<usize>>,
     /// Claims that never return.
     pub hang_claims: Arc<Mutex<bool>>,
+    /// Clears that never return.
+    pub hang_clears: Arc<Mutex<bool>>,
+    /// Generations a clear was attempted for, whether or not the condition held.
+    pub clears: Arc<Mutex<Vec<String>>>,
 }
 
 impl StubRegistry {
@@ -116,6 +120,24 @@ impl Registry for StubRegistry {
             generation: generation.to_owned(),
             at: Instant::now(),
         });
+        Ok(())
+    }
+
+    async fn clear(&self, _name: &str, generation: &str) -> Result<(), PresenceError> {
+        self.clears.lock().unwrap().push(generation.to_owned());
+        if *self.hang_clears.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
+        let mut item = self.item.lock().unwrap();
+        if !item.exists {
+            return Err(PresenceError::Released);
+        }
+        if item.generation.as_deref() != Some(generation) {
+            return Err(PresenceError::Displaced);
+        }
+        item.generation = None;
+        item.ready = false;
+        item.lease_until = None;
         Ok(())
     }
 }
