@@ -16,8 +16,10 @@ pub struct ProbeResponse {
 }
 
 pub trait Probe: Send + Sync {
-    /// An HTTPS HEAD that does not follow redirects. The error is a short
-    /// description without the URL.
+    /// A HEAD that does not follow redirects and asks for `text/html`: the
+    /// viewer-request Function redirects only navigations and answers anything
+    /// else without a Session with 401. The error is a short description
+    /// without the URL.
     fn head(&self, url: &str) -> impl Future<Output = Result<ProbeResponse, String>> + Send;
 }
 
@@ -38,15 +40,21 @@ impl ReqwestProbe {
 
 impl Probe for ReqwestProbe {
     async fn head(&self, url: &str) -> Result<ProbeResponse, String> {
-        let response = self.client.head(url).send().await.map_err(|error| {
-            if error.is_timeout() {
-                "timed out".to_owned()
-            } else if error.is_connect() {
-                "could not connect".to_owned()
-            } else {
-                "the request failed".to_owned()
-            }
-        })?;
+        let response = self
+            .client
+            .head(url)
+            .header(reqwest::header::ACCEPT, "text/html")
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    "timed out".to_owned()
+                } else if error.is_connect() {
+                    "could not connect".to_owned()
+                } else {
+                    "the request failed".to_owned()
+                }
+            })?;
         Ok(ProbeResponse {
             status: response.status().as_u16(),
             location: response
