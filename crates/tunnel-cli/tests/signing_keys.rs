@@ -2,8 +2,6 @@
 
 mod support;
 
-use std::sync::Mutex;
-
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use loopback_pkce::Secret;
