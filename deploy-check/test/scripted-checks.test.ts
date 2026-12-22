@@ -47,7 +47,10 @@ function fakeGrantRoute() {
 describe("grant-session.replay-wrong-host-no-nonce", () => {
   const check = find(grantSession, "grant-session.replay-wrong-host-no-nonce");
 
-  function ctxWith(route: (url: string, headers?: Record<string, string>) => Reply) {
+  function ctxWith(
+    route: (url: string, headers?: Record<string, string>) => Reply,
+    echoStatus = 200,
+  ) {
     const secrets: string[] = [];
     return {
       secrets,
@@ -55,6 +58,7 @@ describe("grant-session.replay-wrong-host-no-nonce", () => {
         env: { tunnelHost: HOST, tunnelDomain: "t.example.test", secondTunnelName: "other" },
         secrets,
         serving: async () => ({}),
+        http: async () => reply(echoStatus),
         grant: async (host: string) =>
           mintGrant(key, {
             email: "visitor@example.test",
@@ -74,6 +78,18 @@ describe("grant-session.replay-wrong-host-no-nonce", () => {
     const { ctx, secrets } = ctxWith(fakeGrantRoute());
     expect(await check.run(ctx)).toMatchObject({ status: "PASS" });
     expect(secrets).toContain("issued-session-value");
+  });
+
+  it("fails before presenting a Grant when the Tunnel never answers", async () => {
+    vi.useFakeTimers();
+    try {
+      const { ctx } = ctxWith(fakeGrantRoute(), 404);
+      const outcome = check.run(ctx);
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(await outcome).toMatchObject({ status: "FAIL", reason: expect.stringMatching(/404/) });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fails when a replay is accepted", async () => {

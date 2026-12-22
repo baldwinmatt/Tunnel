@@ -1,6 +1,6 @@
 import { FrameType, encodeFrame, encodeResponseHead, type Frame } from "@tunnel/codec";
 import { describe, expect, it } from "vitest";
-import { checkProbeResponse } from "../lib/probe-frames.ts";
+import { checkProbeResponse, responseIsComplete } from "../lib/probe-frames.ts";
 
 const streamId = new Uint8Array(8).fill(7);
 const frame = (type: number, seq: number, payload: Uint8Array = new Uint8Array()): Frame => ({
@@ -89,5 +89,19 @@ describe("checkProbeResponse", () => {
 
   it("fails when nothing has arrived", () => {
     expect(checkProbeResponse([])).toEqual({ ok: false, reason: "no frames arrived" });
+  });
+});
+
+describe("responseIsComplete", () => {
+  it("waits for a head that arrives after the END", () => {
+    const early = wire([frame(FrameType.END, 2), frame(FrameType.DATA, 1, body)]);
+    expect(responseIsComplete(early)).toBe(false);
+    expect(responseIsComplete([...early, ...wire([frame(FrameType.RES_HEAD, 0, head)])])).toBe(
+      true,
+    );
+  });
+
+  it("is not complete without an END", () => {
+    expect(responseIsComplete(wire([frame(FrameType.RES_HEAD, 0, head)]))).toBe(false);
   });
 });
