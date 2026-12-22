@@ -19,14 +19,14 @@ Deploys are local and use your own AWS profile. Order matters: the Google secret
    ```
 
    The file holds `{"clientId": "...", "clientSecret": "..."}`. Delete it afterwards.
-6. **Bootstrap** both regions the stacks use:
+6. **Bootstrap** both regions the stacks use (`us-east-1` and the home region):
 
    ```
    cd infra
    npx cdk bootstrap aws://<account-id>/us-east-1 aws://<account-id>/<home-region>
    ```
 
-7. **Deploy** both stacks (`TunnelEdgeCert` in `us-east-1`, then `Tunnel` in the home region) and keep the outputs outside the repository:
+7. **Deploy** the three stacks, which CDK orders itself: `TunnelEdgeCert` (`us-east-1`), then `Tunnel` (home region), then `TunnelEdgeLogs` (`us-east-1`, the CloudFront access-log bucket and delivery; it needs the distribution ARNs, so it cannot sit in either other stack). Keep the outputs outside the repository:
 
    ```
    npx cdk deploy --all --outputs-file <path outside the repo>/outputs.json
@@ -37,7 +37,7 @@ Deploys are local and use your own AWS profile. Order matters: the Google secret
 10. **Configure the CLI.** Build it (`cargo build --release -p tunnel-cli`), then `tunnel init --outputs <path outside the repo>/outputs.json`. It writes `~/.config/tunnel/config.toml` (mode `0600`, no secrets).
 11. **Verify.** Fill `deploy-check/env.local` (`node --no-warnings --experimental-transform-types deploy-check/main.ts outputs <outputs.json>` prints most values), run [login](#login), then `deploy-check/run.sh` and work through [release-checklist.md](release-checklist.md).
 
-The skeleton does not deploy every guardrail yet; read "Skeleton limits" in the README before relying on alarms or budgets.
+Confirm the SNS subscription email now: until you do, no alarm or budget alert reaches you (see [Alarms](#alarms-and-the-sns-confirmation)).
 
 ## Login
 
@@ -162,10 +162,10 @@ CDK creates alarms for bridge throttles and bridge errors, and the Budget (defau
 
 ## Teardown and retained resources
 
-Both stacks have termination protection, the registry table has deletion protection, and the table, the user pool and the pages bucket are retained when the stack is deleted.
+All three stacks have termination protection, the registry table has deletion protection, and the table, the user pool and the pages bucket are retained when the stack is deleted.
 
 1. Stop every CLI and run `tunnel names ls` to see what is claimed.
-2. Disable protection: `aws cloudformation update-termination-protection --no-enable-termination-protection --stack-name Tunnel` and the same for `TunnelEdgeCert` (the latter in `us-east-1`).
-3. `npx cdk destroy --all` from `infra/`. The NS delegation record leaves the parent zone with the stack.
-4. Retained by design, delete by hand when you are sure: the registry table (turn off deletion protection first; point-in-time recovery backups go with it), the Cognito user pool, the pages bucket, and the `tunnel/google-oauth` secret. A retained table and user pool cost almost nothing; deleting the table loses every claim and Allow-list entry.
+2. Disable protection on each: `aws cloudformation update-termination-protection --no-enable-termination-protection --stack-name <stack>` for `Tunnel` (home region), `TunnelEdgeLogs` and `TunnelEdgeCert` (both `us-east-1`, so add `--region us-east-1`).
+3. `npx cdk destroy --all` from `infra/`; CDK removes them in reverse order (`TunnelEdgeLogs`, `Tunnel`, `TunnelEdgeCert`). The NS delegation record leaves the parent zone with the stack.
+4. Retained by design, delete by hand when you are sure: the registry table (turn off deletion protection first; point-in-time recovery backups go with it), the Cognito user pool, the pages bucket, the access-log bucket from `TunnelEdgeLogs` (its 30-day lifecycle rule keeps expiring objects, so it empties itself; delete the bucket when it is empty) and the `tunnel/google-oauth` secret. A retained table and user pool cost almost nothing; deleting the table loses every claim and Allow-list entry.
 5. Remove the Google OAuth client and `~/.config/tunnel/` if you will not return.

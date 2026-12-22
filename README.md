@@ -35,13 +35,12 @@ Deploys are local only; CI has no AWS credentials.
 
 1. Copy `deploy.config.example.json` to `infra/deploy.config.json` and fill in your own values. The file is gitignored. `-c key=value` overrides one run. `bridgeReservedConcurrency` defaults to 50 and `budgetAmountUsd` to 20.
 2. Check the account has at least 150 unreserved Lambda concurrency (reserving 50 leaves the AWS-required 100): `aws lambda get-account-settings`. Request a quota increase if `UnreservedConcurrentExecutions` is below 150.
-3. `cdk bootstrap` in `us-east-1` and in the home region, then `cdk deploy --all` from `infra/`. A real deploy needs `lambdas/bridge/src/handler.ts` (P6). First deploy: ACM validation completes only after the parent zone delegates to the new zone, which the stack writes.
+3. `cdk bootstrap` in `us-east-1` and in the home region, then `cdk deploy --all` from `infra/`. Three stacks deploy in order: `TunnelEdgeCert` (zone and certificate, `us-east-1`), `Tunnel` (home region) and `TunnelEdgeLogs` (access-log bucket and delivery, `us-east-1`). A real deploy needs `lambdas/bridge/src/handler.ts` (P6). First deploy: ACM validation completes only after the parent zone delegates to the new zone, which the stack writes.
 4. With a `parentDomain` and `parentZoneName` both under `.test` (the example config), `cdk synth` needs no credentials: it uses a dummy account and parent zone and skips both guards, so never deploy from that output.
 
-### Skeleton limits
+### Guardrails
 
-- The Budget, SNS topic, alarms and CloudFront logging are not deployed yet, so **no cost alert exists**. Watch the bill by hand until they land.
-- The IoT lifecycle-event rule is created disabled.
+Deployed with the `Tunnel` stack: the monthly Budget (default $20, alerts at 50% and 100%), one SNS topic with an email subscription to `budgetRecipient` that **does nothing until you confirm it**, alarms for bridge throttles and errors, and the IoT lifecycle-event rule (enabled). CloudFront standard logging v2 goes to a private bucket with a 30-day lifecycle in the `TunnelEdgeLogs` stack. Nothing acts on its own; every guardrail only notifies. See [docs/runbooks.md](docs/runbooks.md).
 
 ### Bridge ingress
 

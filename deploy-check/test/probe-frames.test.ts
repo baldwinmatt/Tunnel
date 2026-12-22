@@ -45,6 +45,42 @@ describe("checkProbeResponse", () => {
     expect(checkProbeResponse(messages)).toEqual({ ok: false, reason: "seq 1 never arrived" });
   });
 
+  it("fails on a conflicting duplicate seq", () => {
+    const other = new TextEncoder().encode("different");
+    const messages = wire([
+      frame(FrameType.RES_HEAD, 0, head),
+      frame(FrameType.DATA, 1, body),
+      frame(FrameType.DATA, 1, other),
+      frame(FrameType.END, 2),
+    ]);
+    expect(checkProbeResponse(messages)).toEqual({
+      ok: false,
+      reason: "seq 1 arrived twice with different content",
+    });
+  });
+
+  it("accepts an identical redelivery, which QoS 1 allows", () => {
+    const messages = wire([
+      frame(FrameType.RES_HEAD, 0, head),
+      frame(FrameType.DATA, 1, body),
+      frame(FrameType.DATA, 1, body),
+      frame(FrameType.END, 2),
+    ]);
+    expect(checkProbeResponse(messages)).toMatchObject({ ok: true, contentFrames: 3 });
+  });
+
+  it("fails on content after END", () => {
+    const messages = wire([
+      frame(FrameType.RES_HEAD, 0, head),
+      frame(FrameType.END, 1),
+      frame(FrameType.DATA, 2, body),
+    ]);
+    expect(checkProbeResponse(messages)).toEqual({
+      ok: false,
+      reason: "content frame seq 2 arrived after END",
+    });
+  });
+
   it("fails on an ERROR frame, naming its code", () => {
     const error = new TextEncoder().encode("\xa1\x64code\x64busy");
     const result = checkProbeResponse(wire([frame(FrameType.ERROR, 0, error)]));

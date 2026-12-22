@@ -11,7 +11,7 @@ node --no-warnings --experimental-transform-types deploy-check/main.ts outputs <
 ## Set up
 
 1. Deploy (see [docs/runbooks.md](../docs/runbooks.md)) and `cargo build --release -p tunnel-cli`.
-2. `cp deploy-check/env.example deploy-check/env.local` and fill in your own values. `env.local` is gitignored. `main.ts outputs <file>` prints the values that come from `cdk deploy --outputs-file <file>`; the check-only outputs it reads (`BridgeFunctionName`, `BridgeFunctionUrl`, `BridgeLogGroupName`, `AuthLogGroupName`, `AccessLogBucketName`, `TunnelDistributionId`) are assumed names. Any it does not find, fill in by hand.
+2. `cp deploy-check/env.example deploy-check/env.local` and fill in your own values. `env.local` is gitignored. `main.ts outputs <file>` prints the values that come from `cdk deploy --outputs-file <file>`; it merges the outputs of all three stacks (`BridgeFunctionName`, `BridgeFunctionUrl`, `BridgeLogGroupName`, `AuthLogGroupName`, `TunnelDistributionId`, `AlarmTopicArn`, `AccessLogBucketName`, among others). Fill in by hand any it does not find.
 3. Run `tunnel login`, then sign in to `https://<TUNNEL_NAME>.<TUNNEL_DOMAIN>/` in a browser and copy the `__Host-tunnel-session` cookie value into `SESSION_COOKIE`. It lasts 12 hours. For the authorization checks, sign a second Allow-list-able Google account in to the same host and fill `VISITOR_EMAIL` and `VISITOR_SESSION_COOKIE`.
 
 `run.sh` without `env.local` stops with an explanation before anything else happens, and refuses a file that still holds the template's placeholders.

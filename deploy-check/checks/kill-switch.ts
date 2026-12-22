@@ -44,6 +44,20 @@ export const killSwitch: DeployCheck[] = [
         Math.round(performance.now() - opened),
       );
 
+      // Registered before the first kill command, so an interrupt at any point still resumes service.
+      const resumeAll = () =>
+        runAll(ctx, resumeCommands({ ...target, concurrency: ctx.env.bridgeReservedConcurrency }));
+      let resumed = false;
+      ctx.onDispose(async () => {
+        if (resumed) return;
+        const problem = await resumeAll();
+        ctx.say(
+          problem
+            ? `RESUME FAILED, run the resume commands in docs/runbooks.md by hand: ${problem}`
+            : "kill switch resumed after an interrupted run",
+        );
+      });
+
       try {
         const engage = await runAll(ctx, killCommands(target));
         if (engage) return fail(engage);
@@ -76,10 +90,8 @@ export const killSwitch: DeployCheck[] = [
             `the open stream was still running ${STREAM_END_LIMIT_MS / 1000} s after engaging`,
           );
       } finally {
-        const resumeProblem = await runAll(
-          ctx,
-          resumeCommands({ ...target, concurrency: ctx.env.bridgeReservedConcurrency }),
-        );
+        const resumeProblem = await resumeAll();
+        resumed = resumeProblem === undefined;
         if (resumeProblem)
           problems.push(
             `RESUME FAILED, run the resume commands in docs/runbooks.md by hand: ${resumeProblem}`,

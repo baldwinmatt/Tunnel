@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { Ctx } from "../lib/ctx.ts";
-import { headerValues } from "../lib/expect.ts";
 import { classifyLogSearch, type LogVerdict } from "../lib/logs.ts";
 import { fail, manual, pass, type Outcome } from "../lib/runner.ts";
-import { once, poll, sleep, type DeployCheck } from "./support.ts";
+import { echoedHeader, once, parseEcho, poll, sleep, type DeployCheck } from "./support.ts";
 
+/** The Auth Lambda logs `{"route":"grant",...}` for every Grant request. */
+const AUTH_ROUTE = '"grant"';
 const LOG_WAIT_MS = 90_000;
 const CLOUDFRONT_WAIT_MS = 8 * 60_000;
 
@@ -17,6 +18,8 @@ interface Probe {
   stem: string;
   query: string;
   requestId: string | undefined;
+  /** Count of Auth Lambda grant log lines before the probe, so only a line the probe added counts. */
+  authBaseline: number;
 }
 
 /** One visitor request with a marker in the path and another only in the query, then one bad Grant. */
@@ -27,10 +30,16 @@ async function sendProbeRequests(ctx: Ctx): Promise<Probe> {
     stem: `lc-${marker}`,
     query: `qs-${marker}`,
     requestId: undefined,
+    authBaseline: 0,
   };
   await ctx.serving();
-  const reply = await ctx.http(`/${probe.stem}?q=${probe.query}`);
-  probe.requestId = headerValues(reply, "x-tunnel-request-id")[0];
+  // The Origin's own response never carries the request id; the Origin sees it as a request header.
+  const reply = await ctx.http(`/echo/${probe.stem}?q=${probe.query}`);
+  probe.requestId = echoedHeader(parseEcho(reply), "x-tunnel-request-id");
+  if (ctx.env.authLogGroup) {
+    const existing = await groupText(ctx, ctx.env.authLogGroup, probe.startedAt);
+    probe.authBaseline = existing.split(AUTH_ROUTE).length - 1;
+  }
   await ctx.raw(`https://${ctx.env.tunnelHost}/_tunnel/grant?g=${probe.query}&to=%2F`);
   return probe;
 }
@@ -127,8 +136,9 @@ export const logs: DeployCheck[] = [
       return awaitVerdict(
         async () =>
           classifyLogSearch([await groupText(ctx, ctx.env.authLogGroup!, probe.startedAt)], {
-            stem: '"route"',
+            stem: AUTH_ROUTE,
             query: probe.query,
+            stemCountAbove: probe.authBaseline,
           }),
         LOG_WAIT_MS,
       );

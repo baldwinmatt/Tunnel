@@ -1,20 +1,28 @@
-/** Accepts `cdk deploy --outputs-file` (`{Tunnel: {...}}`) or `aws cloudformation describe-stacks` output. */
+/**
+ * Accepts `cdk deploy --outputs-file` (one object per stack) or `aws cloudformation describe-stacks`
+ * output, and merges the outputs of every stack: output names do not repeat across the three stacks.
+ */
 export function parseStackOutputs(document: unknown): Record<string, string> {
   if (typeof document === "object" && document !== null) {
-    const { Stacks: stacks, Tunnel: tunnel } = document as Record<string, unknown>;
+    const { Stacks: stacks } = document as { Stacks?: unknown };
     if (Array.isArray(stacks)) {
-      const outputs = (stacks[0] as { Outputs?: { OutputKey: string; OutputValue: string }[] })
-        ?.Outputs;
-      if (outputs) return Object.fromEntries(outputs.map((o) => [o.OutputKey, o.OutputValue]));
+      return Object.fromEntries(
+        stacks.flatMap(
+          (stack: { Outputs?: { OutputKey: string; OutputValue: string }[] }) =>
+            stack.Outputs?.map((output) => [output.OutputKey, output.OutputValue]) ?? [],
+        ),
+      );
     }
-    if (typeof tunnel === "object" && tunnel !== null) return tunnel as Record<string, string>;
+    const perStack = Object.values(document).filter(
+      (value): value is Record<string, string> => typeof value === "object" && value !== null,
+    );
+    if (perStack.length > 0) return Object.assign({}, ...perStack);
   }
-  throw new Error("no Tunnel stack outputs found in that document");
+  throw new Error("no stack outputs found in that document");
 }
 
 /**
- * Only the values the checks need. The bridge, log and distribution outputs are not defined by the stack
- * yet; a name that is absent is simply left for the Owner to fill in by hand.
+ * Only the values the checks need. An output the stack does not define is left for the Owner to fill in by hand.
  */
 const OUTPUT_TO_ENV: Record<string, string> = {
   TunnelDomain: "TUNNEL_DOMAIN",

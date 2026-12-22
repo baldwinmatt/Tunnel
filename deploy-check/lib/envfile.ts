@@ -90,6 +90,6 @@ export function loadDeployEnv(raw: Record<string, string>): DeployEnv {
 /** Keys still holding the template's placeholder values, which would aim a run at nothing real. */
 export function findPlaceholders(raw: Record<string, string>): string[] {
   return Object.entries(raw)
-    .filter(([, value]) => /example/.test(value))
+    .filter(([, value]) => /example\.test|(^|[/.@])example-/.test(value))
     .map(([key]) => key);
 }

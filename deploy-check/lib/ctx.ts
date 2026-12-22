@@ -28,6 +28,10 @@ export interface Ctx {
   stopServing(): Promise<void>;
   /** A second CLI on the same name serving its own fixture, for takeover scenarios. */
   startSecondServing(id: string, extraArgs: readonly string[]): Promise<Serving>;
+  /** Stops every CLI and fixture started by `startSecondServing`, so a scenario leaves a clean slate. */
+  stopSecondServings(): Promise<void>;
+  /** Runs `cleanup` when the run ends or is interrupted; used for steps that must be undone. */
+  onDispose(cleanup: () => Promise<void>): void;
   /** Asks before a step that changes the deployed stack; `--yes` answers for you. */
   confirm(question: string): Promise<boolean>;
   ask(instructions: string): Promise<Answer>;
@@ -47,6 +51,9 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
   };
   const cleanups: (() => Promise<void>)[] = [];
   let primary: Serving | undefined;
+  const secondaries: Serving[] = [];
+  /** After a takeover or release the old lease may still be live, so the next primary takes over. */
+  let primaryMustTakeOver = false;
 
   const cookieHeader = (identity: Identity): Record<string, string> => {
     const value =
@@ -76,10 +83,7 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
       {},
     );
     const serving = { fixture, cli };
-    cleanups.push(async () => {
-      await cli.stop();
-      await fixture.stop();
-    });
+    cleanups.push(() => stopServing(serving));
     try {
       await cli.waitForLine(ONLINE_LINE, ONLINE_TIMEOUT_MS);
     } catch (error) {
@@ -89,6 +93,11 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
       );
     }
     return serving;
+  }
+
+  async function stopServing(serving: Serving): Promise<void> {
+    await serving.cli.stop();
+    await serving.fixture.stop();
   }
 
   async function prompt(text: string): Promise<string | undefined> {
@@ -115,18 +124,35 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
     },
     cli: (args) => exec(env.tunnelBin, args, { env: awsEnv }),
     async serving() {
-      if (primary?.cli.hasExited()) await primary.fixture.stop();
-      if (!primary || primary.cli.hasExited())
-        primary = await startServing("A", env.fixturePort, []);
+      if (primary?.cli.hasExited()) {
+        await primary.fixture.stop();
+        primaryMustTakeOver = true;
+      }
+      if (!primary || primary.cli.hasExited()) {
+        primary = await startServing(
+          "A",
+          env.fixturePort,
+          primaryMustTakeOver ? ["--takeover"] : [],
+        );
+      }
       return primary;
     },
     async stopServing() {
       if (!primary) return;
-      await primary.cli.stop();
-      await primary.fixture.stop();
+      await stopServing(primary);
       primary = undefined;
+      primaryMustTakeOver = true;
     },
-    startSecondServing: (id, extraArgs) => startServing(id, 0, extraArgs),
+    async startSecondServing(id, extraArgs) {
+      const serving = await startServing(id, 0, extraArgs);
+      secondaries.push(serving);
+      return serving;
+    },
+    async stopSecondServings() {
+      for (const serving of secondaries.splice(0)) await stopServing(serving);
+      primaryMustTakeOver = true;
+    },
+    onDispose: (cleanup) => void cleanups.push(cleanup),
     async confirm(question) {
       if (options.yes) return true;
       return (await prompt(`${question} [y/N] `)) === "y";
@@ -140,7 +166,8 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
     },
     say: (line) => console.log(line),
     async dispose() {
-      for (const cleanup of cleanups.reverse()) await cleanup().catch(() => undefined);
+      const pending = cleanups.splice(0).reverse();
+      for (const cleanup of pending) await cleanup().catch(() => undefined);
     },
   };
 }

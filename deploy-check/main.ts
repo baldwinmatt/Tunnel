@@ -57,12 +57,14 @@ async function run(argv: string[]): Promise<number> {
       `\nPASS ${counts.PASS}, FAIL ${counts.FAIL}, SKIP ${counts.SKIP}, MANUAL ${counts.MANUAL}\nResults: ${file}`,
     );
   };
-  process.once("SIGINT", () => {
-    void ctx.dispose().finally(() => {
-      finish();
-      process.exit(130);
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => {
+      void ctx.dispose().finally(() => {
+        finish();
+        process.exit(130);
+      });
     });
-  });
+  }
 
   try {
     await runChecks(checks, {
@@ -87,6 +89,9 @@ async function capacity(): Promise<number> {
   if (!env.sessionCookie) throw new UsageError("capacity needs SESSION_COOKIE in env.local");
   const ctx = createCtx(env, { yes: true });
   const startedAt = new Date().toISOString();
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => void ctx.dispose().finally(() => process.exit(130)));
+  }
   try {
     const reports = await runCapacity(ctx);
     const text = renderCapacityReport(reports, startedAt);

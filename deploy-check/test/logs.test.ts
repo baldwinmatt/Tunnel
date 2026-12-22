@@ -16,6 +16,20 @@ describe("classifyLogSearch", () => {
     expect(result.status).toBe("FAIL");
   });
 
+  it("requires the stem count to rise above a baseline when one is given", () => {
+    const text = ["route grant", "route grant"];
+    expect(
+      classifyLogSearch(text, { stem: "grant", query: "qs-xyz789", stemCountAbove: 2 }).status,
+    ).toBe("PENDING");
+    expect(
+      classifyLogSearch([...text, "route grant"], {
+        stem: "grant",
+        query: "qs-xyz789",
+        stemCountAbove: 2,
+      }).status,
+    ).toBe("PASS");
+  });
+
   it("is pending, not a pass, when the request itself is not in the log yet", () => {
     expect(classifyLogSearch(["unrelated"], marks).status).toBe("PENDING");
   });

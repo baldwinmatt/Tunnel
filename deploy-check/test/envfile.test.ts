@@ -49,6 +49,20 @@ describe("findPlaceholders", () => {
     expect(findPlaceholders(complete)).toEqual(["TUNNEL_DOMAIN", "LOGIN_HOST", "AWS_REGION"]);
   });
 
+  it("does not mistake a real value that merely contains the word", () => {
+    expect(findPlaceholders({ TUNNEL_NAME: "examples", NOTE: "counterexample-run" })).toEqual([]);
+  });
+
+  it("flags the example host and region shapes", () => {
+    expect(
+      findPlaceholders({
+        A: "visitor@example.test",
+        B: "https://example-function-url.lambda-url.example-region-1.on.aws/",
+        C: "example-profile",
+      }),
+    ).toEqual(["A", "B", "C"]);
+  });
+
   it("is empty once the Owner has filled real values", () => {
     expect(findPlaceholders({ TUNNEL_DOMAIN: "t.mine.invalid", AWS_REGION: "r-1" })).toEqual([]);
   });

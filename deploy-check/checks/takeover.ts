@@ -1,5 +1,5 @@
 import type { Ctx } from "../lib/ctx.ts";
-import { fail } from "../lib/runner.ts";
+import { fail, type Outcome } from "../lib/runner.ts";
 import { allOf, once, parseEcho, poll, readPresence, sleep, type DeployCheck } from "./support.ts";
 
 const EXIT_LIMIT_MS = 90_000;
@@ -35,13 +35,15 @@ async function takeover(ctx: Ctx): Promise<TakeoverFacts> {
     for (let attempt = 0; attempt < 3; attempt++)
       answeredBy.push(parseEcho(await ctx.http("/echo")).fixture);
   }
+  const presenceAfter = ctx.env.registryTable ? await readPresence(ctx) : undefined;
+  await ctx.stopSecondServings();
   return {
     displacedExitCode: exit,
     displacedSaidWhy: displaced.cli.lines.some((line) => /another CLI took over/.test(line)),
     displacedExitedAfterMs: exitedAfterMs,
     requestsReachedDisplacedCli: displaced.fixture.state.requests - requestsBefore,
     answeredBy,
-    presenceAfter: ctx.env.registryTable ? await readPresence(ctx) : undefined,
+    presenceAfter,
   };
 }
 
@@ -108,39 +110,45 @@ export const takeoverChecks: DeployCheck[] = [
     title: "Force-release, reclaim, then the old CLI's delayed disconnect changes nothing",
     needs: ["registryTable"],
     async run(ctx) {
-      const current = await ctx.startSecondServing("B2", ["--takeover"]);
-      if (
-        !(await ctx.confirm(
-          `This force-releases ${ctx.env.tunnelName}, deleting its claim and visitor list. Go ahead?`,
-        ))
-      ) {
-        return { status: "SKIP", reason: "not confirmed" };
-      }
-      const released = await ctx.cli(["names", "release", ctx.env.tunnelName, "--force"]);
-      if (released.code !== 0)
-        return fail(`names release --force exited ${released.code}: ${released.stderr.trim()}`);
-      const stopped = await Promise.race([
-        current.cli.exited,
-        sleep(EXIT_LIMIT_MS).then(() => "running" as const),
-      ]);
-      if (stopped === "running") return fail("the released CLI kept running");
-
-      const reclaimed = await ctx.startSecondServing("C", []);
-      const first = await readPresence(ctx);
-      await sleep(EVENT_SETTLE_MS);
-      const later = await readPresence(ctx);
-      const answeredBy = ctx.env.sessionCookie ? parseEcho(await ctx.http("/echo")).fixture : "C";
-      return allOf(
-        [
-          first?.generation ? undefined : "the reclaim wrote no presence",
-          later?.generation === first?.generation && later?.state === "ready"
-            ? undefined
-            : "the reclaimed presence changed after the old CLI's disconnect",
-          answeredBy === "C" ? undefined : `requests were answered by ${answeredBy}, expected C`,
-          reclaimed.cli.hasExited() ? "the reclaiming CLI exited" : undefined,
-        ],
-        "the reclaimed claim kept its generation and stayed ready through the old disconnect",
+      const confirmed = await ctx.confirm(
+        `This force-releases ${ctx.env.tunnelName}, deleting its claim and visitor list. Go ahead?`,
       );
+      if (!confirmed) return { status: "SKIP", reason: "not confirmed" };
+      try {
+        return await forceReleaseAndReclaim(ctx);
+      } finally {
+        await ctx.stopSecondServings();
+      }
     },
   },
 ];
+
+async function forceReleaseAndReclaim(ctx: Ctx): Promise<Outcome> {
+  const current = await ctx.startSecondServing("B2", ["--takeover"]);
+  const released = await ctx.cli(["names", "release", ctx.env.tunnelName, "--force"]);
+  if (released.code !== 0) {
+    return fail(`names release --force exited ${released.code}: ${released.stderr.trim()}`);
+  }
+  const stopped = await Promise.race([
+    current.cli.exited,
+    sleep(EXIT_LIMIT_MS).then(() => "running" as const),
+  ]);
+  if (stopped === "running") return fail("the released CLI kept running");
+
+  const reclaimed = await ctx.startSecondServing("C", []);
+  const first = await readPresence(ctx);
+  await sleep(EVENT_SETTLE_MS);
+  const later = await readPresence(ctx);
+  const answeredBy = ctx.env.sessionCookie ? parseEcho(await ctx.http("/echo")).fixture : "C";
+  return allOf(
+    [
+      first?.generation ? undefined : "the reclaim wrote no presence",
+      later?.generation === first?.generation && later?.state === "ready"
+        ? undefined
+        : "the reclaimed presence changed after the old CLI's disconnect",
+      answeredBy === "C" ? undefined : `requests were answered by ${answeredBy}, expected C`,
+      reclaimed.cli.hasExited() ? "the reclaiming CLI exited" : undefined,
+    ],
+    "the reclaimed claim kept its generation and stayed ready through the old disconnect",
+  );
+}

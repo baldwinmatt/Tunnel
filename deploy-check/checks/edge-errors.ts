@@ -1,5 +1,6 @@
 import { matchReply } from "../lib/expect.ts";
 import { send } from "../lib/http.ts";
+import { fail } from "../lib/runner.ts";
 import { allOf, manualCheck, sleep, type DeployCheck } from "./support.ts";
 
 const MAX_STREAMS = 8;
@@ -35,23 +36,28 @@ export const edgeErrors: DeployCheck[] = [
       await ctx.serving();
       const url = `https://${ctx.env.tunnelHost}/sleep/${HOLD_MS}`;
       const cookie = `__Host-tunnel-session=${ctx.env.sessionCookie}`;
-      const holders = Array.from({ length: MAX_STREAMS }, () => send(url, { headers: { cookie } }));
+      // Each holder's error is captured at creation, so one failing early cannot go unobserved.
+      const holders = Array.from({ length: MAX_STREAMS }, () =>
+        send(url, { headers: { cookie } }).then(
+          () => undefined,
+          (error: Error) => error.message,
+        ),
+      );
       // Short requests stay short until 15 s old, so eight 12 s requests fill every slot.
       await sleep(2_000);
-      try {
-        const ninth = await ctx.http("/echo");
-        return allOf(
-          [
-            matchReply(ninth, { status: 503, headers: { "retry-after": "2" } }),
-            ninth.elapsedMs < 1_000
-              ? undefined
-              : `the busy page took ${ninth.elapsedMs} ms (limit 1000 ms)`,
-          ],
-          `503 busy with Retry-After 2 in ${ninth.elapsedMs} ms`,
-        );
-      } finally {
-        await Promise.allSettled(holders);
-      }
+      const ninth = await ctx.http("/echo").catch((error: Error) => error);
+      const holderErrors = (await Promise.all(holders)).filter((message) => message !== undefined);
+      if (ninth instanceof Error) return fail(`the 9th request failed: ${ninth.message}`);
+      return allOf(
+        [
+          matchReply(ninth, { status: 503, headers: { "retry-after": "2" } }),
+          ninth.elapsedMs < 1_000
+            ? undefined
+            : `the busy page took ${ninth.elapsedMs} ms (limit 1000 ms)`,
+          holderErrors.length === 0 ? undefined : `a holding request failed: ${holderErrors[0]}`,
+        ],
+        `503 busy with Retry-After 2 in ${ninth.elapsedMs} ms`,
+      );
     },
   },
   manualCheck({

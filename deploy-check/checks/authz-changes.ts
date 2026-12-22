@@ -1,25 +1,28 @@
 import { drain } from "../lib/streams.ts";
 import type { Ctx } from "../lib/ctx.ts";
 import { matchReply } from "../lib/expect.ts";
-import { allOf, type DeployCheck } from "./support.ts";
+import { measureCancellation } from "../lib/cancellation.ts";
+import { allOf, sleep, type DeployCheck } from "./support.ts";
 
 const CANCEL_LIMIT_MS = 45_000;
 const NEEDS = ["sessionCookie", "visitorSessionCookie", "visitorEmail"] as const;
 
-/** A Visitor stream opened before the change; resolves with how long it took to end. */
-async function watchVisitorStream(
-  ctx: Ctx,
-): Promise<{ endedAfterMs: Promise<number>; status: number }> {
+/** A Visitor stream opened before the change; `endedAt` is a `performance.now()` value once it ends. */
+async function watchVisitorStream(ctx: Ctx) {
   const live = await ctx.stream("/sse?count=0&interval=2000", {
     as: "visitor",
     headers: { accept: "text/event-stream" },
     timeoutMs: 120_000,
   });
-  const opened = performance.now();
-  const endedAfterMs = drain(live.stream, live.startedAt).then(() =>
-    Math.round(performance.now() - opened),
-  );
-  return { endedAfterMs, status: live.status };
+  const watch = {
+    status: live.status,
+    endedAt: undefined as number | undefined,
+    request: live.request,
+  };
+  const ended = drain(live.stream, live.startedAt).then(() => {
+    watch.endedAt = performance.now();
+  });
+  return { watch, ended };
 }
 
 /** Runs `change`, then checks the new-request and open-stream effects spec section 10 asks for. */
@@ -32,25 +35,25 @@ async function authorizationChange(
   if (added.code !== 0) return [`visitors add failed (${added.code}): ${added.stderr.trim()}`];
 
   const before = await ctx.http("/echo", { as: "visitor" });
-  const stream = await watchVisitorStream(ctx);
+  const { watch, ended } = await watchVisitorStream(ctx);
   const problems: (string | undefined)[] = [
     matchReply(before, { status: 200 })?.replace(/^/, "before the change: "),
-    stream.status === 200 ? undefined : `the Visitor stream opened with ${stream.status}`,
+    watch.status === 200 ? undefined : `the Visitor stream opened with ${watch.status}`,
   ];
 
   problems.push(await change());
+  const changedAt = performance.now();
   const after = await ctx.http("/echo", { as: "visitor" });
   problems.push(matchReply(after, { status: 404 })?.replace(/^/, "new request after the change: "));
 
-  const endedAfterMs = await Promise.race([
-    stream.endedAfterMs,
-    new Promise<number>((resolve) => setTimeout(() => resolve(Infinity), CANCEL_LIMIT_MS)),
-  ]);
-  problems.push(
-    endedAfterMs <= CANCEL_LIMIT_MS
-      ? undefined
-      : `the open stream was still running ${CANCEL_LIMIT_MS / 1000} s after the change`,
-  );
+  await Promise.race([ended, sleep(CANCEL_LIMIT_MS)]);
+  watch.request.destroy();
+  const cancellation = measureCancellation({
+    changedAt,
+    endedAt: watch.endedAt,
+    limitMs: CANCEL_LIMIT_MS,
+  });
+  problems.push(cancellation.ok ? undefined : cancellation.reason);
   return problems;
 }
 

@@ -18,7 +18,13 @@ export function checkProbeResponse(messages: readonly Uint8Array[]): ProbeVerdic
     const isContent = [FrameType.RES_HEAD, FrameType.DATA, FrameType.END].includes(
       frame.type as 2 | 3 | 4,
     );
-    if (isContent) content.set(frame.seq, frame);
+    if (!isContent) continue;
+    const earlier = content.get(frame.seq);
+    // QoS 1 may redeliver a frame; only a different frame under the same seq is a protocol fault.
+    if (earlier && !sameFrame(earlier, frame)) {
+      return { ok: false, reason: `seq ${frame.seq} arrived twice with different content` };
+    }
+    content.set(frame.seq, frame);
   }
 
   const end = [...content.values()].find((frame) => frame.type === FrameType.END);
@@ -26,6 +32,9 @@ export function checkProbeResponse(messages: readonly Uint8Array[]): ProbeVerdic
   for (let seq = 0; seq < end.seq; seq++) {
     if (!content.has(seq)) return { ok: false, reason: `seq ${seq} never arrived` };
   }
+  const late = [...content.keys()].find((seq) => seq > end.seq);
+  if (late !== undefined)
+    return { ok: false, reason: `content frame seq ${late} arrived after END` };
   const head = content.get(0);
   if (head?.type !== FrameType.RES_HEAD) return { ok: false, reason: "seq 0 is not RES_HEAD" };
 
@@ -41,4 +50,8 @@ export function checkProbeResponse(messages: readonly Uint8Array[]): ProbeVerdic
     body: body.toString("utf8"),
     contentFrames: content.size,
   };
+}
+
+function sameFrame(a: Frame, b: Frame): boolean {
+  return a.type === b.type && Buffer.from(a.payload).equals(Buffer.from(b.payload));
 }

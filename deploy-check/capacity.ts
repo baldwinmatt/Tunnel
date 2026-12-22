@@ -27,28 +27,37 @@ function cliWarnings(lines: readonly string[]): number {
   ).length;
 }
 
+/** A request that failed counts as not intact; nothing here rejects, so no stream is left unobserved. */
 async function download(ctx: Ctx, bytes: number): Promise<{ trace: StreamTrace; intact: boolean }> {
-  const live = await ctx.stream(`/bytes/${bytes}`);
-  const result = await drain(live.stream, live.startedAt);
-  const intact =
-    live.status === 200 &&
-    result.completed &&
-    result.bytes === bytes &&
-    result.sha256 === patternDigest(bytes);
-  return { trace: { startMs: 0, chunkAtMs: result.chunkAtMs, endMs: result.endedAtMs }, intact };
+  try {
+    const live = await ctx.stream(`/bytes/${bytes}`);
+    const result = await drain(live.stream, live.startedAt);
+    const intact =
+      live.status === 200 &&
+      result.completed &&
+      result.bytes === bytes &&
+      result.sha256 === patternDigest(bytes);
+    return { trace: { startMs: 0, chunkAtMs: result.chunkAtMs, endMs: result.endedAtMs }, intact };
+  } catch {
+    return { trace: { startMs: 0, chunkAtMs: [], endMs: 0 }, intact: false };
+  }
 }
 
 async function upload(ctx: Ctx, bytes: number): Promise<boolean> {
   const body = patternBytes(0, bytes);
-  const reply = await ctx.http("/echo", {
-    method: "POST",
-    body,
-    headers: { "content-type": "application/octet-stream" },
-    timeoutMs: 180_000,
-  });
-  return (
-    reply.status === 200 && reply.body.includes(createHash("sha256").update(body).digest("hex"))
-  );
+  try {
+    const reply = await ctx.http("/echo", {
+      method: "POST",
+      body,
+      headers: { "content-type": "application/octet-stream" },
+      timeoutMs: 180_000,
+    });
+    return (
+      reply.status === 200 && reply.body.includes(createHash("sha256").update(body).digest("hex"))
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Short GETs, one every 500 ms until `stop`, with each latency recorded. */
@@ -57,8 +66,8 @@ function shortRequests(ctx: Ctx): { stop(): Promise<number[]> } {
   let running = true;
   const loop = (async () => {
     while (running) {
-      const reply = await ctx.http("/echo");
-      latencies.push(reply.status === 200 ? reply.elapsedMs : Number.POSITIVE_INFINITY);
+      const reply = await ctx.http("/echo").catch(() => undefined);
+      latencies.push(reply?.status === 200 ? reply.elapsedMs : Number.POSITIVE_INFINITY);
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   })();
@@ -101,11 +110,18 @@ async function scenarioB(ctx: Ctx): Promise<Outcome> {
 
 /** (c) 6 SSE streams for 5 minutes, with short-request latency measured. Events every 3 s keep "no stall over 5 s" meaningful. */
 async function scenarioC(ctx: Ctx): Promise<Outcome> {
-  const lives = await Promise.all(
+  const attempts = await Promise.allSettled(
     Array.from({ length: 6 }, () =>
       ctx.stream("/sse?count=0&interval=3000", { headers: SSE, timeoutMs: QUIET_SSE_MS + 60_000 }),
     ),
   );
+  const lives = attempts.flatMap((attempt) =>
+    attempt.status === "fulfilled" ? [attempt.value] : [],
+  );
+  if (lives.length < attempts.length) {
+    lives.forEach((live) => live.request.destroy());
+    throw new Error(`only ${lives.length} of 6 SSE streams opened`);
+  }
   const readers = lives.map((live) => drain(live.stream, live.startedAt));
   const shorts = shortRequests(ctx);
   await new Promise((resolve) => setTimeout(resolve, QUIET_SSE_MS));
@@ -146,21 +162,21 @@ async function readSlowly(live: LiveResponse, untilMs: number): Promise<number> 
 /** (d) 1 slow viewer plus 7 healthy streams; the 9th request must be refused. */
 async function scenarioD(ctx: Ctx): Promise<Outcome> {
   const slow = await ctx.stream(`/bytes/${20 * MIB}`);
-  const slowRead = readSlowly(slow, 90_000);
+  const slowRead = readSlowly(slow, 90_000).catch(() => 0);
   const healthy = Array.from({ length: 7 }, () => download(ctx, 10 * MIB));
   await new Promise((resolve) => setTimeout(resolve, 3_000));
-  const ninth = await ctx.http("/echo");
+  const ninth = await ctx.http("/echo").catch(() => undefined);
   const results = await Promise.all(healthy);
   slow.request.destroy();
-  const slowBytes = await slowRead.catch(() => 0);
+  const slowBytes = await slowRead;
   return {
     measured: {
       traces: results.map((r) => r.trace),
       seqGaps: results.filter((r) => !r.intact).length,
-      ninth: { rejectedAfterMs: ninth.status === 503 ? ninth.elapsedMs : undefined },
+      ninth: { rejectedAfterMs: ninth?.status === 503 ? ninth.elapsedMs : undefined },
       shortRequestMs: undefined,
     },
-    detail: `${results.filter((r) => r.intact).length} of 7 healthy intact; slow viewer read ${slowBytes} bytes; 9th request answered ${ninth.status}`,
+    detail: `${results.filter((r) => r.intact).length} of 7 healthy intact; slow viewer read ${slowBytes} bytes; 9th request answered ${ninth?.status ?? "with an error"}`,
   };
 }
 
@@ -176,11 +192,21 @@ export async function runCapacity(ctx: Ctx): Promise<ScenarioReport[]> {
   for (const [name, scenario] of scenarios) {
     ctx.say(`running ${name}`);
     const warningsBefore = cliWarnings(serving.cli.lines);
-    const outcome = await scenario(ctx);
-    outcome.measured.seqGaps += cliWarnings(serving.cli.lines) - warningsBefore;
-    const report = { name, verdict: evaluateScenario(outcome.measured), detail: outcome.detail };
+    let report: ScenarioReport;
+    try {
+      const outcome = await scenario(ctx);
+      outcome.measured.seqGaps += cliWarnings(serving.cli.lines) - warningsBefore;
+      report = { name, verdict: evaluateScenario(outcome.measured), detail: outcome.detail };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      report = {
+        name,
+        verdict: { pass: false, failures: [message] },
+        detail: "the scenario could not run",
+      };
+    }
     ctx.say(
-      `${report.verdict.pass ? "PASS" : "FAIL"} ${name}: ${[outcome.detail, ...report.verdict.failures].join("; ")}`,
+      `${report.verdict.pass ? "PASS" : "FAIL"} ${name}: ${[report.detail, ...report.verdict.failures].join("; ")}`,
     );
     reports.push(report);
   }

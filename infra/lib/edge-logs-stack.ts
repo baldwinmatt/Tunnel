@@ -1,4 +1,4 @@
-import { Duration, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
+import { CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
@@ -74,6 +74,8 @@ export class TunnelEdgeLogsStack extends Stack {
         conditions: { StringEquals: fromThisAccount, ArnLike: fromDeliverySources },
       }),
     );
+
+    new CfnOutput(this, "AccessLogBucketName", { value: bucket.bucketName });
 
     for (const [label, distributionArn] of Object.entries(props.distributionArns)) {
       this.deliverAccessLogs(label, distributionArn, bucket);

@@ -16,6 +16,29 @@ describe("parseStackOutputs", () => {
     expect(outputs).toEqual({ TunnelDomain: "t.example.test" });
   });
 
+  it("merges the outputs of every stack in the outputs file", () => {
+    const outputs = parseStackOutputs({
+      TunnelEdgeCert: { Other: "x" },
+      Tunnel: { TunnelDomain: "t.example.test" },
+      TunnelEdgeLogs: { AccessLogBucketName: "bucket" },
+    });
+    expect(outputs).toEqual({
+      Other: "x",
+      TunnelDomain: "t.example.test",
+      AccessLogBucketName: "bucket",
+    });
+  });
+
+  it("merges every stack of a describe-stacks result", () => {
+    const outputs = parseStackOutputs({
+      Stacks: [
+        { Outputs: [{ OutputKey: "A", OutputValue: "1" }] },
+        { Outputs: [{ OutputKey: "B", OutputValue: "2" }] },
+      ],
+    });
+    expect(outputs).toEqual({ A: "1", B: "2" });
+  });
+
   it("refuses anything else", () => {
     expect(() => parseStackOutputs({ nope: 1 })).toThrow(/outputs/);
   });
@@ -29,7 +52,17 @@ describe("outputsToEnvLines", () => {
       RegistryTableName: "table",
       IotDataEndpoint: "iot.example.test",
       BridgeFunctionName: "fn",
+      AccessLogBucketName: "logs",
+      TunnelDistributionId: "dist",
+      BridgeLogGroupName: "bg",
+      AuthLogGroupName: "ag",
+      BridgeFunctionUrl: "https://fn.example.test/",
     });
+    expect(lines).toContain("CLOUDFRONT_LOG_BUCKET=logs");
+    expect(lines).toContain("TUNNEL_DISTRIBUTION_ID=dist");
+    expect(lines).toContain("BRIDGE_LOG_GROUP=bg");
+    expect(lines).toContain("AUTH_LOG_GROUP=ag");
+    expect(lines).toContain("BRIDGE_FUNCTION_URL=https://fn.example.test/");
     expect(lines).toContain("TUNNEL_DOMAIN=t.example.test");
     expect(lines).toContain("LOGIN_HOST=auth.t.example.test");
     expect(lines).toContain("AWS_REGION=example-region-1");
