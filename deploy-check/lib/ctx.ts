@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { startFixture, type Fixture } from "../fixture/origin.ts";
 import type { DeployEnv } from "./envfile.ts";
@@ -23,6 +24,8 @@ export interface Ctx {
   aws(args: readonly string[]): Promise<ExecResult>;
   awsJson(args: readonly string[]): Promise<unknown>;
   cli(args: readonly string[]): Promise<ExecResult>;
+  /** `cdk <args>` from `infra/`, progress lines forwarded as they arrive. Resolves with the exit code. */
+  cdk(args: readonly string[]): Promise<number | null>;
   /** The Tunnel's CLI serving the fixture Origin; started once and kept for later checks. */
   serving(): Promise<Serving>;
   stopServing(): Promise<void>;
@@ -42,6 +45,12 @@ export interface Ctx {
 const ONLINE_LINE = /state: online/;
 const ONLINE_TIMEOUT_MS = 90_000;
 const NAME_HELD_LINE = /already online elsewhere/;
+const CDK_TIMEOUT_MS = 40 * 60_000;
+const CDK_PROGRESS_POLL_MS = 1_000;
+const repoRoot = join(import.meta.dirname, "..", "..");
+const infraDirectory = join(repoRoot, "infra");
+/** Spawned directly, not through `npx`, so stopping the process stops cdk and not just a wrapper. */
+const cdkBinary = join(repoRoot, "node_modules", ".bin", "cdk");
 
 export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
   const awsEnv: NodeJS.ProcessEnv = {
@@ -127,6 +136,24 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
       return result.stdout.trim() === "" ? {} : JSON.parse(result.stdout);
     },
     cli: (args) => exec(env.tunnelBin, args, { env: awsEnv }),
+    async cdk(args) {
+      const child = spawnLogged(cdkBinary, args, awsEnv, infraDirectory);
+      cleanups.push(() => child.stop());
+      let forwarded = 0;
+      const forward = () => {
+        for (const line of child.lines.slice(forwarded)) console.log(`  cdk: ${line}`);
+        forwarded = child.lines.length;
+      };
+      const progress = setInterval(forward, CDK_PROGRESS_POLL_MS);
+      const deadline = setTimeout(() => void child.stop(), CDK_TIMEOUT_MS);
+      try {
+        return await child.exited;
+      } finally {
+        clearInterval(progress);
+        clearTimeout(deadline);
+        forward();
+      }
+    },
     async serving() {
       if (primary?.cli.hasExited()) {
         await primary.fixture.stop();

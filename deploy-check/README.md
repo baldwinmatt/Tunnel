@@ -20,9 +20,9 @@ node --no-warnings --experimental-transform-types deploy-check/main.ts outputs <
 
 Each check prints `PASS`, `FAIL`, `SKIP` or `MANUAL` with a one-line reason. The exit status is 1 if any check failed, otherwise 0. A matrix is written to `deploy-check/results/<timestamp>.md` (gitignored). Session cookies, tokens and keys are redacted from everything printed or recorded; do not paste raw results that you have edited.
 
-- **SKIP**: a setting the check needs is missing (the reason names it), or the check is slow and `--slow` was not given.
+- **SKIP**: a setting the check needs is missing (the reason names it), or the check is slow and `--slow` was not given. `--slow` includes `ingress.secret-rotation`, which asks before it starts.
 - **MANUAL**: the check needs a browser or a Google login. The instructions print and the script waits: `y` records PASS, `n` records FAIL, Enter leaves it MANUAL. Without a terminal, manual checks stay MANUAL.
-- Steps that change the deployed stack (kill switch, `names release --force`) ask first. `--yes` answers for you.
+- Steps that change the deployed stack (kill switch, secret rotation, `names release --force`) ask first. `--yes` answers for you.
 
 The scripts start a local fixture Origin (`fixture/origin.ts`) and the real CLI serving it on `TUNNEL_NAME`, once, and stop both at the end. The takeover checks start further CLIs on the same name. Because the Session cookie is bound to one host, every scripted check uses that one name.
 
@@ -31,7 +31,7 @@ The scripts start a local fixture Origin (`fixture/origin.ts`) and the real CLI 
 | `--only` | Scripted | Manual |
 |---|---|---|
 | `baseline` | claim and online, 200 with identity, stranger redirected, SSE, 5 MB intact, offline page | Google login in a browser |
-| `ingress` | no or wrong secret refused (direct Function URL), 4 MB POST and PUT, 413 above, 60 s origin timeout in the distribution, bridge 504 at about 50 s | secret rotation |
+| `ingress` | no or wrong secret refused (direct Function URL), 4 MB POST and PUT, 413 above, 60 s origin timeout in the distribution, bridge 504 at about 50 s; `--slow`: secret rotation (below) | |
 | `edge-errors` | Origin 429, 502, 503 pass through, busy page with `Retry-After: 2` for the 9th request | throttling |
 | `grant-session` | forged Grant refused, hostile `return_to` values | replayed, wrong-host and missing-nonce Grants (need a real Grant) |
 | `hostile-origins` | `Set-Cookie` with Domain or `__Host-tunnel` dropped, Session hidden from the Origin, forged `X-Tunnel-User` overwritten, cross-site and same-site POSTs rejected | cookie tossing against a sibling host |
@@ -44,6 +44,19 @@ The scripts start a local fixture Origin (`fixture/origin.ts`) and the real CLI 
 | `browser-fidelity` | | the fixture page; see [docs/release-checklist.md](../docs/release-checklist.md) |
 
 `--list` prints the check ids without needing `env.local`.
+
+### The secret rotation check
+
+`ingress.secret-rotation` runs the whole "Ingress secret rotation" runbook and needs `--slow`, `SESSION_COOKIE`, `BRIDGE_FUNCTION_NAME` and `BRIDGE_FUNCTION_URL`. It takes about 15 minutes and redeploys the `Tunnel` stack with `infra/deploy.config.json`; the AWS profile in `env.local` needs `secretsmanager:PutSecretValue` on the ingress secret and the permissions of `cdk deploy` (CloudFormation and the roles CDK assumes). It confirms first (`--yes` answers for you), then:
+
+1. writes `{current: <new>, previous: <old current>}` to the ingress secret (through a private temporary file, so no secret is in a process argument or in any output);
+2. waits out the bridge's 5 minute secret cache (plus a margin), so every warm bridge holds the new pair before CloudFront sends the new value;
+3. runs `cdk deploy Tunnel -c ingressSecretVersion=<VersionId>` from `infra/`, printing CDK's progress, then checks that a Visitor request works, the old secret still reaches the bridge, and a wrong one gets 403;
+4. removes `previous`, waits out the cache again, and checks that the old secret now gets 403 while the new one and a Visitor request still work.
+
+The direct Function URL calls send a placeholder `x-tunnel-user` and no `x-tunnel-host`: an accepted secret gets the bridge's offline page (404) and a refused one the plain 403.
+
+`previous` is dropped only after the redeploy has finished. If the run fails or is interrupted before that, the secret holds both values, so CloudFront and the bridge still agree; the check prints the commands to finish by hand. The manual procedure stays in [docs/runbooks.md](../docs/runbooks.md) as the reference and fallback.
 
 ### The IoT codec check
 

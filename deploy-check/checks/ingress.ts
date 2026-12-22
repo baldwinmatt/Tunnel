@@ -1,7 +1,7 @@
 import { originReadTimeouts } from "../lib/cloudfront.ts";
 import { matchReply } from "../lib/expect.ts";
 import { fail, pass } from "../lib/runner.ts";
-import { allOf, manualCheck, parseEcho, type DeployCheck } from "./support.ts";
+import { allOf, parseEcho, type DeployCheck } from "./support.ts";
 import { createHash } from "node:crypto";
 import { patternBytes } from "../fixture/origin.ts";
 
@@ -35,14 +35,6 @@ export const ingress: DeployCheck[] = [
       );
     },
   },
-  manualCheck({
-    id: "ingress.secret-rotation",
-    area: "ingress",
-    title: "Rotation: both current and previous secrets are accepted",
-    steps: `Follow "Ingress secret rotation" in docs/runbooks.md.
-Between step 2 (previous := old current, new current deployed) and step 5, confirm a Visitor request still works (the CloudFront header holds the new value, the bridge accepts both).
-After dropping the previous key, wait out the bridge's 5 minute secret cache, then confirm the old value is refused: the direct Function URL call with the old secret returns 403.`,
-  }),
   {
     id: "ingress.body-4mb",
     area: "ingress",

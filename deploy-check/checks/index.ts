@@ -8,6 +8,7 @@ import { ingress } from "./ingress.ts";
 import { iotCodecs } from "./iot-codecs.ts";
 import { killSwitch } from "./kill-switch.ts";
 import { logs } from "./logs.ts";
+import { secretRotation } from "./secret-rotation.ts";
 import { streams } from "./streams.ts";
 import type { DeployCheck } from "./support.ts";
 import { takeoverChecks } from "./takeover.ts";
@@ -24,6 +25,7 @@ export const ALL_CHECKS: DeployCheck[] = [
   ...iotCodecs,
   ...authzChanges,
   ...takeoverChecks,
+  ...secretRotation,
   ...killSwitch,
   ...browserFidelity,
 ];

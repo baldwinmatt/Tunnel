@@ -78,7 +78,9 @@ Setting concurrency back is what lets requests through; deleting the item is wha
 
 ## Ingress secret rotation
 
-The bridge Function URL has auth NONE, so the only gate is the `x-tunnel-ingress` header CloudFront adds. The bridge accepts a `current` and a `previous` secret from Secrets Manager. Rotation swaps the pair first, then the CloudFront header, and drops the old one at the next rotation. Never write an empty `previous`: an empty value would match an empty header. Remove the key instead.
+The bridge Function URL has auth NONE, so the only gate is the `x-tunnel-ingress` header CloudFront adds. The bridge accepts a `current` and a `previous` secret from Secrets Manager. Rotation swaps the pair first, then the CloudFront header, then drops the old one.
+
+`deploy-check/run.sh --only ingress --slow` automates the steps below and verifies them (about 15 minutes, asks first); use this section as the reference, and to finish by hand when that check is interrupted. Never write an empty `previous`: an empty value would match an empty header. Remove the key instead.
 
 1. Find the secret from the bridge's environment and write the pair without printing either value (needs `jq` and `openssl`):
 
@@ -89,7 +91,7 @@ The bridge Function URL has auth NONE, so the only gate is the `x-tunnel-ingress
    version_id="$(aws secretsmanager put-secret-value --secret-id "$secret_id" --secret-string "$(jq -n --arg c "$new_current" --arg p "$old_current" '{current: $c, previous: $p}')" --query VersionId --output text)"
    ```
 
-2. Redeploy with that version so CloudFormation re-resolves the CloudFront header reference: `npx cdk deploy --all -c ingressSecretVersion="$version_id"` from `infra/`, or set `ingressSecretVersion` in `deploy.config.json`. Until the deploy finishes CloudFront still sends the old value, which is now `previous`, so Visitors see no outage.
+2. Wait 5 minutes after writing the pair, so every warm bridge and Auth Lambda has cached it; CloudFront must not send the new value to one that still holds only the old pair. Then redeploy with that version so CloudFormation re-resolves the CloudFront header reference: `npx cdk deploy Tunnel -c ingressSecretVersion="$version_id"` from `infra/`, or set `ingressSecretVersion` in `deploy.config.json`. Until the deploy finishes CloudFront still sends the old value, which is now `previous`, so Visitors see no outage.
 3. The bridge caches the secret pair for up to 5 minutes, so a rotated-out secret stays valid for that long after you remove it.
 4. Once step 2 has finished and the cache has expired, drop `previous`:
 
