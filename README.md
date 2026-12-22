@@ -10,6 +10,7 @@ infra/     CDK app (TypeScript)
 lambdas/   bridge and auth (TypeScript)
 pages/     static Visitor pages
 spec/      golden vectors shared by the Rust and TypeScript codecs
+deploy-check/  hand-run checks and capacity gate for a deployed stack
 ```
 
 ## Development
@@ -21,6 +22,12 @@ npm run format:check
 npm run typecheck
 npm test
 ```
+
+## Operations
+
+- [docs/runbooks.md](docs/runbooks.md): first deploy, login, names and visitors, the kill switch, ingress secret rotation, `revoke`, the concurrency check, log queries, alarms and teardown.
+- [deploy-check/README.md](deploy-check/README.md): `deploy-check/run.sh` and `deploy-check/capacity.sh`, run by hand against your own stack.
+- [docs/release-checklist.md](docs/release-checklist.md): browser fidelity fixture, manual steps and the first-deploy items.
 
 ## Deploy
 

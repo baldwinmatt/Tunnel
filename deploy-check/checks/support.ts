@@ -13,12 +13,15 @@ export function manualCheck(spec: {
   area: Area;
   title: string;
   steps: string;
+  /** Start the CLI and fixture Origin first, so the steps have something to open. */
+  serve?: boolean;
 }): DeployCheck {
   return {
     id: spec.id,
     area: spec.area,
     title: spec.title,
     async run(ctx) {
+      if (spec.serve) await ctx.serving();
       const answer = await ctx.ask(spec.steps);
       if (answer === "yes") return pass("confirmed by the Owner");
       if (answer === "no") return fail("the Owner reported a failure");
