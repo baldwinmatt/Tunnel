@@ -18,7 +18,7 @@ use tunnel_cli::signing_keys::{Change, KvsKeyStore};
 use tunnel_cli::status::{self, EdgeCheck, ReqwestProbe};
 
 use args::{AllowCommand, Cli, Command, InitArgs, NamesCommand, RevokeArgs, VisitorsCommand};
-use session::{table, token_store, Session};
+use session::{table, token_store, Purpose, Session};
 
 /// 2 is clap's own code for a usage error.
 const EXIT_FAILURE: u8 = 1;
@@ -127,7 +127,7 @@ async fn status(config: &Config) -> anyhow::Result<ExitCode> {
     if !using_profile && logged_in.starts_with("not logged in") {
         return Ok(ExitCode::from(EXIT_LOGIN_REQUIRED));
     }
-    let session = Session::open(config).await?;
+    let session = Session::open(config, Purpose::Admin).await?;
     let table = table(&session, config)?;
     let report = status::collect(
         &table,
@@ -154,7 +154,7 @@ async fn names(command: NamesCommand, config: &Config) -> anyhow::Result<()> {
         NamesCommand::Ls => None,
         NamesCommand::Release { name, .. } => Some(tunnel_cli::names::from_flag(name)?),
     };
-    let session = Session::open(config).await?;
+    let session = Session::open(config, Purpose::Admin).await?;
     let table = table(&session, config)?;
     let mut out = std::io::stdout();
     match (command, release) {
@@ -171,7 +171,7 @@ async fn allow(command: AllowCommand, config: &Config) -> anyhow::Result<()> {
         AllowCommand::Add { email } | AllowCommand::Rm { email } => Some(Email::parse(email)?),
         AllowCommand::Ls => None,
     };
-    let session = Session::open(config).await?;
+    let session = Session::open(config, Purpose::Admin).await?;
     let table = table(&session, config)?;
     let mut out = std::io::stdout();
     match (command, email) {
@@ -194,7 +194,7 @@ async fn visitors(command: VisitorsCommand, config: &Config) -> anyhow::Result<(
         VisitorsCommand::Ls { tunnel } => (tunnel, None),
     };
     let name = serve::name_from_flag_or_directory(tunnel.name.as_deref())?;
-    let session = Session::open(config).await?;
+    let session = Session::open(config, Purpose::Admin).await?;
     let table = table(&session, config)?;
     let mut out = std::io::stdout();
     match (command, email) {
@@ -210,7 +210,7 @@ async fn visitors(command: VisitorsCommand, config: &Config) -> anyhow::Result<(
 }
 
 async fn revoke(args: RevokeArgs, config: &Config) -> anyhow::Result<()> {
-    let session = Session::open(config).await?;
+    let session = Session::open(config, Purpose::Admin).await?;
     let store = KvsKeyStore::new(
         aws_sdk_cloudfrontkeyvaluestore::Client::new(&session.sdk_config),
         config.require("signing_key_store_arn")?.to_owned(),

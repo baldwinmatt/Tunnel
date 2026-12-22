@@ -18,7 +18,7 @@ use tunnel_cli::supervisor::{Exit, Supervisor};
 use tunnel_cli::timing::Timing;
 
 use crate::args::ServeArgs;
-use crate::session::{table, LoginProblemWatch, Session};
+use crate::session::{table, LoginProblemWatch, Purpose, Session};
 
 pub fn init_tracing(verbose: bool) {
     let default = if verbose {
@@ -64,7 +64,7 @@ pub async fn run(args: ServeArgs, config: Config) -> anyhow::Result<()> {
     let domain = config.require("domain")?.to_owned();
     let region = config.require("region")?.to_owned();
     let iot_endpoint = config.require("iot_endpoint")?.to_owned();
-    let session = Session::open(&config).await?;
+    let session = Session::open(&config, Purpose::Serve).await?;
     let credentials = session
         .sdk_config
         .credentials_provider()
