@@ -6,6 +6,7 @@ use std::future::Future;
 
 use aws_sdk_cloudfrontkeyvaluestore::operation::get_key::GetKeyError;
 use aws_sdk_cloudfrontkeyvaluestore::operation::update_keys::UpdateKeysError;
+use aws_sdk_cloudfrontkeyvaluestore::types::error::ValidationException;
 use aws_sdk_cloudfrontkeyvaluestore::types::PutKeyRequestListItem;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -138,6 +139,16 @@ pub async fn change_keys(
     Err(KeysError::Conflict)
 }
 
+/// A stale `IfMatch` is reported by the service as a `ValidationException`
+/// ("Pre-Condition failed during ..."), not as a `ConflictException`; the
+/// exception carries no code that tells the two kinds of validation failure
+/// apart, so the message is the only discriminator.
+fn is_stale_etag(failure: &ValidationException) -> bool {
+    failure
+        .message()
+        .is_some_and(|message| message.contains("Pre-Condition failed"))
+}
+
 pub struct KvsKeyStore {
     client: aws_sdk_cloudfrontkeyvaluestore::Client,
     store_arn: String,
@@ -199,6 +210,9 @@ impl KeyStore for KvsKeyStore {
             .map(|_| ())
             .map_err(|error| match error.into_service_error() {
                 UpdateKeysError::ConflictException(_) => KeyStoreError::Conflict,
+                UpdateKeysError::ValidationException(failure) if is_stale_etag(&failure) => {
+                    KeyStoreError::Conflict
+                }
                 other => KeyStoreError::Unavailable(other.to_string()),
             })
     }
