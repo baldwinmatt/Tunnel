@@ -76,16 +76,9 @@ export const secretRotation: DeployCheck[] = [
     id: "ingress.secret-rotation",
     area: "ingress",
     title: "Rotation: the previous secret works until dropped, then is refused",
-    needs: ["sessionCookie", "bridgeFunctionName", "bridgeFunctionUrl"],
+    needs: ["ownerSession", "bridgeFunctionName", "bridgeFunctionUrl", "deployConfigPath"],
     slowMinutes: 15,
     async run(ctx) {
-      if (
-        !(await ctx.confirm(
-          "This rotates the ingress secret and redeploys the Tunnel stack, about 15 minutes. Go ahead?",
-        ))
-      ) {
-        return skip("not confirmed");
-      }
       const url = ctx.env.bridgeFunctionUrl!;
       const direct = (secret: string) =>
         ctx.raw(url, {

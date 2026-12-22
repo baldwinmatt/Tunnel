@@ -2,7 +2,7 @@ import { killCommands, resumeCommands, type AwsCommand } from "../lib/runbook-co
 import { drain } from "../lib/streams.ts";
 import type { Ctx } from "../lib/ctx.ts";
 import { matchReply } from "../lib/expect.ts";
-import { fail, pass, skip } from "../lib/runner.ts";
+import { fail, pass } from "../lib/runner.ts";
 import { poll, type DeployCheck } from "./support.ts";
 
 const STREAM_END_LIMIT_MS = 45_000;
@@ -23,16 +23,9 @@ export const killSwitch: DeployCheck[] = [
     id: "kill-switch.apply-and-resume",
     area: "kill-switch",
     title: "Kill switch rejects requests and ends streams; resume restores service",
-    needs: ["sessionCookie", "bridgeFunctionName", "registryTable"],
+    needs: ["ownerSession", "bridgeFunctionName", "registryTable"],
     async run(ctx) {
       const target = { functionName: ctx.env.bridgeFunctionName!, table: ctx.env.registryTable! };
-      if (
-        !(await ctx.confirm(
-          "This engages the kill switch on the deployed stack for a few minutes. Go ahead?",
-        ))
-      ) {
-        return skip("not confirmed");
-      }
       await ctx.serving();
       const problems: string[] = [];
       const open = await ctx.stream("/sse?count=0&interval=2000", {

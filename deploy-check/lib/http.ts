@@ -7,6 +7,8 @@ export interface HttpOptions {
   headers?: Record<string, string>;
   body?: Buffer | string;
   timeoutMs?: number;
+  /** Sent as the request path exactly as written, where a URL would normalise `..` and `//`. */
+  rawPath?: string;
   /** Bytes of the response body kept as text; the rest is counted and discarded. */
   bodyLimit?: number;
 }
@@ -34,7 +36,12 @@ export function open(url: string, options: HttpOptions = {}): Promise<LiveRespon
     const startedAt = performance.now();
     const request = httpsRequest(
       url,
-      { method: options.method ?? "GET", headers: options.headers, agent: false },
+      {
+        method: options.method ?? "GET",
+        headers: options.headers,
+        agent: false,
+        ...(options.rawPath === undefined ? {} : { path: options.rawPath }),
+      },
       (stream) =>
         resolve({
           status: stream.statusCode ?? 0,

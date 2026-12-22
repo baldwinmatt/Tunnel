@@ -35,6 +35,10 @@ const OUTPUT_TO_ENV: Record<string, string> = {
   AuthLogGroupName: "AUTH_LOG_GROUP",
   AccessLogBucketName: "CLOUDFRONT_LOG_BUCKET",
   TunnelDistributionId: "TUNNEL_DISTRIBUTION_ID",
+  SigningKeyStoreArn: "SIGNING_KEY_STORE_ARN",
+  AlarmTopicArn: "ALARM_TOPIC_ARN",
+  UserPoolId: "USER_POOL_ID",
+  CliAppClientId: "CLI_APP_CLIENT_ID",
 };
 
 export function outputsToEnvLines(outputs: Record<string, string>): string[] {

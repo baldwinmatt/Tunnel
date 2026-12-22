@@ -17,6 +17,7 @@ describe("redact", () => {
     ["aws key", "AKIAABCDEFGHIJKLMNOP"],
     ["aws temporary key", "ASIAABCDEFGHIJKLMNOP"],
     ["signed url", "wss://h/mqtt?X-Amz-Signature=deadbeef&X-Amz-Security-Token=tok"],
+    ["minted token", "refused v1.eyJlIjoiYSJ9.64_jcZxM-E3l2AdGW1SfVSK8ciVRp8xnvy0qylM5ipI today"],
     ["jwt", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln"],
   ])("removes a %s by shape", (_label, text) => {
     const out = redact(text, []);

@@ -6,6 +6,7 @@ const SECRET_SHAPES: RegExp[] = [
   /(authorization:\s*(?:bearer|basic)\s+)\S+/gi,
   /([?&](?:g|grant|token|code|X-Amz-[A-Za-z-]+)=)[^&\s]+/g,
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  /\bv1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}\b/g,
   /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
 ];
 

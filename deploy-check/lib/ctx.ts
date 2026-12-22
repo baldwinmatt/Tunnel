@@ -1,29 +1,50 @@
 import { join } from "node:path";
-import { createInterface } from "node:readline/promises";
 import { startFixture, type Fixture } from "../fixture/origin.ts";
 import type { DeployEnv } from "./envfile.ts";
 import type { Reply } from "./expect.ts";
 import { open, send, type HttpOptions, type LiveResponse } from "./http.ts";
 import { exec, spawnLogged, type ExecResult, type RunningProcess } from "./proc.ts";
+import {
+  NONCE_COOKIE_NAME,
+  SESSION_COOKIE_NAME,
+  decodeSigningKey,
+  mintGrant,
+  mintSession,
+  type MintedGrant,
+} from "./session-mint.ts";
 
 export type Identity = "owner" | "visitor" | "stranger";
-export type Answer = "yes" | "no" | "skip";
-
 export interface Serving {
   fixture: Fixture;
   cli: RunningProcess;
 }
 
+export type AsIdentity = HttpOptions & {
+  as?: Identity;
+  /** Another Tunnel host; the Session sent is minted for it. */
+  host?: string;
+};
+
 export interface Ctx {
   env: DeployEnv;
+  /** Every credential this run has minted or read; grows, and must never reach the terminal or a file. */
+  readonly secrets: string[];
   /** Request to the Tunnel host as `as` (default the Owner). */
-  http(path: string, options?: HttpOptions & { as?: Identity }): Promise<Reply>;
-  stream(path: string, options?: HttpOptions & { as?: Identity }): Promise<LiveResponse>;
+  http(path: string, options?: AsIdentity): Promise<Reply>;
+  stream(path: string, options?: AsIdentity): Promise<LiveResponse>;
+  /** The `__Host-tunnel-session` value for `host`, or undefined when no Session source is configured. */
+  session(identity: Identity, host?: string): Promise<string | undefined>;
+  /** A Grant for `host` signed like the Auth Lambda's, with the nonce cookie value it is bound to. */
+  grant(host: string, identity?: Identity): Promise<MintedGrant>;
+  /** Drops minted Sessions and the cached key; the next request signs with the key then in the store. */
+  forgetSessions(): void;
   /** A request to any absolute URL, with no Session. */
   raw(url: string, options?: HttpOptions): Promise<Reply>;
   aws(args: readonly string[]): Promise<ExecResult>;
   awsJson(args: readonly string[]): Promise<unknown>;
-  cli(args: readonly string[]): Promise<ExecResult>;
+  /** The CLI as a running process, stopped when the run ends; for commands a check interrupts. */
+  spawnCli(args: readonly string[]): RunningProcess;
+  cli(args: readonly string[], options?: { timeoutMs?: number }): Promise<ExecResult>;
   /** `cdk <args>` from `infra/`, progress lines forwarded as they arrive. Resolves with the exit code. */
   cdk(args: readonly string[]): Promise<number | null>;
   /** The Tunnel's CLI serving the fixture Origin; started once and kept for later checks. */
@@ -33,11 +54,10 @@ export interface Ctx {
   startSecondServing(id: string, extraArgs: readonly string[]): Promise<Serving>;
   /** Stops every CLI and fixture started by `startSecondServing`, so a scenario leaves a clean slate. */
   stopSecondServings(): Promise<void>;
+  /** A fixture served under another name; the name is released when the run ends. */
+  serveNamed(name: string, fixtureId: string): Promise<Serving>;
   /** Runs `cleanup` when the run ends or is interrupted; used for steps that must be undone. */
   onDispose(cleanup: () => Promise<void>): void;
-  /** Asks before a step that changes the deployed stack; `--yes` answers for you. */
-  confirm(question: string): Promise<boolean>;
-  ask(instructions: string): Promise<Answer>;
   say(line: string): void;
   dispose(): Promise<void>;
 }
@@ -47,12 +67,14 @@ const ONLINE_TIMEOUT_MS = 90_000;
 const NAME_HELD_LINE = /already online elsewhere/;
 const CDK_TIMEOUT_MS = 40 * 60_000;
 const CDK_PROGRESS_POLL_MS = 1_000;
+const SESSION_LIFETIME_SECONDS = 2 * 3600;
+const SESSION_REFRESH_MARGIN_SECONDS = 600;
 const repoRoot = join(import.meta.dirname, "..", "..");
 const infraDirectory = join(repoRoot, "infra");
 /** Spawned directly, not through `npx`, so stopping the process stops cdk and not just a wrapper. */
 const cdkBinary = join(repoRoot, "node_modules", ".bin", "cdk");
 
-export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
+export function createCtx(env: DeployEnv): Ctx {
   const awsEnv: NodeJS.ProcessEnv = {
     AWS_REGION: env.awsRegion,
     AWS_DEFAULT_REGION: env.awsRegion,
@@ -65,33 +87,87 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
   /** After a takeover or release the old lease may still be live, so the next primary takes over. */
   let primaryMustTakeOver = false;
 
-  const cookieHeader = (identity: Identity): Record<string, string> => {
-    const value =
-      identity === "owner"
-        ? env.sessionCookie
-        : identity === "visitor"
-          ? env.visitorSessionCookie
-          : undefined;
-    return value ? { cookie: `__Host-tunnel-session=${value}` } : {};
+  const secrets: string[] = [];
+  const remember = (secret: string) => {
+    secrets.push(secret);
+    return secret;
   };
-  const tunnelOptions = (extra: HttpOptions & { as?: Identity } = {}): HttpOptions => {
-    const session = cookieHeader(extra.as ?? "owner").cookie;
-    const cookie = [session, extra.headers?.["cookie"]].filter(Boolean).join("; ");
-    return { ...extra, headers: { ...extra.headers, ...(cookie ? { cookie } : {}) } };
+  let signingKey: Promise<Uint8Array> | undefined;
+  const sessions = new Map<string, { value: string; expiresAt: number }>();
+
+  const readSigningKey = async (): Promise<Uint8Array> => {
+    const result = await exec(
+      "aws",
+      [
+        "cloudfront-keyvaluestore",
+        "get-key",
+        "--kvs-arn",
+        env.signingKeyStoreArn!,
+        "--key",
+        "current",
+        "--output",
+        "json",
+      ],
+      { env: awsEnv },
+    );
+    if (result.code !== 0) {
+      throw new Error(`could not read the signing key: ${result.stderr.trim()}`);
+    }
+    const { Value } = JSON.parse(result.stdout) as { Value?: string };
+    if (Value) remember(Value);
+    const key = decodeSigningKey(Value);
+    remember(Buffer.from(key).toString("base64url"));
+    return key;
   };
-  const tunnelUrl = (path: string) => `https://${env.tunnelHost}${path}`;
+  const key = () => (signingKey ??= readSigningKey());
+
+  const sessionFor = async (identity: Identity, host: string): Promise<string | undefined> => {
+    if (identity === "stranger") return undefined;
+    const source = identity === "owner" ? env.ownerSession : env.visitorSession;
+    const pasted = identity === "owner" ? env.sessionCookie : env.visitorSessionCookie;
+    if (source === undefined) return undefined;
+    if (source === "pasted") return host === env.tunnelHost ? pasted : undefined;
+
+    const cacheKey = `${identity}@${host}`;
+    const cached = sessions.get(cacheKey);
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    if (cached && cached.expiresAt - nowSeconds > SESSION_REFRESH_MARGIN_SECONDS) {
+      return cached.value;
+    }
+    const value = remember(
+      mintSession(await key(), {
+        email: (identity === "owner" ? env.ownerEmail : env.visitorEmail)!,
+        host,
+        nowSeconds,
+        lifetimeSeconds: SESSION_LIFETIME_SECONDS,
+      }),
+    );
+    sessions.set(cacheKey, { value, expiresAt: nowSeconds + SESSION_LIFETIME_SECONDS });
+    return value;
+  };
+
+  const tunnelOptions = async (extra: AsIdentity = {}): Promise<HttpOptions> => {
+    const { as, host, ...request } = extra;
+    const session = await sessionFor(as ?? "owner", host ?? env.tunnelHost);
+    const cookie = [
+      session ? `${SESSION_COOKIE_NAME}=${session}` : undefined,
+      request.headers?.["cookie"],
+    ]
+      .filter(Boolean)
+      .join("; ");
+    return { ...request, headers: { ...request.headers, ...(cookie ? { cookie } : {}) } };
+  };
+  const tunnelUrl = (path: string, host: string | undefined) =>
+    `https://${host ?? env.tunnelHost}${path}`;
 
   async function startServing(
     fixtureId: string,
     port: number,
     cliArgs: readonly string[],
+    name = env.tunnelName,
   ): Promise<Serving> {
     const fixture = await startFixture({ id: fixtureId, port });
-    const cli = spawnLogged(
-      env.tunnelBin,
-      [String(fixture.port), "--name", env.tunnelName, ...cliArgs],
-      {},
-    );
+    const cli = spawnLogged(env.tunnelBin, [String(fixture.port), "--name", name, ...cliArgs], {});
     const serving = { fixture, cli };
     cleanups.push(() => stopServing(serving));
     try {
@@ -113,20 +189,28 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
     await serving.fixture.stop();
   }
 
-  async function prompt(text: string): Promise<string | undefined> {
-    if (!process.stdin.isTTY) return undefined;
-    const lines = createInterface({ input: process.stdin, output: process.stdout });
-    try {
-      return (await lines.question(text)).trim().toLowerCase();
-    } finally {
-      lines.close();
-    }
-  }
-
   return {
     env,
-    http: (path, extra) => send(tunnelUrl(path), tunnelOptions(extra)),
-    stream: (path, extra) => open(tunnelUrl(path), tunnelOptions(extra)),
+    secrets,
+    http: async (path, extra) => send(tunnelUrl(path, extra?.host), await tunnelOptions(extra)),
+    stream: async (path, extra) => open(tunnelUrl(path, extra?.host), await tunnelOptions(extra)),
+    session: (identity, host) => sessionFor(identity, host ?? env.tunnelHost),
+    async grant(host, identity = "visitor") {
+      const email = identity === "owner" ? env.ownerEmail : env.visitorEmail;
+      const grant = mintGrant(await key(), {
+        email: email!,
+        host,
+        nowSeconds: Math.floor(Date.now() / 1000),
+        loginLifetimeSeconds: SESSION_LIFETIME_SECONDS,
+      });
+      remember(grant.token);
+      remember(grant.nonce);
+      return grant;
+    },
+    forgetSessions() {
+      signingKey = undefined;
+      sessions.clear();
+    },
     raw: (url, extra) => send(url, extra),
     aws: (args) => exec("aws", [...args, "--output", "json"], { env: awsEnv }),
     async awsJson(args) {
@@ -135,7 +219,12 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
         throw new Error(`aws ${args.slice(0, 2).join(" ")} failed: ${result.stderr.trim()}`);
       return result.stdout.trim() === "" ? {} : JSON.parse(result.stdout);
     },
-    cli: (args) => exec(env.tunnelBin, args, { env: awsEnv }),
+    cli: (args, options) => exec(env.tunnelBin, args, { env: awsEnv, ...options }),
+    spawnCli(args) {
+      const child = spawnLogged(env.tunnelBin, args, awsEnv);
+      cleanups.push(() => child.stop());
+      return child;
+    },
     async cdk(args) {
       const child = spawnLogged(cdkBinary, args, awsEnv, infraDirectory);
       cleanups.push(() => child.stop());
@@ -183,18 +272,14 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
       for (const serving of secondaries.splice(0)) await stopServing(serving);
       primaryMustTakeOver = true;
     },
+    async serveNamed(name, fixtureId) {
+      cleanups.push(
+        async () =>
+          void (await exec(env.tunnelBin, ["names", "release", name, "--force"], { env: awsEnv })),
+      );
+      return startServing(fixtureId, 0, [], name);
+    },
     onDispose: (cleanup) => void cleanups.push(cleanup),
-    async confirm(question) {
-      if (options.yes) return true;
-      return (await prompt(`${question} [y/N] `)) === "y";
-    },
-    async ask(instructions) {
-      console.log(`\nMANUAL CHECK\n${instructions}\n`);
-      const answer = await prompt("Result: [y]es it passed / [n]o it failed / Enter to skip: ");
-      if (answer === "y" || answer === "yes") return "yes";
-      if (answer === "n" || answer === "no") return "no";
-      return "skip";
-    },
     say: (line) => console.log(line),
     async dispose() {
       const pending = cleanups.splice(0).reverse();
