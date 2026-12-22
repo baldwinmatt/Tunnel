@@ -20,6 +20,8 @@ import {
   PACING_BYTES_PER_SEC,
   PING_INTERVAL_MS,
   RECEIVE_BUFFER_FRAMES,
+  RECHECK_INTERVAL_MS,
+  RECHECK_MAX_CONSECUTIVE_FAILURES,
   REQUEST_BODY_DEADLINE_MS,
   RESPONSE_HEAD_DEADLINE_MS,
   SEND_WINDOW,
@@ -29,7 +31,15 @@ import {
   SUBSCRIBE_TIMEOUT_MS,
 } from "./limits.ts";
 import { RESPONSES, respondWithPage, type PageResponse } from "./pages.ts";
-import type { BridgeTransport, PageStore, ResponseSink, Scheduler, Unsubscribe } from "./ports.ts";
+import type {
+  BridgeTransport,
+  PageStore,
+  Registry,
+  ResponseSink,
+  Scheduler,
+  TunnelItem,
+  Unsubscribe,
+} from "./ports.ts";
 import { declaredLength, toResponseStart } from "./response.ts";
 import { SequenceError, Sequencer } from "./sequencer.ts";
 import { EventBoundary, KEEPALIVE_COMMENT, isKeepaliveEligible } from "./sse.ts";
@@ -39,6 +49,11 @@ export type CloseReason =
   | "offline"
   | "no_identity"
   | "not_on_visitor_list"
+  | "visitor_removed"
+  | "released"
+  | "generation_changed"
+  | "killed"
+  | "recheck_failed"
   | "update_required"
   | "bad_request"
   | "too_large"
@@ -87,6 +102,11 @@ export interface StreamParams {
   sink: ResponseSink;
   pages: PageStore;
   scheduler: Scheduler;
+  registry: Registry;
+  /** Lowercased email the request was authenticated as. */
+  visitor: string;
+  /** The Owner stays authorized whatever the visitor list says. */
+  isOwner: boolean;
 }
 
 interface ContentItem {
@@ -144,6 +164,9 @@ export class BridgeStream {
   private draining = false;
   private framesSinceAck = 0;
   private responseBytes = 0;
+
+  private recheckFailures = 0;
+  private rechecking = false;
 
   private keepaliveEligible = false;
   private readonly boundary = new EventBoundary();
@@ -234,6 +257,7 @@ export class BridgeStream {
     );
     this.startSilenceTimer();
     this.schedulePing();
+    this.scheduleRecheck();
     this.pumpRequest();
   }
 
@@ -255,6 +279,53 @@ export class BridgeStream {
       void this.publishControl(FrameType.PING).catch(() => undefined);
       this.schedulePing();
     });
+  }
+
+  /**
+   * The next tick is scheduled before the read starts, so a slow stream or a hung read cannot postpone it;
+   * a tick that finds the previous read still pending counts as a failed one.
+   */
+  private scheduleRecheck(): void {
+    this.timers.start("recheck", RECHECK_INTERVAL_MS, () => {
+      this.scheduleRecheck();
+      void this.recheck();
+    });
+  }
+
+  private async recheck(): Promise<void> {
+    if (this.rechecking) {
+      await this.recordRecheckFailure();
+      return;
+    }
+    this.rechecking = true;
+    try {
+      const { tunnel, killed } = await this.params.registry.read(this.params.tunnelName);
+      if (this.finished) return;
+      this.recheckFailures = 0;
+      const reason = this.recheckVerdict(tunnel, killed);
+      if (reason) await this.finish(reason, RESPONSES.offline);
+    } catch {
+      await this.recordRecheckFailure();
+    } finally {
+      this.rechecking = false;
+    }
+  }
+
+  private recheckVerdict(tunnel: TunnelItem | undefined, killed: boolean): CloseReason | undefined {
+    if (killed) return "killed";
+    if (!tunnel) return "released";
+    if (tunnel.generation !== this.params.generation) return "generation_changed";
+    if (!this.params.isOwner && !tunnel.visitors.has(this.params.visitor)) return "visitor_removed";
+    return undefined;
+  }
+
+  /** A failed read says nothing about authorization, so one is not a reason to cut a Visitor off. */
+  private async recordRecheckFailure(): Promise<void> {
+    if (this.finished) return;
+    this.recheckFailures += 1;
+    if (this.recheckFailures >= RECHECK_MAX_CONSECUTIVE_FAILURES) {
+      await this.finish("recheck_failed", RESPONSES.badGateway);
+    }
   }
 
   private onMessage(bytes: Uint8Array): void {

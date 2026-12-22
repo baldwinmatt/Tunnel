@@ -79,7 +79,7 @@ describe("per-stream log line", () => {
   it("records an unexpected failure by reason only, never its message", async () => {
     const world = new World();
     const deps = world.deps();
-    deps.registry = { getTunnel: () => Promise.reject(new Error(`boom ${QUERY_SECRET}`)) };
+    deps.registry = { read: () => Promise.reject(new Error(`boom ${QUERY_SECRET}`)) };
     const sink = new RecordingSink();
     await handleVisitorRequest(sensitiveEvent(), sink, deps);
     expect(sink.head?.status).toBe(502);

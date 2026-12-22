@@ -239,6 +239,10 @@ export class World {
   bridgeListeners: { topic: string; listener: MessageListener }[] = [];
   readonly transportEvents: string[] = [];
   registryReads: string[] = [];
+  /** The `KILL` item exists. */
+  killed = false;
+  /** Registry reads that fail before reads succeed again. */
+  registryFailures = 0;
   connects = 0;
   /** One entry per `connect` call: whether a fresh connection was demanded. */
   readonly connectCalls: boolean[] = [];
@@ -276,9 +280,13 @@ export class World {
         });
       },
       registry: {
-        getTunnel: (name) => {
+        read: (name) => {
           this.registryReads.push(name);
-          return Promise.resolve(this.registry.get(name));
+          if (this.registryFailures > 0) {
+            this.registryFailures -= 1;
+            return Promise.reject(new Error("registry read failed"));
+          }
+          return Promise.resolve({ tunnel: this.registry.get(name), killed: this.killed });
         },
       },
       pages: createPageStore(() => {

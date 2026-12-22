@@ -1,7 +1,7 @@
 import { toHex } from "./hex.ts";
 import { MAX_REQUEST_BODY_BYTES, SUPPORTED_PROTOCOL_VERSION } from "./limits.ts";
 import { RESPONSES, respondWithPage, type PageResponse } from "./pages.ts";
-import type { BridgeDeps, ResponseSink, TunnelItem } from "./ports.ts";
+import type { BridgeDeps, RegistryRead, ResponseSink } from "./ports.ts";
 import {
   buildRequestFrames,
   buildRequestHead,
@@ -112,8 +112,9 @@ async function serve(
   }
   if (tunnelName === undefined) return answer(RESPONSES.offline, "offline");
 
-  const tunnel = await deps.registry.getTunnel(tunnelName);
-  const verdict = judge(tunnel, visitor, deps);
+  const { tunnel, killed } = await deps.registry.read(tunnelName);
+  const isOwner = visitor === deps.ownerEmail.toLowerCase();
+  const verdict = judge({ tunnel, killed, visitor, isOwner }, deps.scheduler.now());
   if (!verdict.serve) return answer(verdict.response, verdict.reason);
 
   if (decodedBodySize(event) > MAX_REQUEST_BODY_BYTES)
@@ -150,6 +151,9 @@ async function serve(
       sink,
       pages: deps.pages,
       scheduler: deps.scheduler,
+      registry: deps.registry,
+      visitor,
+      isOwner,
     }).run();
     if (outcome) return outcome;
   }
@@ -165,16 +169,18 @@ function viewerGone(): StreamOutcome {
  * and does the same work, so none can be told from another. Access is judged before presence, so only
  * someone entitled to the Tunnel learns that its CLI needs updating. The real reason goes to the log only.
  */
-function judge(tunnel: TunnelItem | undefined, visitor: string, deps: BridgeDeps): Verdict {
+function judge(
+  { tunnel, killed, visitor, isOwner }: RegistryRead & { visitor: string; isOwner: boolean },
+  now: number,
+): Verdict {
+  if (killed) return { serve: false, response: RESPONSES.offline, reason: "killed" };
   if (!tunnel) return { serve: false, response: RESPONSES.offline, reason: "offline" };
 
-  const isOwner = visitor === deps.ownerEmail.toLowerCase();
   if (!isOwner && !tunnel.visitors.has(visitor)) {
     return { serve: false, response: RESPONSES.offline, reason: "not_on_visitor_list" };
   }
 
-  const leaseLive =
-    tunnel.leaseExpiresAt !== undefined && tunnel.leaseExpiresAt * 1000 > deps.scheduler.now();
+  const leaseLive = tunnel.leaseExpiresAt !== undefined && tunnel.leaseExpiresAt * 1000 > now;
   if (tunnel.generation === undefined || tunnel.state !== "ready" || !leaseLive) {
     return { serve: false, response: RESPONSES.offline, reason: "offline" };
   }

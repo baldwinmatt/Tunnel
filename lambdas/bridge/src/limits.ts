@@ -25,6 +25,9 @@ export const PING_INTERVAL_MS = 15_000;
 export const SLOW_VIEWER_TIMEOUT_MS = 30_000;
 export const SSE_KEEPALIVE_MS = 15_000;
 export const SUBSCRIBE_TIMEOUT_MS = 10_000;
+/** How often an open stream re-reads its Tunnel item and the kill flag. */
+export const RECHECK_INTERVAL_MS = 30_000;
+export const RECHECK_MAX_CONSECUTIVE_FAILURES = 3;
 export const MAX_STREAM_DURATION_MS = 880_000;
 
 export const BUSY_RETRY_AFTER_SECONDS = 2;
