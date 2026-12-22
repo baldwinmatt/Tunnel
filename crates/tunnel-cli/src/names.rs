@@ -96,6 +96,18 @@ mod tests {
     }
 
     #[test]
+    fn reserved_names_match_the_shared_list() {
+        let shared: Vec<String> =
+            serde_json::from_str(include_str!("../../../spec/reserved-names.json"))
+                .expect("spec/reserved-names.json is a JSON array of strings");
+        let mut shared: Vec<&str> = shared.iter().map(String::as_str).collect();
+        let mut local = RESERVED.to_vec();
+        shared.sort_unstable();
+        local.sort_unstable();
+        assert_eq!(local, shared);
+    }
+
+    #[test]
     fn flag_input_is_lowercased() {
         assert_eq!(from_flag(" Demo ").as_deref(), Ok("demo"));
     }
