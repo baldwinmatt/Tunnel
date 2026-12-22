@@ -63,6 +63,8 @@ fn config(port: u16) -> ProviderConfig {
         token_url: TOKEN_URL.into(),
         client_id: "client-1".into(),
         callback_port: port,
+        redirect_host: "localhost".into(),
+        extra_authorize_params: vec![("identity_provider".into(), "Google".into())],
         scopes: vec!["openid".into(), "email".into()],
         login_timeout: Duration::from_secs(30),
     }
@@ -82,7 +84,7 @@ async fn browser_visits(port: &str, target: &str) {
         .await
         .unwrap();
     stream
-        .write_all(format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes())
         .await
         .unwrap();
     let mut sink = String::new();
@@ -99,7 +101,7 @@ async fn run_login(
         let url = url_rx.await.unwrap();
         let params = query_of(&url);
         let port = params["redirect_uri"]
-            .strip_prefix("http://127.0.0.1:")
+            .strip_prefix("http://localhost:")
             .unwrap()
             .strip_suffix("/callback")
             .unwrap();
@@ -130,7 +132,8 @@ async fn login_sends_an_s256_challenge_and_exchanges_the_code_with_the_matching_
     assert_eq!(params["client_id"], "client-1");
     assert_eq!(params["scope"], "openid email");
     assert_eq!(params["code_challenge_method"], "S256");
-    assert!(params["redirect_uri"].starts_with("http://127.0.0.1:"));
+    assert!(params["redirect_uri"].starts_with("http://localhost:"));
+    assert_eq!(params["identity_provider"], "Google");
 
     let tokens = result.unwrap();
     assert_eq!(tokens.id_token.expose(), "ID.TOKEN.SECRET");
@@ -182,7 +185,7 @@ async fn a_busy_port_fails_before_the_browser_is_asked_to_open() {
 
 #[tokio::test]
 async fn a_rejected_code_is_reported_without_the_code() {
-    let http = FakeHttp::replying(400, r#"{"error":"invalid_grant"}"#);
+    let http = FakeHttp::replying(400, r#"{"error":"invalid_request"}"#);
 
     let (result, _) = run_login(&http, |url| {
         let state = &query_of(url)["state"];

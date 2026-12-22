@@ -67,7 +67,7 @@ pub async fn exchange_code(
             ],
         )
         .await?;
-    if is_invalid_grant(&response) {
+    if is_oauth_error(&response) {
         return Err(LoginError::CodeRejected);
     }
     parse_tokens(&response).ok_or(LoginError::BadTokenResponse)
@@ -98,6 +98,12 @@ pub async fn refresh(
             response.status
         ))
     })
+}
+
+/// Any OAuth error body on a 400: an invalid code, or a trigger that refused
+/// to issue tokens.
+fn is_oauth_error(response: &HttpResponse) -> bool {
+    response.status == 400 && serde_json::from_slice::<ErrorResponse>(&response.body).is_ok()
 }
 
 fn is_invalid_grant(response: &HttpResponse) -> bool {

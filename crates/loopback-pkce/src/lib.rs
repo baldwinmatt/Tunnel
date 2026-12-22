@@ -1,4 +1,4 @@
-//! Loopback PKCE login (RFC 7636 with S256 over a fixed `http://127.0.0.1`
+//! Loopback PKCE login (RFC 7636 with S256 over a fixed loopback
 //! callback) for any OAuth provider with an authorization and a token
 //! endpoint. Endpoints, client id, port and scopes come in; tokens go out.
 //! The HTTP client is supplied by the caller.
@@ -26,6 +26,11 @@ pub struct ProviderConfig {
     /// The one callback port registered with the provider. 0 picks a free
     /// port, which only a test can register.
     pub callback_port: u16,
+    /// Host name in the registered redirect URI, such as `localhost`. The
+    /// listener answers on both loopback addresses whatever this is.
+    pub redirect_host: String,
+    /// Extra authorization query parameters, such as a provider hint.
+    pub extra_authorize_params: Vec<(String, String)>,
     pub scopes: Vec<String>,
     /// How long to wait for the Visitor to finish in the browser.
     pub login_timeout: Duration,
@@ -43,7 +48,7 @@ pub enum LoginError {
     Denied(String),
     #[error("could not reach the provider: {0}")]
     Http(#[from] HttpError),
-    #[error("the provider rejected the authorization code")]
+    #[error("the provider refused to issue tokens for this login")]
     CodeRejected,
     #[error("the provider's token response was not understood")]
     BadTokenResponse,
@@ -57,7 +62,11 @@ pub async fn login(
     announce: impl FnOnce(&str),
 ) -> Result<Tokens, LoginError> {
     let server = CallbackServer::bind(config.callback_port).await?;
-    let redirect_uri = format!("http://127.0.0.1:{}{CALLBACK_PATH}", server.port());
+    let redirect_uri = format!(
+        "http://{}:{}{CALLBACK_PATH}",
+        config.redirect_host,
+        server.port()
+    );
 
     let mut rng = rand::rng();
     let verifier = pkce::generate_verifier(&mut rng);
@@ -84,7 +93,8 @@ fn authorization_url(
     verifier: &str,
     state: &str,
 ) -> String {
-    let query = form_urlencoded::Serializer::new(String::new())
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query
         .append_pair("response_type", "code")
         .append_pair("client_id", &config.client_id)
         .append_pair("redirect_uri", redirect_uri)
@@ -92,6 +102,6 @@ fn authorization_url(
         .append_pair("state", state)
         .append_pair("code_challenge", &pkce::challenge(verifier))
         .append_pair("code_challenge_method", "S256")
-        .finish();
-    format!("{}?{query}", config.authorize_url)
+        .extend_pairs(&config.extra_authorize_params);
+    format!("{}?{}", config.authorize_url, query.finish())
 }
