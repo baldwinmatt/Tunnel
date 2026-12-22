@@ -88,13 +88,29 @@ pub async fn run_login(
     Ok(())
 }
 
-/// One line for `tunnel status`. Reads the store only: nothing here touches
-/// the network, so it cannot say whether the stored login is still accepted.
-pub fn status_line(store: &impl TokenStore) -> Result<&'static str, StoreError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginState {
+    LoggedIn,
+    LoggedOut,
+}
+
+/// Reads the store only: nothing here touches the network, so it cannot say
+/// whether the stored login is still accepted.
+pub fn login_state(store: &impl TokenStore) -> Result<LoginState, StoreError> {
     Ok(match store.load()? {
-        Some(_) => "logged in (a refresh token is stored; it is checked when a Tunnel connects)",
-        None => "not logged in: run `tunnel login`",
+        Some(_) => LoginState::LoggedIn,
+        None => LoginState::LoggedOut,
     })
+}
+
+/// One line for `tunnel status`.
+pub fn status_line(state: LoginState) -> &'static str {
+    match state {
+        LoginState::LoggedIn => {
+            "logged in (a refresh token is stored; it is checked when a Tunnel connects)"
+        }
+        LoginState::LoggedOut => "not logged in: run `tunnel login`",
+    }
 }
 
 pub struct ReqwestHttp {
@@ -214,15 +230,18 @@ mod tests {
     #[test]
     fn status_reports_whether_a_login_is_stored() {
         let store = MemoryStore::default();
-        assert!(status_line(&store).unwrap().starts_with("not logged in"));
+        assert_eq!(login_state(&store).unwrap(), LoginState::LoggedOut);
+        assert!(status_line(LoginState::LoggedOut).starts_with("not logged in"));
         store.save(&Secret::new("R".into())).unwrap();
-        assert!(status_line(&store).unwrap().starts_with("logged in"));
+        assert_eq!(login_state(&store).unwrap(), LoginState::LoggedIn);
+        assert!(status_line(LoginState::LoggedIn).starts_with("logged in"));
     }
 
     #[test]
     fn status_never_shows_the_token() {
         let store = MemoryStore::default();
         store.save(&Secret::new("SECRET-TOKEN".into())).unwrap();
-        assert!(!status_line(&store).unwrap().contains("SECRET-TOKEN"));
+        let state = login_state(&store).unwrap();
+        assert!(!status_line(state).contains("SECRET-TOKEN"));
     }
 }

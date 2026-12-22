@@ -7,7 +7,7 @@ use anyhow::Context;
 use rand::{CryptoRng, Rng};
 
 use crate::access::{self, Email};
-use crate::claims::{self, NameClaim, Presence};
+use crate::claims::{self, NameClaim};
 use crate::signing_keys::{self, Change, KeyStore};
 use crate::table::Table;
 
@@ -22,11 +22,7 @@ pub async fn names_ls(table: &impl Table, now: u64, out: &mut impl Write) -> any
         .max()
         .unwrap_or(0);
     for tunnel in tunnels {
-        let state = match tunnel.presence {
-            Presence::Offline => "offline".to_owned(),
-            other => other.to_string(),
-        };
-        writeln!(out, "{:width$}  {state}", tunnel.name)?;
+        writeln!(out, "{:width$}  {}", tunnel.name, tunnel.presence)?;
     }
     Ok(())
 }
@@ -102,8 +98,15 @@ pub async fn visitors_add(
     name: &str,
     email: &Email,
     now: u64,
+    name_is_default: bool,
     out: &mut impl Write,
 ) -> anyhow::Result<()> {
+    if name_is_default {
+        writeln!(
+            out,
+            "Using `{name}`, the current directory's name; pass --name to choose another Tunnel."
+        )?;
+    }
     if access::visitor_add(table, name, email, now).await? == NameClaim::Created {
         writeln!(out, "Claimed `{name}`.")?;
     }

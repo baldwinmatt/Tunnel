@@ -135,7 +135,7 @@ async fn allow_add_and_ls() {
 async fn visitors_add_says_it_also_added_to_the_allow_list_and_claimed_the_name() {
     let table = FakeTable::default();
     let mut out = Vec::new();
-    commands::visitors_add(&table, "demo", &friend(), NOW, &mut out)
+    commands::visitors_add(&table, "demo", &friend(), NOW, true, &mut out)
         .await
         .unwrap();
     let text = shown(out);
@@ -234,4 +234,21 @@ async fn a_failed_revoke_prints_no_key_in_its_error_either() {
     .unwrap_err();
     let everything = format!("{error:#} {error:?} {}", shown(out));
     assert!(!everything.contains(OLD_CURRENT) && !everything.contains(OLD_PREVIOUS));
+}
+
+#[tokio::test]
+async fn visitors_add_with_the_default_name_says_which_and_that_name_overrides() {
+    let table = FakeTable::default();
+    let mut defaulted = Vec::new();
+    commands::visitors_add(&table, "demo", &friend(), NOW, true, &mut defaulted)
+        .await
+        .unwrap();
+    let text = shown(defaulted);
+    assert!(text.contains("`demo`") && text.contains("--name"), "{text}");
+
+    let mut named = Vec::new();
+    commands::visitors_add(&table, "other", &friend(), NOW, false, &mut named)
+        .await
+        .unwrap();
+    assert!(!shown(named).contains("--name"));
 }

@@ -9,7 +9,7 @@ use rand::Rng;
 use thiserror::Error;
 
 use crate::names;
-use crate::registry::{iso8601, lease_remaining_secs, number, text};
+use crate::registry::{iso8601, lease_remaining_secs, number, state_of, text};
 use crate::table::{tunnel_key, Action, Item, Table, TableError, Write, TUNNEL_PREFIX};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -202,10 +202,7 @@ async fn release_unheld(table: &impl Table, name: &str, now: u64) -> Result<(), 
             Err(ReleaseError::NotClaimed(name.to_owned()))
         }
         Err(TableError::ConditionFailed { existing }) => Err(ReleaseError::Online {
-            state: match existing.get("state") {
-                Some(AttributeValue::S(state)) => state.clone(),
-                _ => "unknown".to_owned(),
-            },
+            state: state_of(&existing),
             lease_remaining_secs: lease_remaining_secs(&existing, now),
         }),
         Err(error) => Err(error.into()),

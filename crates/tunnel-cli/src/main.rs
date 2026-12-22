@@ -11,7 +11,7 @@ use tunnel_cli::access::Email;
 use tunnel_cli::commands;
 use tunnel_cli::config::{fill_by_prompting, Config};
 use tunnel_cli::credentials::LoginProblem;
-use tunnel_cli::login::{self, ReqwestHttp};
+use tunnel_cli::login::{self, LoginState, ReqwestHttp};
 use tunnel_cli::registry::epoch_seconds;
 use tunnel_cli::signing_keys::{Change, KvsKeyStore};
 use tunnel_cli::status::{self, EdgeCheck, ReqwestProbe};
@@ -125,15 +125,14 @@ async fn login(config: &Config) -> anyhow::Result<()> {
 }
 
 async fn status(config: &Config) -> anyhow::Result<ExitCode> {
-    let logged_in = login::status_line(&token_store()?)?;
-    let using_profile = config.profile.is_some();
+    let state = login::login_state(&token_store()?)?;
     match config.profile.as_deref() {
         Some(profile) => {
-            println!("login: not used; AWS credentials come from the profile `{profile}`")
+            println!("login: not used; AWS credentials come from the profile `{profile}`");
         }
-        None => println!("login: {logged_in}"),
+        None => println!("login: {}", login::status_line(state)),
     }
-    if !using_profile && logged_in.starts_with("not logged in") {
+    if config.profile.is_none() && state == LoginState::LoggedOut {
         return Ok(ExitCode::from(EXIT_LOGIN_REQUIRED));
     }
     let session = Session::open(config, Purpose::Admin).await?;
@@ -148,8 +147,16 @@ async fn status(config: &Config) -> anyhow::Result<ExitCode> {
     for line in report.lines() {
         println!("{line}");
     }
-    if let status::Registry::Unreachable(reason) = &report.registry {
-        return Err(session.explain(anyhow::anyhow!("the registry is unreachable: {reason}")));
+    if matches!(report.registry, status::Registry::Unreachable(_)) {
+        let login_problem = session
+            .login_problem
+            .as_ref()
+            .and_then(|watch| *watch.borrow());
+        if let Some(problem) = login_problem {
+            eprintln!("tunnel: {problem}");
+            return Ok(exit_code(&problem.into()));
+        }
+        return Ok(ExitCode::from(EXIT_FAILURE));
     }
     let healthy = matches!(
         report.edge,
@@ -203,12 +210,13 @@ async fn visitors(command: VisitorsCommand, config: &Config) -> anyhow::Result<(
         VisitorsCommand::Ls { tunnel } => (tunnel, None),
     };
     let name = serve::name_from_flag_or_directory(tunnel.name.as_deref())?;
+    let name_is_default = tunnel.name.is_none();
     let session = Session::open(config, Purpose::Admin).await?;
     let table = table(&session, config)?;
     let mut out = std::io::stdout();
     match (command, email) {
         (VisitorsCommand::Add { .. }, Some(email)) => {
-            commands::visitors_add(&table, &name, &email, now(), &mut out).await
+            commands::visitors_add(&table, &name, &email, now(), name_is_default, &mut out).await
         }
         (VisitorsCommand::Rm { .. }, Some(email)) => {
             commands::visitors_rm(&table, &name, &email, &mut out).await

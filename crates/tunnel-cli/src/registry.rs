@@ -179,13 +179,17 @@ impl<T: Table> Registry for DynamoRegistry<T> {
     }
 }
 
-fn name_in_use(existing: &Item, now: u64) -> PresenceError {
-    let state = match existing.get("state") {
+/// The stored presence state, or `unknown` when there is none.
+pub fn state_of(item: &Item) -> String {
+    match item.get("state") {
         Some(AttributeValue::S(state)) => state.clone(),
         _ => "unknown".to_owned(),
-    };
+    }
+}
+
+fn name_in_use(existing: &Item, now: u64) -> PresenceError {
     PresenceError::NameInUse {
-        state,
+        state: state_of(existing),
         lease_remaining_secs: lease_remaining_secs(existing, now),
     }
 }
