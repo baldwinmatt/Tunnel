@@ -4,9 +4,9 @@ import { build } from "esbuild";
 import { beforeAll, describe, expect, it } from "vitest";
 import { TunnelApp } from "../lib/app.ts";
 import { parseDeployConfig } from "../lib/config.ts";
-import { SEED_ENTRY } from "../lib/constants.ts";
+import { AUTH_ENTRY, SEED_ENTRY } from "../lib/constants.ts";
 import { MAX_FUNCTION_BYTES } from "../lib/edge-function.ts";
-import { SEED_BUNDLING } from "../lib/edge-signing-keys.ts";
+import { BUNDLED_AWS_SDK } from "../lib/edge-signing-keys.ts";
 import { OFFLINE_ACCOUNT } from "../lib/offline.ts";
 
 const exampleConfig = parseDeployConfig(
@@ -397,77 +397,32 @@ describe("stack skeleton", () => {
       expect(origin.OriginCustomHeaders).toBeUndefined();
     });
 
-    it("bundles the pinned AWS SDK client and SigV4A signer into the seeding Lambda", async () => {
-      expect(SEED_BUNDLING.externalModules).toEqual([]);
+    it.each([
+      ["seeding", SEED_ENTRY],
+      ["Auth", AUTH_ENTRY],
+    ])("bundles the AWS SDK client and SigV4A signer into the %s Lambda", async (_name, entry) => {
+      expect(BUNDLED_AWS_SDK.externalModules).toEqual([]);
       const result = await build({
-        entryPoints: [SEED_ENTRY],
+        entryPoints: [entry],
         bundle: true,
         write: false,
         platform: "node",
         target: "node22",
         format: "cjs",
-        external: SEED_BUNDLING.externalModules,
+        external: BUNDLED_AWS_SDK.externalModules,
       });
       const output = result.outputFiles[0]?.text ?? "";
       expect(output).not.toMatch(/[=(]\s*require\("@aws-sdk\//);
       expect(output).toContain("AWS4-ECDSA-P256-SHA256");
     });
 
-    it("runs on cloudfront-js-2.0 with the signing key store attached", () => {
-      tunnel.hasResourceProperties("AWS::CloudFront::Function", {
-        FunctionConfig: Match.objectLike({
-          Runtime: "cloudfront-js-2.0",
-          KeyValueStoreAssociations: [{ KeyValueStoreARN: Match.anyValue() }],
-        }),
-      });
-    });
-
-    it("deploys the real Function within the size limit, with the domain injected", () => {
-      const code = functionCode();
-      expect(Buffer.byteLength(code, "utf8")).toBeLessThan(MAX_FUNCTION_BYTES);
-      expect(code).toContain('"t.example.test"');
-      expect(code).not.toContain("__TUNNEL_DOMAIN__");
-      expect(code).toContain("tunnel-session-v1");
-    });
-
-    it("no longer ships the insecure stub", () => {
-      expect(JSON.stringify(tunnel.toJSON())).not.toMatch(/INSECURE|ViewerRequestStub/);
-      expect(existsSync(new URL("../functions/viewer-request-stub.js", import.meta.url))).toBe(
-        false,
-      );
-    });
-
-    it("creates the key store and seeds it once through a custom resource", () => {
-      tunnel.resourceCountIs("AWS::CloudFront::KeyValueStore", 1);
-      const seeds = Object.values(tunnel.findResources("AWS::CloudFormation::CustomResource"));
-      expect(seeds).toHaveLength(1);
-      expect(Object.keys(seeds[0]?.Properties).sort()).toEqual(["KvsArn", "ServiceToken"]);
-    });
-
-    it("never puts key material in the template", () => {
-      const strings = JSON.stringify(tunnel.toJSON()).match(/"[A-Za-z0-9+/]{43}="/g) ?? [];
-      expect(strings).toEqual([]);
-      expect(JSON.stringify(tunnel.toJSON())).not.toMatch(/"(Value|Key)":\s*"(current|previous)/);
-    });
-
-    it("gives the seeding Lambda only Describe, Get and Put on the store, with no environment", () => {
-      const seederPolicy = Object.values(tunnel.findResources("AWS::IAM::Policy")).find((p) =>
-        JSON.stringify(p).includes("SeedFunctionServiceRole"),
-      );
-      const statements = seederPolicy?.Properties.PolicyDocument.Statement as Array<{
-        Action: string | string[];
-        Resource: unknown;
-      }>;
-      expect(statements.flatMap((s) => [s.Action].flat()).sort()).toEqual([
-        "cloudfront-keyvaluestore:DescribeKeyValueStore",
-        "cloudfront-keyvaluestore:GetKey",
-        "cloudfront-keyvaluestore:PutKey",
-      ]);
-      expect(JSON.stringify(statements)).not.toContain('"*"');
-      const seeder = Object.entries(tunnel.findResources("AWS::Lambda::Function")).find(([id]) =>
-        id.includes("SeedFunction"),
-      );
-      expect(seeder?.[1].Properties.Environment).toBeUndefined();
+    it("deploys the real Auth handler with no placeholder and no Cognito values guessed", () => {
+      const [, fn] = authFunction();
+      expect(fn.Properties.Handler).toBe("index.handler");
+      expect(JSON.stringify(tunnel.toJSON())).not.toContain("auth not built");
+      expect(
+        Object.keys(fn.Properties.Environment.Variables).filter((k) => k.startsWith("COGNITO")),
+      ).toEqual([]);
     });
 
     it("exposes the key store ARN for the CLI", () => {

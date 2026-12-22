@@ -28,12 +28,12 @@ Deploys are local only; CI has no AWS credentials.
 
 1. Copy `deploy.config.example.json` to `infra/deploy.config.json` and fill in your own values. The file is gitignored. `-c key=value` overrides one run. `bridgeReservedConcurrency` defaults to 50 and `budgetAmountUsd` to 20.
 2. Check the account has at least 150 unreserved Lambda concurrency (reserving 50 leaves the AWS-required 100): `aws lambda get-account-settings`. Request a quota increase if `UnreservedConcurrentExecutions` is below 150.
-3. `cdk bootstrap` in `us-east-1` and in the home region, then `cdk deploy --all` from `infra/`. A real deploy needs `lambdas/bridge/src/handler.ts` (P6) and `lambdas/auth/src/handler.ts` (P8), or synth throws. First deploy: ACM validation completes only after the parent zone delegates to the new zone, which the stack writes.
+3. `cdk bootstrap` in `us-east-1` and in the home region, then `cdk deploy --all` from `infra/`. A real deploy needs `lambdas/bridge/src/handler.ts` (P6). First deploy: ACM validation completes only after the parent zone delegates to the new zone, which the stack writes.
 4. With a `parentDomain` and `parentZoneName` both under `.test` (the example config), `cdk synth` needs no credentials: it uses a dummy account and parent zone and skips both guards, so never deploy from that output.
 
 ### Skeleton limits
 
-- The Auth Lambda is wired (login host, `/_tunnel/grant`, `/_tunnel/logout`) but its Cognito settings (`COGNITO_DOMAIN`, `COGNITO_CLIENT_ID`) arrive with P10; `tunnel init` outputs omit the user pool, app client, login domain and identity pool until then.
+- **Deploy needs P10 merged.** The Auth Lambda reads `COGNITO_DOMAIN`, `COGNITO_CLIENT_ID` and `COGNITO_ISSUER` at start-up and fails without them; the stack does not set them until P10 adds the user pool. The Lambda is wired (login host, `/_tunnel/grant`, `/_tunnel/logout`) but its Cognito settings (`COGNITO_DOMAIN`, `COGNITO_CLIENT_ID`) arrive with P10; `tunnel init` outputs omit the user pool, app client, login domain and identity pool until then.
 - The Budget, SNS topic, alarms and CloudFront logging are not deployed yet, so **no cost alert exists**. Watch the bill by hand until they land.
 - The IoT lifecycle-event rule is created disabled.
 
@@ -49,7 +49,7 @@ Rotation: write the old `current` into `previous`, set a new `current`, set `ing
 
 The viewer-request Function (`infra/functions/viewer-request.js`, cloudfront-js-2.0, under 10 KB) verifies the Session on every Tunnel request and removes every inbound identity and proxy header before setting its own. It fails closed: any error, or an unusable `current` key, answers 503 and never forwards. Only `/_tunnel/grant`, `/_tunnel/logout` and the exact prefix `/_tunnel/assets/` skip the Session check; the assets behaviour has the pages bucket as its only origin, so those requests can never reach the bridge. The Tunnel domain is injected at synth time.
 
-The Auth (login host) distribution has its own small Function (`infra/functions/auth-viewer-request.js`). It removes the same headers and answers a generic 404 for every path under `/_tunnel/` except `/_tunnel/assets/`, so `/_tunnel/grant` and `/_tunnel/logout` exist on Tunnel hosts only. The Auth Lambda (P8) therefore never sees those paths on the login host and receives no `x-tunnel-*` headers there; it takes the login host from `LOGIN_HOST`.
+The Auth (login host) distribution has its own small Function (`infra/functions/auth-viewer-request.js`). It removes the same headers and answers a generic 404 for every path under `/_tunnel/` except `/_tunnel/assets/`, so `/_tunnel/grant` and `/_tunnel/logout` exist on Tunnel hosts only. The Auth Lambda therefore never sees those paths on the login host and receives no `x-tunnel-*` headers there; it takes the login host from `LOGIN_HOST`.
 
 The HMAC keys `current` and `previous` live only in the CloudFront KeyValueStore (stack output `SigningKeyStoreArn`). A custom resource fills empty slots with random values generated inside its Lambda on Create and on Update, so a replaced store is repopulated, a live key is never overwritten, and no key is in the template, the repository, logs or Lambda environment. Delete does nothing; deleting the stack deletes the store. Rotation and `tunnel revoke --all` are CLI operations.
 

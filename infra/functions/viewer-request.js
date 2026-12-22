@@ -36,7 +36,6 @@ const TOKEN_SEGMENT = /^[A-Za-z0-9_-]+$/;
 const TUNNEL_NAME = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 const EMAIL = /^[\x21-\x7e]+$/;
 const MAX_EMAIL_LENGTH = 254;
-const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function jsonReply(statusCode, statusDescription, error) {
   return {
@@ -73,12 +72,13 @@ function constantTimeEquals(left, right) {
   return difference === 0;
 }
 
-// Canonical base64 only: alphabet, padding and round trip all have to agree.
+// Canonical base64 only (the round trip must reproduce the stored text), the same
+// rule as decodeKey in lambdas/auth/src/kvs-signing-keys.ts.
 function decodeKey(encoded) {
   const key = Buffer.from(encoded, "base64");
-  const canonical =
-    BASE64.test(encoded) && encoded.length % 4 === 0 && key.toString("base64") === encoded;
-  if (!canonical || key.length < MIN_KEY_BYTES) throw new Error("unusable signing key");
+  if (key.toString("base64") !== encoded || key.length < MIN_KEY_BYTES) {
+    throw new Error("unusable signing key");
+  }
   return key;
 }
 

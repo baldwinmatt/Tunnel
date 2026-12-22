@@ -27,7 +27,7 @@ import * as cr from "aws-cdk-lib/custom-resources";
 import type { Construct } from "constructs";
 import type { DeployConfig } from "./config.ts";
 import { authViewerRequestSource, viewerRequestSource } from "./edge-function.ts";
-import { SigningKeyStore } from "./edge-signing-keys.ts";
+import { BUNDLED_AWS_SDK, SigningKeyStore } from "./edge-signing-keys.ts";
 import {
   AUTH_ENTRY,
   BRIDGE_CLIENT_PREFIX,
@@ -407,26 +407,13 @@ export class TunnelStack extends Stack {
       },
     };
 
-    let auth: lambda.Function;
-    if (existsSync(AUTH_ENTRY)) {
-      auth = new NodejsFunction(this, "Auth", {
-        ...common,
-        entry: AUTH_ENTRY,
-        handler: "handler",
-        depsLockFilePath: REPO_LOCKFILE,
-      });
-    } else {
-      Annotations.of(this).addWarning(
-        "lambdas/auth/src/handler.ts is missing: deploying a placeholder that rejects every request. Merge P8 before a real deploy.",
-      );
-      auth = new lambda.Function(this, "Auth", {
-        ...common,
-        handler: "index.handler",
-        code: lambda.Code.fromInline(
-          'exports.handler = async () => { throw new Error("auth not built"); };',
-        ),
-      });
-    }
+    const auth = new NodejsFunction(this, "Auth", {
+      ...common,
+      entry: AUTH_ENTRY,
+      handler: "handler",
+      depsLockFilePath: REPO_LOCKFILE,
+      bundling: BUNDLED_AWS_SDK,
+    });
 
     auth.addToRolePolicy(
       new iam.PolicyStatement({

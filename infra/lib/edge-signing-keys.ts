@@ -13,8 +13,8 @@ const KVS_ACTIONS_FOR_SEEDING = [
   "cloudfront-keyvaluestore:PutKey",
 ];
 
-/** The default externalizes `@aws-sdk/*`, but the Lambda runtime has neither the KeyValueStore client nor SigV4A. */
-export const SEED_BUNDLING = { externalModules: [] as string[] };
+/** The default externalizes `@aws-sdk/*`, but the Lambda runtime has neither the KeyValueStore client nor SigV4A. Used by every Lambda that talks to the store. */
+export const BUNDLED_AWS_SDK = { externalModules: [] as string[] };
 
 export interface SigningKeyStoreProps {
   depsLockFilePath: string;
@@ -41,7 +41,7 @@ export class SigningKeyStore extends Construct {
       runtime: lambda.Runtime.NODEJS_22_X,
       architecture: lambda.Architecture.ARM_64,
       timeout: Duration.minutes(1),
-      bundling: SEED_BUNDLING,
+      bundling: BUNDLED_AWS_SDK,
     });
     seeder.addToRolePolicy(
       new iam.PolicyStatement({

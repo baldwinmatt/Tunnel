@@ -3,28 +3,18 @@ import { assertBuildAllowed } from "../lib/guards.ts";
 import { isOfflineConfig } from "../lib/offline.ts";
 
 describe("assertBuildAllowed", () => {
-  const present = { bridgeEntryExists: true, authEntryExists: true };
-
   it("allows offline synth without either handler", () => {
-    expect(() =>
-      assertBuildAllowed({ offline: true, bridgeEntryExists: false, authEntryExists: false }),
-    ).not.toThrow();
+    expect(() => assertBuildAllowed({ offline: true, bridgeEntryExists: false })).not.toThrow();
   });
 
-  it("allows a real deploy when both handlers exist", () => {
-    expect(() => assertBuildAllowed({ offline: false, ...present })).not.toThrow();
+  it("allows a real deploy when the bridge handler exists", () => {
+    expect(() => assertBuildAllowed({ offline: false, bridgeEntryExists: true })).not.toThrow();
   });
 
   it("refuses a real deploy without the bridge handler", () => {
-    expect(() =>
-      assertBuildAllowed({ offline: false, ...present, bridgeEntryExists: false }),
-    ).toThrow(/bridge\/src\/handler\.ts is missing/);
-  });
-
-  it("refuses a real deploy without the Auth handler", () => {
-    expect(() =>
-      assertBuildAllowed({ offline: false, ...present, authEntryExists: false }),
-    ).toThrow(/auth\/src\/handler\.ts is missing/);
+    expect(() => assertBuildAllowed({ offline: false, bridgeEntryExists: false })).toThrow(
+      /bridge\/src\/handler\.ts is missing/,
+    );
   });
 });
 

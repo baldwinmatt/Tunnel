@@ -425,6 +425,32 @@ describe("failing closed", () => {
     expect(asResponse(await run(withSession(), storeWith({}))).statusCode).toBe(503);
   });
 
+  // Mirrors the unusable-key cases in lambdas/auth/test/adapters.test.ts; both sides
+  // apply the same rule, so change the two tables together.
+  const key32 = Buffer.alloc(32, 7).toString("base64");
+  it.each([
+    ["canonical 32 bytes", key32, true],
+    ["canonical 33 bytes", Buffer.alloc(33, 7).toString("base64"), true],
+    ["31 bytes", Buffer.alloc(31, 7).toString("base64"), false],
+    ["empty", "", false],
+    ["trailing newline", `${key32}\n`, false],
+    [
+      "URL-safe characters",
+      Buffer.from(Array.from({ length: 32 }, () => 0xfb)).toString("base64url"),
+      false,
+    ],
+    ["missing padding", key32.replace(/=+$/, ""), false],
+    ["surrounding space", ` ${key32}`, false],
+  ])("decodes a signing key like the Auth Lambda: %s", async (_label, current, usable) => {
+    const token = sessionToken("v@example.test", HOST, NOW + 60, usable ? current : key32);
+    const result = await run(
+      request({ cookies: { [SESSION]: { value: token } } }),
+      storeWith({ current }),
+    );
+    if (usable) expect(asRequest(result).headers["x-tunnel-user"]?.value).toBe("v@example.test");
+    else expect(asResponse(result).statusCode).toBe(503);
+  });
+
   it.each([
     ["too short", Buffer.alloc(8).toString("base64")],
     ["empty", ""],
