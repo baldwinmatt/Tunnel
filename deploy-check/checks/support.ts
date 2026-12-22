@@ -60,6 +60,24 @@ export async function poll<T>(
   return undefined;
 }
 
+/**
+ * `ctx.serving()` returns once the CLI prints that it is online; the edge may still answer the Not
+ * Active page for a moment after earlier checks changed the Tunnel's presence. Resolves to the last
+ * status seen, so a caller can tell "never became reachable" from its own assertions.
+ */
+export async function untilReachable(ctx: Ctx, timeoutMs = 60_000): Promise<number> {
+  let status = 0;
+  await poll(
+    async () => {
+      status = (await ctx.http("/echo")).status;
+      return status === 200 ? true : undefined;
+    },
+    timeoutMs,
+    2_000,
+  );
+  return status;
+}
+
 const scenarios = new WeakMap<Ctx, Map<string, Promise<unknown>>>();
 
 /** Runs a multi-check scenario once per run; every check that shares it reads the same facts. */
