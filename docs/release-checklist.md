@@ -6,7 +6,7 @@ Fill the tables in a copy of this file kept outside the repository (or in the re
 
 ## 1. Scripted checks
 
-1. `deploy-check/run.sh` (add `--slow` for the 880 s cut and the 180 MB stream). Answer each MANUAL prompt.
+1. `deploy-check/run.sh` (add `--slow` for the 880 s cut, the 180 MB stream and the 15 minute ingress secret rotation, which redeploys the stack and asks first). Answer each MANUAL prompt.
 2. Attach `deploy-check/results/<timestamp>.md`. Every FAIL is resolved or recorded as a docs limit; every SKIP has a reason you accept; every MANUAL is answered.
 3. `deploy-check/capacity.sh`. Attach `deploy-check/results/capacity-<timestamp>.md`. A failed scenario sends you down the on-failure ladder it prints.
 
@@ -36,7 +36,6 @@ With the CLI serving the fixture (`deploy-check/run.sh --only browser-fidelity` 
 | Replayed Grant, wrong-host Grant and missing nonce are rejected (`deploy-check` prints the steps) | |
 | Cookie tossing against a sibling host has no effect | |
 | Throttling: the Visitor sees AWS's native error; record its status and body | |
-| Ingress secret rotation keeps both secrets valid, then drops the old one | |
 | An interrupted `allow rm` (stop it midway, run it again) completes | |
 
 ## 4. First-deploy items

@@ -23,6 +23,10 @@ describe("check registry", () => {
     const slow = ALL_CHECKS.filter((check) => check.slowMinutes !== undefined).map(
       (check) => check.id,
     );
-    expect(slow).toEqual(["streams.size-streamed", "streams.clean-cut-880"]);
+    expect(slow).toEqual([
+      "streams.size-streamed",
+      "streams.clean-cut-880",
+      "ingress.secret-rotation",
+    ]);
   });
 });

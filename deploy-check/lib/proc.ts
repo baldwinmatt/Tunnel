@@ -46,8 +46,10 @@ export function spawnLogged(
   file: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
+  cwd?: string,
 ): RunningProcess {
   const child = spawn(file, [...args], {
+    cwd,
     env: { ...process.env, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
