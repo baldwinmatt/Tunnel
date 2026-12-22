@@ -275,3 +275,21 @@ async fn a_displaced_or_released_run_does_not_clear_anything() {
     assert_eq!(exit, Exit::Displaced);
     assert!(rig.registry.clears.lock().unwrap().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_a_claim_that_never_returns_still_clears_the_pending_generation() {
+    let mut rig = Rig::start(1).await;
+    let confirmed = rig.registry.generation().unwrap();
+    let connection = rig.connect_log.lock().unwrap().cutters[0];
+    *rig.registry.hang_claims.lock().unwrap() = true;
+    rig.hub.cut(connection);
+    advance(Duration::from_secs(3)).await;
+
+    rig.trigger.request();
+    let exit = (&mut rig.supervisor).await.unwrap().unwrap();
+
+    assert_eq!(exit, Exit::Shutdown);
+    let clears = rig.registry.clears.lock().unwrap().clone();
+    assert_eq!(clears.len(), 2, "pending and confirmed: {clears:?}");
+    assert!(clears.contains(&confirmed));
+}

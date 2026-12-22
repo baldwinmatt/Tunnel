@@ -7,12 +7,12 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{interval, sleep_until, Instant, MissedTickBehavior};
+use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
 use tracing::{debug, trace, warn};
 use tunnel_proto::admission::{accepts_event_stream, admit, is_long, Load, NewRequest};
 use tunnel_proto::frame::{parse_ack_payload, Frame, FrameType, Role, StreamId};
 use tunnel_proto::head::{self, ErrorBody, ErrorCode, RequestHead};
-use tunnel_proto::limits::{LEASE_TIMEOUT, MAX_PAYLOAD, PING_INTERVAL, SEND_WINDOW};
+use tunnel_proto::limits::{LEASE_TIMEOUT, MAX_PAYLOAD, MAX_UPLOADS, PING_INTERVAL, SEND_WINDOW};
 use tunnel_proto::scheduler::{Poll, Scheduler};
 
 use crate::origin::{check_request, Origin};
@@ -28,6 +28,7 @@ const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
 const TOMBSTONE_LIMIT: usize = 4096;
 const CLOSING_LIMIT: usize = 1024;
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
+const REFRESH_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConnectionEnd {
@@ -176,6 +177,7 @@ impl<T: Transport> Connection<T> {
             };
             let age = self.started.elapsed();
             if self.timing.refresh_due(age, self.streams.len()) {
+                self.cancel_open_streams().await;
                 return ConnectionEnd::Refresh;
             }
             let refresh_check = self
@@ -196,6 +198,23 @@ impl<T: Transport> Connection<T> {
                 () = shutdown.requested() => return ConnectionEnd::Shutdown,
             }
         }
+    }
+
+    /// Tells the bridge each open stream is over, so Visitors fail now and not
+    /// after the 45 s silence deadline. Best effort and bounded: the transport
+    /// is about to be dropped either way.
+    async fn cancel_open_streams(&mut self) {
+        let open: Vec<StreamId> = self.streams.keys().copied().collect();
+        for stream in open {
+            self.remove_live(stream);
+            let _ = self.scheduler.send_cancel(stream);
+        }
+        let flush = async {
+            while let Ok(Some(wake)) = self.drain_scheduler().await {
+                sleep_until(wake).await;
+            }
+        };
+        let _ = timeout(REFRESH_FLUSH_TIMEOUT, flush).await;
     }
 
     /// Protocol time since the connection started.
@@ -298,7 +317,12 @@ impl<T: Transport> Connection<T> {
 
     fn route_to_stream(&mut self, frame: Frame) {
         let stream = frame.stream_id;
-        if frame.kind == FrameType::Data && frame.seq >= 2 {
+        if frame.kind == FrameType::Data && frame.seq >= 2 && !self.is_upload(&stream) {
+            if self.open_uploads() >= MAX_UPLOADS {
+                warn!(stream = ?stream, "rejected a body of unknown length: no upload slot");
+                self.fail_stream(stream, ErrorCode::Busy, "no upload capacity");
+                return;
+            }
             if let Some(live) = self.streams.get_mut(&stream) {
                 live.upload = true;
             }
@@ -414,6 +438,14 @@ impl<T: Transport> Connection<T> {
                 abort: handle,
             },
         );
+    }
+
+    fn is_upload(&self, stream: &StreamId) -> bool {
+        self.streams.get(stream).is_some_and(|live| live.upload)
+    }
+
+    fn open_uploads(&self) -> usize {
+        self.streams.values().filter(|live| live.upload).count()
     }
 
     fn load(&self, now: Instant) -> Load {

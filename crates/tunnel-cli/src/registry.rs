@@ -103,7 +103,7 @@ pub fn renew_write(now: u64, generation: &str) -> PresenceWrite {
 
 pub fn clear_write(generation: &str) -> PresenceWrite {
     PresenceWrite {
-        update: "REMOVE generation, #state, leaseExpiresAt",
+        update: "REMOVE generation, #state, leaseExpiresAt, protocolVersion",
         condition: "generation = :generation".to_owned(),
         names: vec![("#state", "state")],
         values: HashMap::from([(":generation".to_owned(), text(generation))]),
@@ -233,7 +233,10 @@ mod tests {
     fn clear_removes_the_presence_attributes_only_while_the_generation_is_held() {
         let clear = clear_write("g1");
         assert_eq!(clear.condition, "generation = :generation");
-        assert_eq!(clear.update, "REMOVE generation, #state, leaseExpiresAt");
+        assert_eq!(
+            clear.update,
+            "REMOVE generation, #state, leaseExpiresAt, protocolVersion"
+        );
     }
 
     #[test]

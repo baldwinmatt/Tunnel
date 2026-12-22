@@ -70,6 +70,7 @@ async fn main() {
 
     tokio::spawn(async {
         let _ = tokio::io::copy(&mut tokio::io::stdin(), &mut tokio::io::sink()).await;
+        eprintln!("e2e_cli: stdin closed, so the test runner is gone; exiting");
         std::process::exit(0);
     });
 

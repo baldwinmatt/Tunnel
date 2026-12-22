@@ -190,3 +190,26 @@ async fn a_body_of_unknown_length_counts_as_an_upload_once_a_second_data_frame_a
     rig.bridge.req_head(stream(3), &upload_head("/e"));
     assert_busy(&mut rig, stream(3)).await;
 }
+
+#[tokio::test]
+async fn unknown_length_uploads_cannot_exceed_the_upload_cap() {
+    let origin = HangingOrigin::start().await;
+    let mut rig = Rig::start(origin.port).await;
+    for n in 1..=3 {
+        let id = stream(n);
+        rig.bridge.req_head(id, &chunked_post_head("/chunked"));
+        assert_admitted(&mut rig, id).await;
+    }
+    for n in 1..=3 {
+        rig.bridge.data(stream(n), b"one");
+        rig.bridge.data(stream(n), b"two");
+    }
+
+    assert_busy(&mut rig, stream(3)).await;
+    let cancel = rig.bridge.recv_for(stream(3)).await;
+    assert_eq!(cancel.kind, FrameType::Cancel);
+
+    // The two admitted uploads are untouched: a fourth upload is still refused.
+    rig.bridge.req_head(stream(4), &upload_head("/d"));
+    assert_busy(&mut rig, stream(4)).await;
+}

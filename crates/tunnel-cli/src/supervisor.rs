@@ -54,6 +54,17 @@ enum Attempt {
     Retry {
         was_online: bool,
     },
+    /// The connection was retired on schedule and is healthy: claim its
+    /// replacement now, with no backoff.
+    Refresh,
+}
+
+/// Generations this CLI may have written. A claim cut short by Ctrl-C may or
+/// may not have landed, so the one in flight is cleared too.
+#[derive(Default)]
+struct Held {
+    confirmed: Option<String>,
+    pending: Option<String>,
 }
 
 /// How long shutdown waits for the presence clear before leaving it to the
@@ -62,19 +73,20 @@ const CLEAR_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl<C: Connector, R: Registry> Supervisor<C, R> {
     pub async fn run(mut self, mut shutdown: Shutdown) -> Result<Exit, SupervisorError> {
-        let mut claimed = None;
-        let exit = self.serve(&mut claimed, &mut shutdown).await?;
-        if let (Exit::Shutdown, Some(generation)) = (&exit, &claimed) {
+        let mut held = Held::default();
+        let exit = self.serve(&mut held, &mut shutdown).await?;
+        if exit == Exit::Shutdown {
             // Best effort: a lost condition or a slow registry leaves the lease to expire.
-            let _ = timeout(CLEAR_TIMEOUT, self.registry.clear(&self.name, generation)).await;
+            for generation in held.confirmed.iter().chain(&held.pending) {
+                let _ = timeout(CLEAR_TIMEOUT, self.registry.clear(&self.name, generation)).await;
+            }
         }
         Ok(exit)
     }
 
-    /// `claimed` is the newest generation that reached the registry.
     async fn serve(
         &mut self,
-        claimed: &mut Option<String>,
+        held: &mut Held,
         shutdown: &mut Shutdown,
     ) -> Result<Exit, SupervisorError> {
         let mut backoff = Backoff::default();
@@ -83,11 +95,16 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
         loop {
             let generation = new_generation();
             let attempt = tokio::select! {
-                attempt = self.attempt(&generation, claimed, shutdown.clone()) => attempt?,
+                attempt = self.attempt(&generation, held, shutdown.clone()) => attempt?,
                 () = shutdown.requested() => return Ok(Exit::Shutdown),
             };
             let was_online = match attempt {
                 Attempt::Ended(exit) => return Ok(exit),
+                Attempt::Refresh => {
+                    backoff.reset();
+                    self.reporter.state(ConnectionState::Connecting);
+                    continue;
+                }
                 Attempt::Retry { was_online } => was_online,
             };
             if was_online {
@@ -107,19 +124,24 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
     async fn attempt(
         &mut self,
         generation: &str,
-        claimed: &mut Option<String>,
+        held: &mut Held,
         shutdown: Shutdown,
     ) -> Result<Attempt, SupervisorError> {
+        held.pending = Some(generation.to_owned());
         let claim = self
             .registry
-            .claim(&self.name, generation, claimed.as_deref())
+            .claim(&self.name, generation, held.confirmed.as_deref())
             .await;
         match claim {
-            Ok(()) => *claimed = Some(generation.to_owned()),
-            Err(PresenceError::NameInUse) if claimed.is_some() => {
+            Ok(()) => {
+                held.confirmed = held.pending.take();
+            }
+            Err(PresenceError::NameInUse) if held.confirmed.is_some() => {
+                held.pending = None;
                 return Ok(Attempt::Ended(Exit::Displaced));
             }
             Err(PresenceError::NameInUse) => {
+                held.pending = None;
                 return Err(SupervisorError::NameInUse(self.name.clone()));
             }
             Err(error) => {
@@ -179,7 +201,7 @@ impl<C: Connector, R: Registry> Supervisor<C, R> {
                 }
                 ConnectionEnd::Refresh => {
                     info!("replacing the connection before its credentials expire");
-                    Attempt::Retry { was_online: true }
+                    Attempt::Refresh
                 }
             }),
             exit = &mut heartbeats => Ok(Attempt::Ended(exit)),

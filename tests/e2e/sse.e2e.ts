@@ -111,8 +111,8 @@ describe("server-sent events while the Origin is quiet or the Visitor loses acce
       expect(incoming.complete).toBe(false);
       expect(performance.now() - revokedAt).toBeLessThan(31_000 / speedup + 1_500);
       const reason = title.includes("kill") ? "killed" : "visitor_removed";
-      await rig.bridge.waitForLog("the stream log", (l) => l.event === "stream");
-      expect(rig.bridge.logs.at(-1)).toMatchObject({ closeReason: reason });
+      const logged = await rig.bridge.waitForLog("the stream log", (l) => l.event === "stream");
+      expect(logged).toMatchObject({ closeReason: reason });
     });
   }
 });

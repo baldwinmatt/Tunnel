@@ -81,6 +81,29 @@ async fn open_streams_keep_the_connection_until_the_latest_moment() {
     advance(Duration::from_secs(6)).await;
     rig.wait_until_ready().await;
     assert_eq!(connect_count(&rig), 2);
+
+    let frames = rig.bridge.drain_for(Duration::from_millis(10)).await;
+    assert!(
+        frames
+            .iter()
+            .any(|f| f.stream_id == stream(1) && f.kind == tunnel_proto::frame::FrameType::Cancel),
+        "the open stream was not cancelled toward the bridge: {frames:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_replacement_is_claimed_at_once_without_a_backoff_wait() {
+    let mut rig = Rig::start_with_timing(1, timing()).await;
+    advance(IDLE_AFTER + Duration::from_secs(3)).await;
+    rig.wait_until_ready().await;
+
+    let attempts = rig.connect_log.lock().unwrap().attempts.clone();
+    assert_eq!(attempts.len(), 2);
+    let gap = attempts[1].0 - attempts[0].0;
+    assert!(
+        gap >= IDLE_AFTER && gap < IDLE_AFTER + Duration::from_millis(300),
+        "waited {gap:?} after the refresh was due"
+    );
 }
 
 #[tokio::test(start_paused = true)]
