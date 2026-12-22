@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { secretRotation } from "../checks/secret-rotation.ts";
 import type { Ctx } from "../lib/ctx.ts";
@@ -17,12 +17,21 @@ const reply = (status: number): Reply => ({
 });
 
 /** Stands in for the deployed stack: the bridge accepts whatever the stored pair holds. */
-function fakeStack(options: { confirmed?: boolean; deployCode?: number } = {}) {
+function fakeStack(
+  options: {
+    confirmed?: boolean;
+    deployCode?: number;
+    deployThrows?: boolean;
+    putThrows?: boolean;
+  } = {},
+) {
   let stored: { current: string; previous?: string } = { current: OLD };
   const events: string[] = [];
   const said: string[] = [];
   const argv: string[] = [];
   const cleanups: (() => Promise<void>)[] = [];
+  const clock: Record<string, number> = {};
+  const secretFiles: string[] = [];
   let versions = 0;
 
   const ctx = {
@@ -35,23 +44,40 @@ function fakeStack(options: { confirmed?: boolean; deployCode?: number } = {}) {
       argv.push(...args);
       if (args[0] === "lambda") return "arn:aws:secretsmanager:example-region-1:secret";
       if (args[1] === "get-secret-value") return { SecretString: JSON.stringify(stored) };
+      if (options.putThrows) throw new Error("aws secretsmanager put-secret-value failed: timeout");
       const file = args[args.indexOf("--secret-string") + 1]!.replace("file://", "");
+      secretFiles.push(file);
       stored = JSON.parse(readFileSync(file, "utf8"));
-      events.push(stored.previous === undefined ? "drop-previous" : "write-pair");
+      const event = stored.previous === undefined ? "drop-previous" : "write-pair";
+      events.push(event);
+      clock[event] = Date.now();
       return { VersionId: `version-${++versions}` };
     },
     cdk: async (args: string[]) => {
       argv.push(...args);
       events.push("deploy");
+      clock["deploy"] = Date.now();
+      if (options.deployThrows) throw new Error("cdk could not start");
       return options.deployCode ?? 0;
     },
+    // The bridge: 403 for an untrusted request or one with no identity; with no Tunnel host, 404 offline.
     raw: async (_url: string, request: { headers: Record<string, string> }) => {
       const secret = request.headers["x-tunnel-ingress"];
-      return reply(secret === stored.current || secret === stored.previous ? 200 : 403);
+      const trusted = secret === stored.current || secret === stored.previous;
+      return reply(trusted && request.headers["x-tunnel-user"] ? 404 : 403);
     },
     http: async () => reply(200),
   };
-  return { ctx: ctx as unknown as Ctx, events, said, argv, cleanups, stored: () => stored };
+  return {
+    ctx: ctx as unknown as Ctx,
+    events,
+    said,
+    argv,
+    cleanups,
+    clock,
+    secretFiles,
+    stored: () => stored,
+  };
 }
 
 async function runWithClock(ctx: Ctx) {
@@ -66,7 +92,15 @@ afterEach(() => vi.useRealTimers());
 describe("secret pair", () => {
   it("never produces an empty previous", () => {
     expect(() => rotatedPair(parsePair('{"current":""}'))).toThrow();
-    expect(rotatedPair({ current: OLD }, "fresh")).toEqual({ current: "fresh", previous: OLD });
+    const rotated = rotatedPair({ current: OLD });
+    expect(rotated.previous).toBe(OLD);
+    expect(rotated.current).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("fails with fixed text that cannot quote the secret", () => {
+    expect(() => parsePair(`{"current": "${OLD}" oops`)).toThrow(
+      new Error("the secret is not JSON"),
+    );
   });
 
   it("drops previous by removing the key", () => {
@@ -118,5 +152,39 @@ describe("ingress.secret-rotation", () => {
     for (const cleanup of stack.cleanups) await cleanup();
 
     expect(stack.said.filter((line) => line.includes("NOT FINISHED"))).toHaveLength(1);
+  });
+
+  it("waits out the bridge cache after writing the pair and before redeploying", async () => {
+    const stack = fakeStack();
+    await runWithClock(stack.ctx);
+
+    expect(stack.clock["deploy"]! - stack.clock["write-pair"]!).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(stack.clock["drop-previous"]! - stack.clock["deploy"]!).toBeGreaterThanOrEqual(0);
+  });
+
+  it("removes the temporary secret file", async () => {
+    const stack = fakeStack();
+    await runWithClock(stack.ctx);
+
+    expect(stack.secretFiles).toHaveLength(2);
+    for (const file of stack.secretFiles) expect(existsSync(file)).toBe(false);
+  });
+
+  it("prints how to finish when the redeploy throws", async () => {
+    const stack = fakeStack({ deployThrows: true });
+    const outcome = check!.run(stack.ctx);
+    const settled = expect(outcome).rejects.toThrow("cdk could not start");
+    await vi.runAllTimersAsync();
+    await settled;
+
+    expect(stack.events).toEqual(["write-pair", "deploy"]);
+    expect(stack.said.join("\n")).toContain("ingressSecretVersion=version-1");
+  });
+
+  it("prints how to find the secret's state when the first write times out", async () => {
+    const stack = fakeStack({ putThrows: true });
+    await expect(check!.run(stack.ctx)).rejects.toThrow("timeout");
+
+    expect(stack.said.join("\n")).toContain("list-secret-version-ids");
   });
 });

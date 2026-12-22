@@ -24,7 +24,7 @@ export interface Ctx {
   aws(args: readonly string[]): Promise<ExecResult>;
   awsJson(args: readonly string[]): Promise<unknown>;
   cli(args: readonly string[]): Promise<ExecResult>;
-  /** `npx cdk <args>` from `infra/`, progress lines forwarded as they arrive. Resolves with the exit code. */
+  /** `cdk <args>` from `infra/`, progress lines forwarded as they arrive. Resolves with the exit code. */
   cdk(args: readonly string[]): Promise<number | null>;
   /** The Tunnel's CLI serving the fixture Origin; started once and kept for later checks. */
   serving(): Promise<Serving>;
@@ -46,7 +46,10 @@ const ONLINE_LINE = /state: online/;
 const ONLINE_TIMEOUT_MS = 90_000;
 const CDK_TIMEOUT_MS = 40 * 60_000;
 const CDK_PROGRESS_POLL_MS = 1_000;
-const infraDirectory = join(import.meta.dirname, "..", "..", "infra");
+const repoRoot = join(import.meta.dirname, "..", "..");
+const infraDirectory = join(repoRoot, "infra");
+/** Spawned directly, not through `npx`, so stopping the process stops cdk and not just a wrapper. */
+const cdkBinary = join(repoRoot, "node_modules", ".bin", "cdk");
 
 export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
   const awsEnv: NodeJS.ProcessEnv = {
@@ -130,7 +133,7 @@ export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
     },
     cli: (args) => exec(env.tunnelBin, args, { env: awsEnv }),
     async cdk(args) {
-      const child = spawnLogged("npx", ["cdk", ...args], awsEnv, infraDirectory);
+      const child = spawnLogged(cdkBinary, args, awsEnv, infraDirectory);
       cleanups.push(() => child.stop());
       let forwarded = 0;
       const forward = () => {

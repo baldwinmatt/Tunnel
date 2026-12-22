@@ -47,12 +47,14 @@ The scripts start a local fixture Origin (`fixture/origin.ts`) and the real CLI 
 
 ### The secret rotation check
 
-`ingress.secret-rotation` runs the whole "Ingress secret rotation" runbook and needs `--slow`, `SESSION_COOKIE`, `BRIDGE_FUNCTION_NAME` and `BRIDGE_FUNCTION_URL`. It takes about 15 minutes and redeploys the `Tunnel` stack with your AWS profile and `infra/deploy.config.json`. It confirms first (`--yes` answers for you), then:
+`ingress.secret-rotation` runs the whole "Ingress secret rotation" runbook and needs `--slow`, `SESSION_COOKIE`, `BRIDGE_FUNCTION_NAME` and `BRIDGE_FUNCTION_URL`. It takes about 15 minutes and redeploys the `Tunnel` stack with `infra/deploy.config.json`; the AWS profile in `env.local` needs `secretsmanager:PutSecretValue` on the ingress secret and the permissions of `cdk deploy` (CloudFormation and the roles CDK assumes). It confirms first (`--yes` answers for you), then:
 
 1. writes `{current: <new>, previous: <old current>}` to the ingress secret (through a private temporary file, so no secret is in a process argument or in any output);
-2. runs `npx cdk deploy Tunnel -c ingressSecretVersion=<VersionId>` from `infra/`, printing CDK's progress;
-3. waits until the bridge's 5 minute secret cache has expired since the write, then checks that a Visitor request works, the old secret still reaches the bridge, and a wrong one gets 403;
+2. waits out the bridge's 5 minute secret cache (plus a margin), so every warm bridge holds the new pair before CloudFront sends the new value;
+3. runs `cdk deploy Tunnel -c ingressSecretVersion=<VersionId>` from `infra/`, printing CDK's progress, then checks that a Visitor request works, the old secret still reaches the bridge, and a wrong one gets 403;
 4. removes `previous`, waits out the cache again, and checks that the old secret now gets 403 while the new one and a Visitor request still work.
+
+The direct Function URL calls send a placeholder `x-tunnel-user` and no `x-tunnel-host`: an accepted secret gets the bridge's offline page (404) and a refused one the plain 403.
 
 `previous` is dropped only after the redeploy has finished. If the run fails or is interrupted before that, the secret holds both values, so CloudFront and the bridge still agree; the check prints the commands to finish by hand. The manual procedure stays in [docs/runbooks.md](../docs/runbooks.md) as the reference and fallback.
 

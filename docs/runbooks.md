@@ -91,7 +91,7 @@ The bridge Function URL has auth NONE, so the only gate is the `x-tunnel-ingress
    version_id="$(aws secretsmanager put-secret-value --secret-id "$secret_id" --secret-string "$(jq -n --arg c "$new_current" --arg p "$old_current" '{current: $c, previous: $p}')" --query VersionId --output text)"
    ```
 
-2. Redeploy with that version so CloudFormation re-resolves the CloudFront header reference: `npx cdk deploy Tunnel -c ingressSecretVersion="$version_id"` from `infra/`, or set `ingressSecretVersion` in `deploy.config.json`. Until the deploy finishes CloudFront still sends the old value, which is now `previous`, so Visitors see no outage.
+2. Wait 5 minutes after writing the pair, so every warm bridge and Auth Lambda has cached it; CloudFront must not send the new value to one that still holds only the old pair. Then redeploy with that version so CloudFormation re-resolves the CloudFront header reference: `npx cdk deploy Tunnel -c ingressSecretVersion="$version_id"` from `infra/`, or set `ingressSecretVersion` in `deploy.config.json`. Until the deploy finishes CloudFront still sends the old value, which is now `previous`, so Visitors see no outage.
 3. The bridge caches the secret pair for up to 5 minutes, so a rotated-out secret stays valid for that long after you remove it.
 4. Once step 2 has finished and the cache has expired, drop `previous`:
 
