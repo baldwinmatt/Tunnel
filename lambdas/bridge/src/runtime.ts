@@ -36,13 +36,15 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
   const iotEndpoint = required(env, "IOT_ENDPOINT");
   const credentials = fromEnv();
 
-  const connect = createTransportCache(() =>
-    createMqttTransport({
-      endpoint: iotEndpoint,
-      region,
-      credentials,
-      clientId: `br_${randomBytes(8).toString("hex")}`,
-    }),
+  const connect = createTransportCache(
+    () =>
+      createMqttTransport({
+        endpoint: iotEndpoint,
+        region,
+        credentials,
+        clientId: `br_${randomBytes(8).toString("hex")}`,
+      }),
+    systemScheduler,
   );
 
   return {

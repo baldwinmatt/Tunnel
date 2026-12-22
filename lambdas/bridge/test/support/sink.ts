@@ -6,6 +6,8 @@ export class RecordingSink implements ResponseSink {
   chunks: Uint8Array[] = [];
   ended = false;
   destroyed = false;
+  /** Makes every write fail, as a write to a connection the Visitor has already dropped does. */
+  failWrites = false;
   private pending: (() => void)[] = [];
   private closeListeners: (() => void)[] = [];
   private blockedWrites: { chunk: Uint8Array; resolve: () => void }[] = [];
@@ -17,6 +19,7 @@ export class RecordingSink implements ResponseSink {
   }
 
   write(chunk: Uint8Array): Promise<void> {
+    if (this.failWrites) return Promise.reject(new Error("write failed"));
     if (!this.options.manualDrain) {
       this.chunks.push(chunk);
       return Promise.resolve();

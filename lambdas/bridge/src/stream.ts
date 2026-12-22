@@ -13,6 +13,7 @@ import { toHex } from "./hex.ts";
 import {
   ACK_EVERY_FRAMES,
   ACK_WAIT_MS,
+  CLEANUP_TIMEOUT_MS,
   MAX_RESPONSE_BYTES,
   MAX_STREAM_DURATION_MS,
   MIN_PUBLISH_INTERVAL_MS,
@@ -24,12 +25,15 @@ import {
   SEND_WINDOW,
   SILENCE_TIMEOUT_MS,
   SLOW_VIEWER_TIMEOUT_MS,
+  SSE_KEEPALIVE_MS,
+  SUBSCRIBE_TIMEOUT_MS,
 } from "./limits.ts";
 import { RESPONSES, respondWithPage, type PageResponse } from "./pages.ts";
 import type { BridgeTransport, PageStore, ResponseSink, Scheduler, Unsubscribe } from "./ports.ts";
 import { declaredLength, toResponseStart } from "./response.ts";
 import { SequenceError, Sequencer } from "./sequencer.ts";
-import { Timers } from "./timers.ts";
+import { EventBoundary, KEEPALIVE_COMMENT, isKeepaliveEligible } from "./sse.ts";
+import { Timers, settleWithin } from "./timers.ts";
 
 export type CloseReason =
   | "offline"
@@ -57,9 +61,9 @@ export type CloseReason =
   | "cli_cancel"
   | "cli_error"
   | "transport_lost"
+  | "connect_failed"
   | "publish_failed"
-  | "internal_error"
-  | "cancelled";
+  | "internal_error";
 
 export interface StreamOutcome {
   /** The status the Visitor saw: the Origin's, or the bridge's own page. */
@@ -141,6 +145,12 @@ export class BridgeStream {
   private framesSinceAck = 0;
   private responseBytes = 0;
 
+  private keepaliveEligible = false;
+  private readonly boundary = new EventBoundary();
+  private keepaliveWrite: Promise<boolean> | undefined;
+  /** A data write is in flight; the CLI is legitimately quiet then, because ACKs wait for the drain. */
+  private writing = false;
+
   constructor(private readonly params: StreamParams) {
     this.timers = new Timers(params.scheduler);
     const streamHex = toHex(params.streamId);
@@ -155,11 +165,7 @@ export class BridgeStream {
    */
   async run(): Promise<StreamOutcome | undefined> {
     try {
-      this.unsubscribe = await this.params.transport.subscribe(this.streamTopic, {
-        onMessage: (payload) => this.onMessage(payload),
-        onLost: () =>
-          void this.finish("transport_lost", RESPONSES.badGateway, { notifyCli: false }),
-      });
+      this.unsubscribe = await this.subscribeWithTimeout();
     } catch {
       return undefined;
     }
@@ -167,13 +173,43 @@ export class BridgeStream {
     await this.settled;
     this.timers.stopAll();
     // Best effort: the subscription dies with the connection, and the stream id is never reused.
-    await this.unsubscribe?.().catch(() => undefined);
+    // The connection may be half-dead and never answer; the Visitor's response is already finished.
+    if (this.unsubscribe) {
+      await settleWithin(this.params.scheduler, CLEANUP_TIMEOUT_MS, this.unsubscribe());
+    }
     return this.outcome;
   }
 
-  /** Ends the stream from outside, for the re-check loop and kill switch to come. */
-  cancel(reason: CloseReason): Promise<void> {
-    return this.finish(reason, RESPONSES.badGateway);
+  /** A half-dead cached connection can accept a subscribe and never answer; that must not hang the Visitor. */
+  private subscribeWithTimeout(): Promise<Unsubscribe> {
+    const { scheduler, transport } = this.params;
+    return new Promise((resolve, reject) => {
+      let timedOut = false;
+      // Called before the timer starts, so a synchronous throw leaves nothing running.
+      const subscribing = transport.subscribe(this.streamTopic, {
+        onMessage: (payload) => this.onMessage(payload),
+        onLost: () =>
+          void this.finish("transport_lost", RESPONSES.badGateway, { notifyCli: false }),
+      });
+      const cancelTimer = scheduler.after(SUBSCRIBE_TIMEOUT_MS, () => {
+        timedOut = true;
+        // The caller retries on another connection and answers the Visitor from there; this stream's late
+        // listener callbacks must not.
+        this.finished = true;
+        reject(new Error("subscribe timed out"));
+      });
+      subscribing.then(
+        (unsubscribe) => {
+          cancelTimer();
+          if (timedOut) void unsubscribe().catch(() => undefined);
+          else resolve(unsubscribe);
+        },
+        (error: unknown) => {
+          cancelTimer();
+          reject(error);
+        },
+      );
+    });
   }
 
   private begin(): void {
@@ -233,7 +269,7 @@ export class BridgeStream {
     }
     if (!frame || toHex(frame.streamId) !== toHex(this.params.streamId)) return;
 
-    this.startSilenceTimer();
+    if (!this.writing) this.startSilenceTimer();
     switch (frame.type) {
       case FrameType.ACK:
         this.onAck(frame);
@@ -370,6 +406,8 @@ export class BridgeStream {
     this.params.sink.start(toResponseStart(head));
     this.committed = true;
     this.outcome.status = head.status;
+    this.keepaliveEligible = isKeepaliveEligible(toResponseStart(head).headers);
+    this.armKeepalive();
     await this.countDrained(item.seq);
   }
 
@@ -378,25 +416,60 @@ export class BridgeStream {
       await this.finish("size_limit", RESPONSES.badGateway);
       return;
     }
-    // The CLI is legitimately quiet while the bridge withholds ACKs for a viewer that is still draining.
+    // A keepalive still draining must reach the Visitor before the bytes that follow it.
+    await this.keepaliveWrite;
+    if (this.finished) return;
     this.timers.stop("silence");
+    this.timers.stop("keepalive");
+    this.writing = true;
+    const written = await this.writeBody(item.payload);
+    this.writing = false;
+    if (!written) return;
+    this.startSilenceTimer();
+    this.armKeepalive();
+    this.responseBytes += item.payload.length;
+    this.outcome.bytes = this.responseBytes;
+    await this.countDrained(item.seq);
+  }
+
+  /**
+   * Both a blocked data write and a blocked keepalive write end at the slow-viewer limit; a quiet event
+   * stream with nothing to write is not slow. Returns false once the stream has ended, however it did.
+   */
+  private async writeBody(chunk: Uint8Array): Promise<boolean> {
     this.timers.start(
       "write",
       SLOW_VIEWER_TIMEOUT_MS,
       () => void this.finish("slow_viewer", RESPONSES.badGateway),
     );
     try {
-      await this.params.sink.write(item.payload);
+      await this.params.sink.write(chunk);
     } catch {
       await this.finish("viewer_closed", RESPONSES.badGateway);
-      return;
+      return false;
     }
     this.timers.stop("write");
-    if (this.finished) return;
-    this.startSilenceTimer();
-    this.responseBytes += item.payload.length;
-    this.outcome.bytes = this.responseBytes;
-    await this.countDrained(item.seq);
+    if (this.finished) return false;
+    this.boundary.observe(chunk);
+    return true;
+  }
+
+  private armKeepalive(): void {
+    if (!this.keepaliveEligible) return;
+    this.timers.start("keepalive", SSE_KEEPALIVE_MS, () => void this.sendKeepalive());
+  }
+
+  /** The write doubles as the disconnect probe: a failure ends the stream and cancels the CLI's request. */
+  private async sendKeepalive(): Promise<void> {
+    if (!this.boundary.atBlankLine()) {
+      this.armKeepalive();
+      return;
+    }
+    const write = this.writeBody(KEEPALIVE_COMMENT);
+    this.keepaliveWrite = write;
+    const written = await write;
+    this.keepaliveWrite = undefined;
+    if (written) this.armKeepalive();
   }
 
   /** The ACK is what lets the CLI send more, so it is withheld until the frames are out of this process. */

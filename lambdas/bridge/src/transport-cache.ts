@@ -1,4 +1,6 @@
-import type { BridgeTransport } from "./ports.ts";
+import { CLEANUP_TIMEOUT_MS } from "./limits.ts";
+import type { BridgeTransport, Scheduler } from "./ports.ts";
+import { settleWithin } from "./timers.ts";
 
 /**
  * One MQTT connection per execution environment. A thawed environment may hold a connection IoT Core
@@ -6,6 +8,7 @@ import type { BridgeTransport } from "./ports.ts";
  */
 export function createTransportCache(
   open: () => Promise<BridgeTransport>,
+  scheduler: Scheduler,
 ): (fresh?: boolean) => Promise<BridgeTransport> {
   let cached: Promise<BridgeTransport> | undefined;
 
@@ -14,8 +17,8 @@ export function createTransportCache(
       const previous = await cached.catch(() => undefined);
       if (!fresh && previous?.isConnected()) return previous;
       cached = undefined;
-      // Best effort: a half-dead connection may refuse to close cleanly.
-      await previous?.close().catch(() => undefined);
+      // A half-dead connection may never finish closing, and the Visitor is waiting for its replacement.
+      if (previous) await settleWithin(scheduler, CLEANUP_TIMEOUT_MS, previous.close());
     }
     const opening = open();
     cached = opening;

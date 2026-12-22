@@ -27,3 +27,19 @@ export class Timers {
     this.cancels.clear();
   }
 }
+
+/** Resolves when `work` settles or after `limitMs`, whichever is first; a failure is not reported. */
+export function settleWithin(
+  scheduler: Scheduler,
+  limitMs: number,
+  work: Promise<unknown>,
+): Promise<void> {
+  return new Promise((resolve) => {
+    const cancel = scheduler.after(limitMs, resolve);
+    const finish = () => {
+      cancel();
+      resolve();
+    };
+    work.then(finish, finish);
+  });
+}

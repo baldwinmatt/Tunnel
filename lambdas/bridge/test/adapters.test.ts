@@ -219,7 +219,7 @@ describe("MQTT transport", () => {
     await unsubscribe();
     expect(mocks.unsubscribeAsync).toHaveBeenCalledWith("t/v1/demo/s/aa");
     await transport.close();
-    expect(mocks.endAsync).toHaveBeenCalled();
+    expect(mocks.endAsync).toHaveBeenCalledWith(true);
   });
 
   it("tells every subscriber, and reports itself disconnected, when the connection closes", async () => {
