@@ -99,9 +99,9 @@ describe("a Visitor that disconnects mid-stream", () => {
 });
 
 describe("a response aborted after its head was committed", () => {
-  it("destroys the response stream with an error and records it for the handler to rethrow", async () => {
+  it("destroys the response stream with an error and still logs the stream", async () => {
     const world = new World();
-    const { connection, sink, done } = await startStream(world, [["content-type", "text/plain"]]);
+    const { connection, done } = await startStream(world, [["content-type", "text/plain"]]);
     const streamErrors: Error[] = [];
     connection.on("error", (error) => streamErrors.push(error));
 
@@ -109,28 +109,47 @@ describe("a response aborted after its head was committed", () => {
     await world.advanceUntilDone(done);
 
     expect(connection.destroyed).toBe(true);
-    expect(sink.abortError()).toBeInstanceOf(Error);
-    expect(streamErrors).toEqual([sink.abortError()]);
+    expect(streamErrors).toHaveLength(1);
     expect(escaped).toEqual([]);
     expect(world.logs[0]).toMatchObject({ closeReason: "cli_error" });
   });
 
-  it("leaves a cleanly completed response without an abort error", async () => {
+  it("leaves a cleanly completed response unerrored", async () => {
     const world = new World();
-    const { connection, sink, done } = await startStream(world, [["content-type", "text/plain"]]);
+    const { connection, done } = await startStream(world, [["content-type", "text/plain"]]);
+    const streamErrors: Error[] = [];
+    connection.on("error", (error) => streamErrors.push(error));
+
     world.cli.send(FrameType.END, 1);
     await world.advanceUntilDone(done);
 
     expect(connection.writableEnded).toBe(true);
-    expect(sink.abortError()).toBeUndefined();
+    expect(streamErrors).toEqual([]);
+  });
+});
+
+describe("the sink's destroy", () => {
+  it("does not error a response that was ended and not yet finished", () => {
+    const connection = new ViewerConnection();
+    const sink = createLambdaSink(connection);
+    const streamErrors: Error[] = [];
+    connection.on("error", (error) => streamErrors.push(error));
+    sink.start({ status: 200, headers: {}, cookies: [] });
+
+    sink.end();
+    sink.destroy();
+
+    expect(connection.destroyed).toBe(false);
+    expect(streamErrors).toEqual([]);
   });
 
-  it("does not report an abort when the Visitor had already gone", async () => {
-    const world = new World();
-    const { connection, sink, done } = await startStream(world, [["content-type", "text/plain"]]);
-    connection.destroy(new Error("socket hang up"));
-    await world.advanceUntilDone(done);
+  it("destroys a response that was never started", () => {
+    const connection = new ViewerConnection();
+    const sink = createLambdaSink(connection);
+    connection.on("error", () => undefined);
 
-    expect(sink.abortError()).toBeUndefined();
+    sink.destroy();
+
+    expect(connection.destroyed).toBe(true);
   });
 });
