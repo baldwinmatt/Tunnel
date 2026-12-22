@@ -558,25 +558,71 @@ describe("stack skeleton", () => {
       expect(JSON.stringify(policy)).not.toMatch(/"iot:\*"/);
     });
 
-    it("scopes the lifecycle rule role trust to this account and its rules", () => {
-      tunnel.hasResourceProperties("AWS::IAM::Role", {
-        AssumeRolePolicyDocument: {
-          Statement: Match.arrayWith([
-            Match.objectLike({
-              Principal: { Service: "iot.amazonaws.com" },
-              Condition: {
-                StringEquals: { "aws:SourceAccount": Match.anyValue() },
-                ArnLike: { "aws:SourceArn": Match.anyValue() },
-              },
-            }),
-          ]),
-        },
-      });
-    });
+    describe("lifecycle rule", () => {
+      const lifecycleFunction = () => {
+        const found = Object.entries(tunnel.findResources("AWS::Lambda::Function")).filter(([id]) =>
+          id.startsWith("Lifecycle"),
+        );
+        expect(found).toHaveLength(1);
+        return found[0]!;
+      };
+      const rule = () => Object.values(tunnel.findResources("AWS::IoT::TopicRule"))[0]!;
 
-    it("has a disabled lifecycle-event rule placeholder", () => {
-      tunnel.hasResourceProperties("AWS::IoT::TopicRule", {
-        TopicRulePayload: Match.objectLike({ RuleDisabled: true }),
+      it("invokes the lifecycle function for client disconnects, and only those", () => {
+        tunnel.resourceCountIs("AWS::IoT::TopicRule", 1);
+        const payload = rule().Properties.TopicRulePayload;
+        expect(payload.Sql).toBe("SELECT * FROM '$aws/events/presence/disconnected/+'");
+        expect(payload.RuleDisabled).toBeFalsy();
+        const [logicalId] = lifecycleFunction();
+        expect(payload.Actions).toEqual([
+          { Lambda: { FunctionArn: { "Fn::GetAtt": [logicalId, "Arn"] } } },
+        ]);
+      });
+
+      it("lets only the IoT service and only this rule invoke it", () => {
+        const [logicalId] = lifecycleFunction();
+        const permissions = Object.values(tunnel.findResources("AWS::Lambda::Permission")).filter(
+          (permission) => JSON.stringify(permission.Properties.FunctionName).includes(logicalId),
+        );
+        expect(permissions).toHaveLength(1);
+        const { Action, Principal, SourceArn, SourceAccount } = permissions[0]!.Properties;
+        expect(Action).toBe("lambda:InvokeFunction");
+        expect(Principal).toBe("iot.amazonaws.com");
+        expect(JSON.stringify(SourceArn)).toMatch(/LifecycleRule/);
+        expect(SourceAccount).toBeDefined();
+      });
+
+      it("may only UpdateItem on the registry table", () => {
+        const roleId = Object.keys(tunnel.findResources("AWS::IAM::Role")).find((id) =>
+          id.startsWith("LifecycleServiceRole"),
+        );
+        expect(roleId).toBeDefined();
+        const policies = Object.values(tunnel.findResources("AWS::IAM::Policy")).filter((policy) =>
+          JSON.stringify(policy.Properties.Roles).includes(roleId!),
+        );
+        const statements = policies.flatMap((policy) => policy.Properties.PolicyDocument.Statement);
+        expect(statements).toEqual([
+          {
+            Action: "dynamodb:UpdateItem",
+            Effect: "Allow",
+            Resource: { "Fn::GetAtt": [expect.stringMatching(/^Registry/), "Arn"] },
+          },
+        ]);
+      });
+
+      it("gets only the table name, has a short timeout and modest reserved concurrency", () => {
+        const [, resource] = lifecycleFunction();
+        const properties = resource.Properties;
+        expect(Object.keys(properties.Environment.Variables)).toEqual(["TABLE_NAME"]);
+        expect(properties.Timeout).toBeLessThanOrEqual(10);
+        expect(properties.ReservedConcurrentExecutions).toBeGreaterThanOrEqual(1);
+        expect(properties.ReservedConcurrentExecutions).toBeLessThanOrEqual(10);
+      });
+
+      it("has no dead-letter queue: the lease expiry is the backstop", () => {
+        const [, resource] = lifecycleFunction();
+        expect(resource.Properties.DeadLetterConfig).toBeUndefined();
+        tunnel.resourceCountIs("AWS::SQS::Queue", 0);
       });
     });
   });
