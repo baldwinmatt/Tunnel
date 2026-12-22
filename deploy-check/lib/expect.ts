@@ -35,7 +35,6 @@ export function matchReply(reply: Reply, expected: Expectation): string | undefi
       const wantedText = typeof wanted === "string" ? `"${wanted}"` : String(wanted);
       return `header ${name} is "${actual}", expected ${wantedText}`;
     }
-    return `header ${name} is "${actual}", expected ${JSON.stringify(wanted)}`.replace(/\{\}$/, "");
   }
   for (const name of expected.headersAbsent ?? []) {
     if (headerValues(reply, name).length > 0) return `header ${name} is present`;
