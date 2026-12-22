@@ -55,7 +55,7 @@ pub fn provider_config(
 
 /// Labels of letters, digits and inner hyphens, joined by dots: no scheme,
 /// path, port or userinfo, which would redirect the login elsewhere.
-fn is_bare_host_name(host: &str) -> bool {
+pub(crate) fn is_bare_host_name(host: &str) -> bool {
     host.len() <= 253
         && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
