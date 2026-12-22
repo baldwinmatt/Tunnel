@@ -7,7 +7,6 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use anyhow::Context;
-use clap::Parser;
 use tunnel_cli::access::Email;
 use tunnel_cli::commands;
 use tunnel_cli::config::{fill_by_prompting, Config};
@@ -26,8 +25,8 @@ const EXIT_LOGIN_REQUIRED: u8 = 3;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli).await {
+    let (cli, typed) = Cli::parse_with_flags();
+    match run(cli, typed).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("tunnel: {error:#}");
@@ -58,7 +57,7 @@ fn now() -> u64 {
     epoch_seconds(SystemTime::now())
 }
 
-async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+async fn run(cli: Cli, typed: Config) -> anyhow::Result<ExitCode> {
     let flags = cli.settings.into_config();
     let Some(command) = cli.command else {
         let serve = cli.serve.expect("clap requires a subcommand or a port");
@@ -66,7 +65,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     match command {
-        Command::Init(args) => init(args, flags)?,
+        Command::Init(args) => init(args, typed)?,
         Command::Login => login(&settings(flags)?).await?,
         Command::Status => return status(&settings(flags)?).await,
         Command::Names(command) => names(command, &settings(flags)?).await?,
@@ -77,23 +76,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn init(args: InitArgs, flags: Config) -> anyhow::Result<()> {
-    let mut config = match &args.outputs {
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("cannot read {}", path.display()))?;
+fn init(args: InitArgs, typed_flags: Config) -> anyhow::Result<()> {
+    let path = Config::default_path()?;
+    let existing = Config::load_strict(&path)?;
+    let from_outputs = match &args.outputs {
+        Some(file) => {
+            let text = std::fs::read_to_string(file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
             Config::from_outputs(&text)?
         }
         None => Config::default(),
     };
-    config = config.overridden_by(flags);
+    let mut config = existing
+        .clone()
+        .overridden_by(from_outputs)
+        .overridden_by(typed_flags);
     fill_by_prompting(
         &mut config,
         &mut std::io::stdin().lock(),
         &mut std::io::stderr(),
     )?;
     config.validate()?;
-    let path = Config::default_path()?;
+    if path.exists() {
+        eprintln!(
+            "Replacing {}; keys not named here are kept.",
+            path.display()
+        );
+    }
     config.save(&path)?;
     println!("Wrote {}.", path.display());
     println!("Next: run `tunnel login`, then `tunnel status`.");

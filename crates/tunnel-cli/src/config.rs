@@ -252,6 +252,10 @@ impl Config {
         ]
     }
 
+    pub fn keys() -> impl Iterator<Item = &'static str> {
+        FIELDS.iter().map(|field| field.key)
+    }
+
     /// Sets a key by its config name; false when there is no such key.
     pub fn set(&mut self, key: &str, value: String) -> bool {
         let Some(index) = FIELDS.iter().position(|field| field.key == key) else {
@@ -311,20 +315,26 @@ impl Config {
         Ok(Path::new(&home).join(".config/tunnel/config.toml"))
     }
 
-    /// An absent file is an empty config. A value that would not be accepted
-    /// from `tunnel init` is refused here too.
+    /// An absent file is an empty config. Keys this version does not know are
+    /// ignored, and values are not validated here: a flag or variable may
+    /// override a stale one, so the merged result is what gets validated.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Config::default())
-            }
-            Err(error) => return Err(ConfigError::File(error.to_string())),
+        let Some(text) = read_if_present(path)? else {
+            return Ok(Config::default());
         };
-        let config: Config = toml::from_str(&text)
-            .map_err(|error| ConfigError::File(format!("{}: {error}", path.display())))?;
-        config.validate()?;
-        Ok(config)
+        let mut table: toml::Table =
+            toml::from_str(&text).map_err(|error| file_error(path, &error))?;
+        table.retain(|key, _| FIELDS.iter().any(|field| field.key == key));
+        table.try_into().map_err(|error| file_error(path, &error))
+    }
+
+    /// Like [`Config::load`] but refuses unknown keys, for `tunnel init`, which
+    /// rewrites the file and would drop them.
+    pub fn load_strict(path: &Path) -> Result<Config, ConfigError> {
+        let Some(text) = read_if_present(path)? else {
+            return Ok(Config::default());
+        };
+        toml::from_str(&text).map_err(|error| file_error(path, &error))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
@@ -366,6 +376,18 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+fn read_if_present(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ConfigError::File(error.to_string())),
+    }
+}
+
+fn file_error(path: &Path, error: &dyn std::fmt::Display) -> ConfigError {
+    ConfigError::File(format!("{}: {error}", path.display()))
 }
 
 /// Asks for each key `config` still lacks, one line each, so values can be

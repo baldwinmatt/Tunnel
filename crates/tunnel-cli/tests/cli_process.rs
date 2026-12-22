@@ -155,32 +155,102 @@ fn init_rejects_a_bad_value_and_writes_nothing() {
     assert!(!home.path().join(".config/tunnel/config.toml").exists());
 }
 
+fn config_path(home: &Path) -> std::path::PathBuf {
+    home.join(".config/tunnel/config.toml")
+}
+
+fn write_config(home: &Path, text: &str) {
+    std::fs::create_dir_all(config_path(home).parent().unwrap()).unwrap();
+    std::fs::write(config_path(home), text).unwrap();
+}
+
 #[test]
-fn flags_beat_the_environment_which_beats_the_stack_outputs() {
+fn init_persists_a_flag_but_never_an_environment_value() {
     let home = tempfile::tempdir().unwrap();
     let outputs = outputs_file(home.path());
-    let from_environment = tunnel(
+    let output = tunnel(
         home.path(),
-        &["init", "--outputs", &outputs],
+        &["init", "--outputs", &outputs, "--region", "flag-region-3"],
         &[
             ("TUNNEL_REGION", "env-region-2"),
             ("TUNNEL_TABLE", "EnvTable"),
+            ("TUNNEL_PROFILE", "env-profile"),
         ],
         "",
     );
-    assert_eq!(from_environment.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let written = config_text(home.path());
-    assert!(written.contains("region = \"env-region-2\""), "{written}");
-    assert!(written.contains("table = \"EnvTable\""), "{written}");
+    assert!(written.contains("region = \"flag-region-3\""), "{written}");
+    assert!(
+        written.contains("table = \"TunnelStack-Registry1A2B3C4D-XYZ\""),
+        "{written}"
+    );
+    assert!(!written.contains("env-"), "{written}");
+    assert!(!written.contains("profile"), "{written}");
+}
 
-    let from_flag = tunnel(
+#[test]
+fn init_starts_from_the_existing_file_and_says_it_replaces_it() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
         home.path(),
-        &["init", "--outputs", &outputs, "--region", "flag-region-3"],
-        &[("TUNNEL_REGION", "env-region-2")],
+        "profile = \"kept-profile\"\ntable = \"OldTable\"\n",
+    );
+    let outputs = outputs_file(home.path());
+    let output = tunnel(home.path(), &["init", "--outputs", &outputs], &[], "");
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let written = config_text(home.path());
+    assert!(written.contains("profile = \"kept-profile\""), "{written}");
+    assert!(
+        written.contains("table = \"TunnelStack-Registry1A2B3C4D-XYZ\""),
+        "{written}"
+    );
+    assert!(
+        text(&output.stderr).contains("Replacing"),
+        "{}",
+        text(&output.stderr)
+    );
+}
+
+#[test]
+fn init_refuses_a_file_with_keys_it_would_drop() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), "regoin = \"x\"\n");
+    let outputs = outputs_file(home.path());
+    let output = tunnel(home.path(), &["init", "--outputs", &outputs], &[], "");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(config_path(home.path())).unwrap(),
+        "regoin = \"x\"\n"
+    );
+}
+
+#[test]
+fn a_stale_file_value_does_not_block_a_command_whose_effective_value_is_valid() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), "region = \"NOT A REGION\"\n");
+    let blocked = tunnel(home.path(), &["names", "ls"], &[], "");
+    assert_eq!(blocked.status.code(), Some(1));
+    assert!(
+        text(&blocked.stderr).contains("`region` is not valid"),
+        "{}",
+        text(&blocked.stderr)
+    );
+
+    // The environment's region is valid, so the run goes on to the next
+    // missing setting, before any credentials are looked for.
+    let overridden = tunnel(
+        home.path(),
+        &["names", "ls"],
+        &[("TUNNEL_REGION", "example-region-1")],
         "",
     );
-    assert_eq!(from_flag.status.code(), Some(0));
-    assert!(config_text(home.path()).contains("region = \"flag-region-3\""));
+    assert_eq!(overridden.status.code(), Some(1));
+    assert!(
+        text(&overridden.stderr).contains("--login-domain"),
+        "{}",
+        text(&overridden.stderr)
+    );
 }
 
 #[test]
@@ -203,7 +273,8 @@ fn init_asks_for_missing_values_on_stdin() {
     assert!(text(&output.stderr).contains("region (stack output HomeRegion)"));
     assert!(config_text(home.path()).contains("region = \"example-region-1\""));
 
-    let closed = tunnel(home.path(), &["init"], &[], "");
+    let fresh = tempfile::tempdir().unwrap();
+    let closed = tunnel(fresh.path(), &["init"], &[], "");
     assert_eq!(closed.status.code(), Some(1));
 }
 

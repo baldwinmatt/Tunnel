@@ -178,31 +178,41 @@ fn a_missing_file_is_an_empty_config_and_a_broken_one_is_an_error() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("config.toml");
     assert_eq!(Config::load(&path).unwrap(), Config::default());
+    assert_eq!(Config::load_strict(&path).unwrap(), Config::default());
     std::fs::write(&path, "region = [").unwrap();
     assert!(matches!(Config::load(&path), Err(ConfigError::File(_))));
-    std::fs::write(&path, "regoin = \"example-region-1\"\n").unwrap();
-    assert!(
-        matches!(Config::load(&path), Err(ConfigError::File(_))),
-        "unknown keys are typos"
-    );
 }
 
 #[test]
-fn a_hand_edited_file_with_a_bad_value_is_refused_on_load() {
+fn unknown_keys_do_not_block_a_command_but_are_refused_before_init_rewrites_the_file() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("config.toml");
-    std::fs::write(&path, "login_domain = \"https://evil.example.test/\"\n").unwrap();
-    let error = Config::load(&path).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            ConfigError::Invalid {
-                key: "login_domain",
-                ..
-            }
-        ),
-        "{error:?}"
+    std::fs::write(&path, "regoin = \"x\"\nregion = \"example-region-1\"\n").unwrap();
+    assert_eq!(
+        Config::load(&path).unwrap().region.as_deref(),
+        Some("example-region-1")
     );
+    assert!(matches!(
+        Config::load_strict(&path),
+        Err(ConfigError::File(_))
+    ));
+}
+
+#[test]
+fn a_stale_file_value_does_not_block_what_a_flag_overrides() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.toml");
+    std::fs::write(&path, "login_domain = \"https://stale.example.test/\"\n").unwrap();
+    let file = Config::load(&path).unwrap();
+    assert!(
+        file.validate().is_err(),
+        "the stale value is still invalid on its own"
+    );
+    let flags = Config {
+        login_domain: Some("tunnel-abc123.auth.example-region-1.amazoncognito.com".to_owned()),
+        ..Config::default()
+    };
+    file.overridden_by(flags).validate().unwrap();
 }
 
 #[test]

@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use tunnel_cli::config::Config;
 
 #[derive(Parser)]
@@ -22,6 +23,36 @@ pub struct Cli {
 
     #[command(flatten)]
     pub settings: Settings,
+}
+
+impl Cli {
+    /// Parses the process arguments and exits on a usage error. Also returns
+    /// the settings typed on the command line itself, apart from those that
+    /// came from `TUNNEL_*` variables: `tunnel init` persists only the former.
+    pub fn parse_with_flags() -> (Cli, Config) {
+        let matches = Cli::command().get_matches();
+        let flags = typed_settings(&matches);
+        let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+        (cli, flags)
+    }
+}
+
+fn typed_settings(matches: &ArgMatches) -> Config {
+    let mut typed = Config::default();
+    let subcommand = matches.subcommand().map(|(_, matches)| matches);
+    for key in Config::keys() {
+        for matches in std::iter::once(matches).chain(subcommand) {
+            if !matches.try_contains_id(key).unwrap_or(false)
+                || matches.value_source(key) != Some(ValueSource::CommandLine)
+            {
+                continue;
+            }
+            if let Some(value) = matches.get_one::<String>(key) {
+                typed.set(key, value.clone());
+            }
+        }
+    }
+    typed
 }
 
 #[derive(Subcommand)]
@@ -212,6 +243,17 @@ mod tests {
 
     fn usage_error(arguments: &[&str]) -> ErrorKind {
         parse(arguments).err().expect("a usage error").kind()
+    }
+
+    #[test]
+    fn only_settings_typed_on_the_command_line_are_reported_as_typed() {
+        let matches = Cli::command()
+            .try_get_matches_from(["tunnel", "init", "--region", "example-region-1"])
+            .unwrap();
+        let typed = typed_settings(&matches);
+        assert_eq!(typed.region.as_deref(), Some("example-region-1"));
+        assert_eq!(typed.table, None);
+        assert_eq!(typed.profile, None);
     }
 
     #[test]
