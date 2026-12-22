@@ -29,9 +29,12 @@ export interface GuardrailsProps {
  * Nothing here acts on its own; every guardrail only notifies.
  */
 export class Guardrails extends Construct {
+  readonly topic: sns.Topic;
+
   constructor(scope: Construct, id: string, props: GuardrailsProps) {
     super(scope, id);
     const topic = new sns.Topic(this, "Topic", { displayName: "guardrails", enforceSSL: true });
+    this.topic = topic;
     topic.addSubscription(new subscriptions.EmailSubscription(props.config.budgetRecipient));
 
     this.allowServicesToPublish(topic);

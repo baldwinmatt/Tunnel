@@ -191,7 +191,7 @@ export class TunnelStack extends Stack {
       },
     });
 
-    new Guardrails(this, "Guardrails", {
+    const guardrails = new Guardrails(this, "Guardrails", {
       config,
       bridge: bridge.function,
       auth: auth.function,
@@ -206,6 +206,12 @@ export class TunnelStack extends Stack {
     new CfnOutput(this, "HomeRegion", { value: this.region });
     new CfnOutput(this, "IotDataEndpoint", { value: iotEndpoint });
     new CfnOutput(this, "BridgeFunctionName", { value: bridge.function.functionName });
+    // The Function URL is public by design; the ingress secret is a separate Secrets Manager value.
+    new CfnOutput(this, "BridgeFunctionUrl", { value: bridge.url.url });
+    new CfnOutput(this, "BridgeLogGroupName", { value: bridge.function.logGroup.logGroupName });
+    new CfnOutput(this, "AuthLogGroupName", { value: auth.function.logGroup.logGroupName });
+    new CfnOutput(this, "TunnelDistributionId", { value: tunnelDistribution.distributionId });
+    new CfnOutput(this, "AlarmTopicArn", { value: guardrails.topic.topicArn });
     new CfnOutput(this, "RegistryTableName", { value: table.tableName });
     new CfnOutput(this, "SchemaVersion", { value: SCHEMA_VERSION });
     new CfnOutput(this, "SigningKeyStoreArn", { value: signingKeys.store.keyValueStoreArn });

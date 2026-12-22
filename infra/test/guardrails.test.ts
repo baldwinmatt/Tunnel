@@ -221,6 +221,36 @@ describe("guardrails: kill-switch inputs", () => {
   });
 });
 
+describe("guardrails: outputs read by the deployed checks", () => {
+  const { tunnel, logs } = synth();
+  type Outputs = Record<string, { Value: unknown; Export?: unknown }>;
+
+  it("adds the bridge URL, both log groups, the distribution id and the alarm topic to Tunnel", () => {
+    const outputs = tunnel.toJSON().Outputs as Outputs;
+    for (const name of [
+      "BridgeFunctionUrl",
+      "BridgeLogGroupName",
+      "AuthLogGroupName",
+      "TunnelDistributionId",
+      "AlarmTopicArn",
+    ]) {
+      expect(outputs, name).toHaveProperty(name);
+      expect(outputs[name]?.Export, name).toBeUndefined();
+    }
+  });
+
+  it("outputs only the Function URL itself, never the ingress secret", () => {
+    const outputs = tunnel.toJSON().Outputs as Outputs;
+    expect(JSON.stringify(outputs.BridgeFunctionUrl?.Value)).not.toMatch(/secret|resolve/i);
+  });
+
+  it("names the access log bucket in TunnelEdgeLogs", () => {
+    const outputs = logs.toJSON().Outputs as Outputs;
+    expect(outputs.AccessLogBucketName?.Export).toBeUndefined();
+    expect(outputs.AccessLogBucketName?.Value).toHaveProperty("Ref");
+  });
+});
+
 describe("guardrails: edge errors", () => {
   const { tunnel } = synth();
 

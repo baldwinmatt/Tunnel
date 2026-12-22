@@ -7,3 +7,5 @@ target/
 .claude/
 dist/
 *.tsbuildinfo
+deploy-check/env.local
+deploy-check/results/

@@ -1,0 +1,6 @@
+{
+  "name": "@tunnel/deploy-check",
+  "private": true,
+  "type": "module",
+  "description": "Hand-run deployed checks and capacity gate (docs/spec.md section 10). Not a workspace member; run it with deploy-check/run.sh."
+}

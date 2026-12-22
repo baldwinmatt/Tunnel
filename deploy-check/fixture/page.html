@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Tunnel browser fidelity fixture</title>
+  </head>
+  <body>
+    <h1>Tunnel browser fidelity fixture</h1>
+    <p>Each section states what to expect. Record the result in docs/release-checklist.md.</p>
+
+    <h2>Form post</h2>
+    <form method="post" action="/echo">
+      <input name="field" value="value 1" />
+      <button>Post</button>
+    </form>
+    <p>Expect: JSON naming method POST, a body of 13 bytes.</p>
+
+    <h2>Multipart upload (up to 4 MB)</h2>
+    <form method="post" action="/upload" enctype="multipart/form-data">
+      <input type="file" name="file" />
+      <button>Upload</button>
+    </form>
+    <p>Expect: JSON whose bytes is slightly over the file size. A file over 4 MB must show 413.</p>
+
+    <h2>Redirect</h2>
+    <p>
+      <a href="/redirect">Follow a 302</a>. Expect the address bar to end on /echo?redirected=1.
+    </p>
+
+    <h2>Cookies</h2>
+    <p>
+      <a href="/cookies">Set four cookies</a>, then open the browser's cookie storage for this host.
+      Expect plain and second; scoped (Domain attribute) and __Host-tunnel-evil must be absent.
+    </p>
+
+    <h2>Headers</h2>
+    <p>
+      <a href="/headers">Repeated and ordered response headers</a>. In the network panel expect
+      x-dup shown as one, two (or two lines) and x-order-a, x-order-b, x-order-c in that order.
+      Record what you see.
+    </p>
+
+    <h2>Content-Encoding</h2>
+    <p><a href="/gzip">gzip body</a>. Expect the text gzip-ok rendered, not binary.</p>
+
+    <h2>Server-sent events</h2>
+    <p><a href="/sse?interval=1000&amp;count=5">Five events, one a second</a>.</p>
+  </body>
+</html>

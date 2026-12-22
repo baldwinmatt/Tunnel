@@ -1,0 +1,28 @@
+import { describe, expect, it, vi } from "vitest";
+import { runCapacity } from "../capacity.ts";
+import type { Ctx } from "../lib/ctx.ts";
+
+function brokenCtx(): Ctx {
+  const failure = () => Promise.reject(new Error("connection refused"));
+  return {
+    serving: () => Promise.resolve({ cli: { lines: [] }, fixture: {} }),
+    stream: failure,
+    http: failure,
+    say: vi.fn(),
+  } as unknown as Ctx;
+}
+
+describe("runCapacity when every request fails", () => {
+  it("reports each scenario as failed with the error, and does not throw or leave a rejection behind", async () => {
+    const reports = await runCapacity(brokenCtx());
+    expect(reports).toHaveLength(4);
+    for (const report of reports) {
+      expect(report.verdict.pass).toBe(false);
+      expect(report.verdict.failures.join(" ")).toMatch(
+        /connection refused|short-request|seq gap|opened/,
+      );
+    }
+    // Let any stray rejection surface; vitest fails the run on an unhandled one.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+});

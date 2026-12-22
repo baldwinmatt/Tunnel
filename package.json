@@ -9,7 +9,7 @@
     "test": "vitest run --passWithNoTests",
     "test:e2e": "bash tests/e2e/run.sh",
     "format:check": "prettier --check .",
-    "typecheck": "for d in infra lambdas/* tests/e2e; do if [ -f \"$d/tsconfig.json\" ]; then tsc --noEmit -p \"$d\" || exit 1; fi; done"
+    "typecheck": "for d in infra lambdas/* tests/e2e deploy-check; do if [ -f \"$d/tsconfig.json\" ]; then tsc --noEmit -p \"$d\" || exit 1; fi; done"
   },
   "devDependencies": {
     "prettier": "^3.3.0",
