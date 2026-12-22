@@ -14,8 +14,8 @@ export async function handlePresenceEvent(event: unknown, deps: LifecycleDeps): 
     deps.log({ event: "presence_ignored" });
     return;
   }
-  await deps.presence.clearPresence(client.name, client.generation);
-  deps.log({ event: "presence_cleared", tunnel: client.name });
+  const cleared = await deps.presence.clearPresence(client.name, client.generation);
+  deps.log({ event: cleared ? "presence_cleared" : "presence_stale", tunnel: client.name });
 }
 
 function parseDisconnect(event: unknown) {

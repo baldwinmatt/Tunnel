@@ -17,13 +17,12 @@ class FakeTable {
   store: PresenceStore = {
     clearPresence: (name, generation) => {
       const item = this.items.get(`TUNNEL#${name}`);
-      if (item?.generation === generation) {
-        this.writes += 1;
-        for (const attribute of ["generation", "state", "leaseExpiresAt", "protocolVersion"]) {
-          delete item[attribute];
-        }
+      if (item?.generation !== generation) return Promise.resolve(false);
+      this.writes += 1;
+      for (const attribute of ["generation", "state", "leaseExpiresAt", "protocolVersion"]) {
+        delete item[attribute];
       }
-      return Promise.resolve();
+      return Promise.resolve(true);
     },
   };
 }
@@ -66,7 +65,7 @@ describe("client id parsing", () => {
 
 describe("presence event handling", () => {
   it("clears presence for the documented disconnected event", async () => {
-    const clearPresence = vi.fn().mockResolvedValue(undefined);
+    const clearPresence = vi.fn().mockResolvedValue(true);
     const { done, logs } = run(
       { ...disconnectedEvent, clientId: `demo-${GENERATION}` },
       {
@@ -76,6 +75,16 @@ describe("presence event handling", () => {
     await done;
     expect(clearPresence).toHaveBeenCalledExactlyOnceWith("demo", GENERATION);
     expect(logs).toEqual([{ event: "presence_cleared", tunnel: "demo" }]);
+  });
+
+  it("logs presence_stale, not presence_cleared, when the generation no longer matches", async () => {
+    const clearPresence = vi.fn().mockResolvedValue(false);
+    const { done, logs } = run(
+      { eventType: "disconnected", clientId: `demo-${GENERATION}` },
+      { clearPresence },
+    );
+    await done;
+    expect(logs).toEqual([{ event: "presence_stale", tunnel: "demo" }]);
   });
 
   it("ignores connected events and other event types", async () => {
@@ -157,7 +166,11 @@ describe("presence event handling", () => {
 describe("DynamoDB presence store", () => {
   it("issues one conditional UpdateItem that removes exactly the presence attributes", async () => {
     const send = vi.fn().mockResolvedValue({});
-    await createDynamoPresence({ send }, "table-x").clearPresence("demo", GENERATION);
+    const applied = await createDynamoPresence({ send }, "table-x").clearPresence(
+      "demo",
+      GENERATION,
+    );
+    expect(applied).toBe(true);
 
     const command = send.mock.calls[0]![0] as UpdateItemCommand;
     expect(send).toHaveBeenCalledOnce();
@@ -183,7 +196,7 @@ describe("DynamoDB presence store", () => {
       .mockRejectedValue(new ConditionalCheckFailedException({ message: "failed", $metadata: {} }));
     await expect(
       createDynamoPresence({ send }, "t").clearPresence("demo", GENERATION),
-    ).resolves.toBeUndefined();
+    ).resolves.toBe(false);
   });
 
   it("surfaces any other failure, which is safe to retry because the condition still applies", async () => {

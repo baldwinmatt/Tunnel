@@ -7,8 +7,8 @@ use thiserror::Error;
 const MIN_LEN: usize = 3;
 const MAX_LEN: usize = 32;
 
-/// Held here until the registry package ships `reserved-names.json`, the one
-/// constant the CLI and CDK are meant to share.
+/// Must equal `spec/reserved-names.json`; the `reserved_names_match_the_shared_list`
+/// test enforces it.
 const RESERVED: [&str; 9] = [
     "auth", "www", "api", "admin", "mail", "static", "tunnel", "login", "logout",
 ];

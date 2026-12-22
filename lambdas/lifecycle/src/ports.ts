@@ -1,9 +1,9 @@
 export interface PresenceStore {
   /**
    * Removes the presence attributes of `TUNNEL#<name>` only while its stored generation is `generation`.
-   * Resolves whether or not anything was cleared: a newer generation or a missing item is not an error.
+   * Resolves whether it cleared anything: a newer generation or a missing item is `false`, not an error.
    */
-  clearPresence(name: string, generation: string): Promise<void>;
+  clearPresence(name: string, generation: string): Promise<boolean>;
 }
 
 export type LogLine = Record<string, string | number | boolean | null>;

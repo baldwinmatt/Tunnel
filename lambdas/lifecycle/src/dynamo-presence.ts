@@ -30,8 +30,9 @@ export function createDynamoPresence(client: DynamoWriter, tableName: string): P
             ExpressionAttributeValues: { ":generation": { S: generation } },
           }),
         );
+        return true;
       } catch (error) {
-        if (error instanceof ConditionalCheckFailedException) return;
+        if (error instanceof ConditionalCheckFailedException) return false;
         throw error;
       }
     },
