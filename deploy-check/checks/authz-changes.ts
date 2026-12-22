@@ -2,10 +2,11 @@ import { drain } from "../lib/streams.ts";
 import type { Ctx } from "../lib/ctx.ts";
 import { matchReply } from "../lib/expect.ts";
 import { measureCancellation } from "../lib/cancellation.ts";
-import { allOf, sleep, type DeployCheck } from "./support.ts";
+import { allOf, secondServing, sleep, type DeployCheck } from "./support.ts";
 
 const CANCEL_LIMIT_MS = 45_000;
-const NEEDS = ["sessionCookie", "visitorSessionCookie", "visitorEmail"] as const;
+const INTERRUPT_AFTER_MS = 250;
+const NEEDS = ["ownerSession", "visitorSession", "visitorEmail"] as const;
 
 /** A Visitor stream opened before the change; `endedAt` is a `performance.now()` value once it ends. */
 async function watchVisitorStream(ctx: Ctx) {
@@ -109,13 +110,6 @@ export const authzChanges: DeployCheck[] = [
     needs: [...NEEDS],
     async run(ctx) {
       const serving = await ctx.serving();
-      if (
-        !(await ctx.confirm(
-          `This deletes the claim on ${ctx.env.tunnelName}, including its visitor list. Go ahead?`,
-        ))
-      ) {
-        return { status: "SKIP", reason: "not confirmed" };
-      }
       try {
         const problems = await authorizationChange(ctx, async () => {
           const released = await ctx.cli(["names", "release", ctx.env.tunnelName, "--force"]);
@@ -139,6 +133,97 @@ export const authzChanges: DeployCheck[] = [
         );
       } finally {
         await ctx.cli(["allow", "rm", ctx.env.visitorEmail!]);
+      }
+    },
+  },
+];
+
+/** Whether `email` appears in the output of a listing command. */
+async function lists(ctx: Ctx, args: readonly string[], email: string): Promise<boolean> {
+  const result = await ctx.cli(args);
+  if (result.code !== 0)
+    throw new Error(`tunnel ${args.join(" ")} failed: ${result.stderr.trim()}`);
+  return result.stdout.split("\n").some((line) => line.trim() === email);
+}
+
+/** Where the throwaway address is present now: the Allow-list and each Tunnel's visitors. */
+async function presence(ctx: Ctx, names: readonly string[], email: string): Promise<boolean[]> {
+  return [
+    await lists(ctx, ["allow", "ls"], email),
+    ...(await Promise.all(
+      names.map((name) => lists(ctx, ["visitors", "ls", "--name", name], email)),
+    )),
+  ];
+}
+
+async function addToEveryTunnel(ctx: Ctx, names: readonly string[], email: string) {
+  for (const name of names) {
+    const added = await ctx.cli(["visitors", "add", email, "--name", name]);
+    if (added.code !== 0) throw new Error(`visitors add on ${name} failed: ${added.stderr.trim()}`);
+  }
+}
+
+export const allowRmAcrossTunnels: DeployCheck[] = [
+  {
+    id: "authz-changes.allow-rm-several-tunnels",
+    area: "authz-changes",
+    title: "allow rm removes an address from the Allow-list and every Tunnel in one go",
+    needs: ["visitorEmail"],
+    async run(ctx) {
+      await ctx.serving();
+      await secondServing(ctx);
+      const names = [ctx.env.tunnelName, ctx.env.secondTunnelName];
+      const email = ctx.env.visitorEmail!;
+      try {
+        await addToEveryTunnel(ctx, names, email);
+        const before = await presence(ctx, names, email);
+        const removed = await ctx.cli(["allow", "rm", email]);
+        const after = await presence(ctx, names, email);
+        return allOf(
+          [
+            before.every(Boolean)
+              ? undefined
+              : "the address was not on the Allow-list and both Tunnels before",
+            removed.code === 0 ? undefined : `allow rm failed: ${removed.stderr.trim()}`,
+            after.some(Boolean) ? "the address is still on the Allow-list or a Tunnel" : undefined,
+          ],
+          `removed from the Allow-list and ${names.length} Tunnels in one command`,
+        );
+      } finally {
+        await ctx.cli(["allow", "rm", email]);
+      }
+    },
+  },
+  {
+    id: "authz-changes.allow-rm-interrupted",
+    area: "authz-changes",
+    title: "An interrupted allow rm leaves nothing half-removed, and running it again completes",
+    needs: ["visitorEmail"],
+    async run(ctx) {
+      await ctx.serving();
+      await secondServing(ctx);
+      const names = [ctx.env.tunnelName, ctx.env.secondTunnelName];
+      const email = ctx.env.visitorEmail!;
+      try {
+        await addToEveryTunnel(ctx, names, email);
+        const interrupted = ctx.spawnCli(["allow", "rm", email]);
+        await sleep(INTERRUPT_AFTER_MS);
+        await interrupted.stop();
+        const midway = await presence(ctx, names, email);
+        const rerun = await ctx.cli(["allow", "rm", email]);
+        const after = await presence(ctx, names, email);
+        return allOf(
+          [
+            midway.every(Boolean) || !midway.some(Boolean)
+              ? undefined
+              : `after the interrupt the address was on only some lists (${midway.map(Number).join("")})`,
+            rerun.code === 0 ? undefined : `the second allow rm exited ${rerun.code}`,
+            after.some(Boolean) ? "the address survived the second allow rm" : undefined,
+          ],
+          "all or nothing after the interrupt; the second run left the address nowhere",
+        );
+      } finally {
+        await ctx.cli(["allow", "rm", email]);
       }
     },
   },

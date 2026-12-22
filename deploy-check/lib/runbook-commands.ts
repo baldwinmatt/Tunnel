@@ -44,3 +44,25 @@ export function resumeCommands({
 export function renderShell(command: AwsCommand): string {
   return ["aws", ...command.map((part) => (part.startsWith("{") ? `'${part}'` : part))].join(" ");
 }
+
+/** Sets the function's reserved concurrency, or removes the reservation when there was none. */
+export function reservedConcurrencyCommand(
+  functionName: string,
+  concurrency: number | undefined,
+): AwsCommand {
+  return concurrency === undefined
+    ? ["lambda", "delete-function-concurrency", "--function-name", functionName]
+    : [
+        "lambda",
+        "put-function-concurrency",
+        "--function-name",
+        functionName,
+        "--reserved-concurrent-executions",
+        String(concurrency),
+      ];
+}
+
+/** `aws lambda get-function-concurrency` omits the field when nothing is reserved. */
+export function parseReservedConcurrency(result: unknown): number | undefined {
+  return (result as { ReservedConcurrentExecutions?: number }).ReservedConcurrentExecutions;
+}

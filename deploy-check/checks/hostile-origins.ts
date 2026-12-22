@@ -1,20 +1,24 @@
 import { matchReply } from "../lib/expect.ts";
 import { evaluateSetCookies } from "../lib/cookies.ts";
+import { CookieJar } from "../lib/cookie-jar.ts";
 import {
   allOf,
   echoedHeader,
-  manualCheck,
   parseEcho,
+  secondHost,
+  secondServing,
   setCookies,
   type DeployCheck,
 } from "./support.ts";
+
+const TOSSED_NAMES = ["plain", "second", "scoped", "__Host-tunnel-evil"];
 
 export const hostileOrigins: DeployCheck[] = [
   {
     id: "hostile-origins.set-cookie",
     area: "hostile-origins",
     title: "Origin Set-Cookie with Domain or a __Host-tunnel name is dropped",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const reply = await ctx.http("/cookies");
@@ -29,7 +33,7 @@ export const hostileOrigins: DeployCheck[] = [
     id: "hostile-origins.session-hidden",
     area: "hostile-origins",
     title: "The Origin never sees the Session or nonce cookie",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const reply = await ctx.http("/echo", {
@@ -51,7 +55,7 @@ export const hostileOrigins: DeployCheck[] = [
     id: "hostile-origins.forged-identity",
     area: "hostile-origins",
     title: "A forged X-Tunnel-User is overwritten",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const reply = await ctx.http("/echo", {
@@ -75,7 +79,7 @@ export const hostileOrigins: DeployCheck[] = [
     id: "hostile-origins.cross-origin",
     area: "hostile-origins",
     title: "Cross-site and same-site POSTs are rejected; same-origin passes",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const post = (headers: Record<string, string>) =>
@@ -106,14 +110,47 @@ export const hostileOrigins: DeployCheck[] = [
       );
     },
   },
-  manualCheck({
+  {
     id: "hostile-origins.sibling-tossing",
     area: "hostile-origins",
     title: "Cookie tossing against a sibling host has no effect",
-    steps: `Needs two names, so it is done by hand.
-1. Serve the fixture on name A (tunnel 18080 --name a-name) and a second fixture on name B.
-2. Sign in to both hosts in one browser. On A open /cookies. The scoped cookie carries Domain=<parent of A>: the bridge must have dropped it.
-3. In developer tools for B, confirm no cookie named scoped or __Host-tunnel-evil exists and B's Session still works (reload /echo on B: it answers 200).
-4. On B open /echo and confirm the cookie header shown does not contain any cookie that A set.`,
-  }),
+    needs: ["signingKeyStoreArn", "ownerEmail"],
+    async run(ctx) {
+      await ctx.serving();
+      await secondServing(ctx);
+      const sibling = secondHost(ctx);
+      const jar = new CookieJar();
+      const tossed = await ctx.http("/cookies");
+      for (const cookie of setCookies(tossed)) jar.store(ctx.env.tunnelHost, cookie);
+
+      const fromSibling = await ctx.http("/echo", {
+        host: sibling,
+        headers: { cookie: jar.headerFor(sibling) },
+      });
+      const fromOrigin = await ctx.http("/echo", {
+        headers: { cookie: jar.headerFor(ctx.env.tunnelHost) },
+      });
+      const seenBySibling = echoedHeader(parseEcho(fromSibling), "cookie") ?? "";
+      const seenByOrigin = echoedHeader(parseEcho(fromOrigin), "cookie") ?? "";
+      return allOf(
+        [
+          matchReply(tossed, { status: 200 })?.replace(/^/, "/cookies: "),
+          matchReply(fromSibling, { status: 200 })?.replace(/^/, "sibling's own Session: "),
+          jar.headerFor(sibling) === ""
+            ? undefined
+            : "a cookie set by the first host would be sent to its sibling",
+          TOSSED_NAMES.some((name) => seenBySibling.includes(`${name}=`))
+            ? "the sibling's Origin received a cookie the first host set"
+            : undefined,
+          seenByOrigin.includes("plain=1") && seenByOrigin.includes("second=2")
+            ? undefined
+            : "the first host's own ordinary cookies were lost",
+          seenByOrigin.includes("scoped=")
+            ? "the Domain cookie came back to its own host"
+            : undefined,
+        ],
+        "the sibling's Session works and sees nothing the first host set; ordinary cookies stay host-only",
+      );
+    },
+  },
 ];
