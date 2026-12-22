@@ -3,7 +3,7 @@
 //! and panics on anything else, and it rejects a request whose placeholders
 //! do not match the names and values it carries, as DynamoDB does.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use aws_sdk_dynamodb::types::AttributeValue;
@@ -13,6 +13,7 @@ use tunnel_cli::table::{Action, Item, Table, TableError, Write, MAX_TRANSACTION_
 struct State {
     items: BTreeMap<String, Item>,
     log: Vec<Write>,
+    batches: Vec<Vec<Write>>,
     /// Writes and transactions that succeed before every later one fails as
     /// if the registry were unreachable.
     writes_until_outage: Option<usize>,
@@ -63,8 +64,9 @@ impl FakeTable {
         self.state.lock().unwrap().log.clone()
     }
 
-    pub fn clear_log(&self) {
-        self.state.lock().unwrap().log.clear();
+    /// The writes of each request, in order: a single write is a batch of one.
+    pub fn batches(&self) -> Vec<Vec<Write>> {
+        self.state.lock().unwrap().batches.clone()
     }
 
     pub fn fail_after(&self, successful_writes: usize) {
@@ -126,6 +128,7 @@ impl FakeTable {
     fn transact_inner(&self, writes: Vec<Write>) -> Result<(), TableError> {
         let mut state = self.state.lock().unwrap();
         state.log.extend(writes.iter().cloned());
+        state.batches.push(writes.clone());
         outage_check(&mut state)?;
         for write in &writes {
             check_placeholders(write);
@@ -439,14 +442,4 @@ fn change_set(item: &mut Item, path: &str, members: &[String], add: bool) {
             AttributeValue::Ss(set.into_iter().collect()),
         );
     }
-}
-
-/// `HashMap` of string attributes for seeding in one line.
-pub fn attributes<const N: usize>(
-    pairs: [(&str, AttributeValue); N],
-) -> HashMap<String, AttributeValue> {
-    pairs
-        .into_iter()
-        .map(|(name, value)| (name.to_owned(), value))
-        .collect()
 }

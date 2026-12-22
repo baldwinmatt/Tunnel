@@ -1,6 +1,7 @@
 //! The tunnel CLI as a library: everything except argument parsing, so the
 //! protocol logic can be driven against an in-memory transport.
 
+pub mod access;
 pub mod backoff;
 pub mod claims;
 pub mod connection;

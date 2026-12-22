@@ -91,8 +91,18 @@ async fn names_list_with_state_and_lease_sorted_by_name_and_ignoring_other_items
     assert_eq!(
         summary,
         [
-            ("alpha", Presence::Connecting { lease_remaining_secs: 10 }),
-            ("bravo", Presence::Online { lease_remaining_secs: 62 }),
+            (
+                "alpha",
+                Presence::Connecting {
+                    lease_remaining_secs: 10
+                }
+            ),
+            (
+                "bravo",
+                Presence::Online {
+                    lease_remaining_secs: 62
+                }
+            ),
             ("charlie", Presence::Offline),
             ("stale", Presence::Offline),
         ]
@@ -167,7 +177,10 @@ async fn forced_release_deletes_conditioned_on_the_generation_just_read() {
     let [delete] = log.as_slice() else {
         panic!("{log:?}")
     };
-    assert_eq!(delete.condition.as_deref(), Some("generation = :generation"));
+    assert_eq!(
+        delete.condition.as_deref(),
+        Some("generation = :generation")
+    );
     assert_eq!(delete.values.get(":generation"), Some(&text("g1")));
 }
 

@@ -22,7 +22,10 @@ pub enum NameClaim {
 pub async fn claim_name(table: &impl Table, name: &str, now: u64) -> Result<NameClaim, TableError> {
     let write = Write {
         pk: tunnel_key(name),
-        action: Action::Put(HashMap::from([("claimedAt".to_owned(), text(&iso8601(now)))])),
+        action: Action::Put(HashMap::from([(
+            "claimedAt".to_owned(),
+            text(&iso8601(now)),
+        )])),
         condition: Some("attribute_not_exists(pk)".to_owned()),
         names: Vec::new(),
         values: HashMap::new(),
