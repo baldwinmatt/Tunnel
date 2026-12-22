@@ -3,7 +3,11 @@
 mod support;
 
 use support::fake_table::{number, text, FakeTable};
-use tunnel_cli::status::{collect, EdgeCheck, Probe, ProbeResponse, Registry as RegistryCheck};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tunnel_cli::status::{
+    collect, EdgeCheck, Probe, ProbeResponse, Registry as RegistryCheck, ReqwestProbe,
+};
 use tunnel_cli::table::{Item, Table, TableError, Write};
 
 const NOW: u64 = 1_800_000_000;
@@ -89,6 +93,7 @@ async fn other_answers_are_unexpected() {
     for (status, location) in [
         (200, None),
         (502, None),
+        (401, None),
         (403, None),
         (302, Some("https://elsewhere.example.test/")),
         (302, None),
@@ -146,4 +151,33 @@ async fn an_unreadable_table_is_reported_and_the_edge_is_still_checked() {
     assert!(matches!(report.registry, RegistryCheck::Unreachable(_)));
     assert_eq!(report.edge, EdgeCheck::NotActivePage);
     assert!(report.lines().join("\n").contains("registry: unreachable"));
+}
+
+#[tokio::test]
+async fn the_real_probe_sends_a_head_that_asks_for_html_and_reads_the_redirect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0; 4096];
+        let read = socket.read(&mut buffer).await.unwrap();
+        socket
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: https://auth.t.example.test/login\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&buffer[..read]).to_lowercase()
+    });
+
+    let response = ReqwestProbe::new().unwrap().head(&url).await.unwrap();
+
+    let request = server.await.unwrap();
+    assert!(request.starts_with("head / "), "{request}");
+    assert!(request.contains("accept: text/html"), "{request}");
+    assert_eq!(response.status, 302);
+    assert_eq!(
+        response.location.as_deref(),
+        Some("https://auth.t.example.test/login")
+    );
 }
