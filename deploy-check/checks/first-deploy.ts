@@ -20,15 +20,22 @@ const LOG_DELIVERY_BOUND_MS = 15 * 60_000;
 const REVOKE_HARD_TIMEOUT_MS = 120_000;
 const MIN_ACCOUNT_CONCURRENCY = 150;
 const BUDGET_THRESHOLDS = [50, 100];
+/** `KeysError::Conflict` and `KeyStoreError::Conflict` in `crates/tunnel-cli/src/signing_keys.rs`. */
+const ROTATE_CONFLICT = /the key store changed/;
+
 // The CloudFront Function receives `request.querystring` as an object, which
 // carries no parameter order, so the redirect cannot preserve it.
 function splitQuery(url: string): [string, string[]] {
-  const [base = "", query = ""] = url.split("?", 2) as [string, string?];
-  return [base, query.split("&").sort()];
+  const at = url.indexOf("?");
+  if (at === -1) return [url, []];
+  return [
+    url.slice(0, at),
+    url
+      .slice(at + 1)
+      .split("&")
+      .sort(),
+  ];
 }
-
-/** `KeysError::Conflict` and `KeyStoreError::Conflict` in `crates/tunnel-cli/src/signing_keys.rs`. */
-const ROTATE_CONFLICT = /the key store changed/;
 
 interface TriggerOutcome {
   accepted: boolean;

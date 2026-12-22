@@ -75,9 +75,8 @@ export const grantSession: DeployCheck[] = [
     needs: ["signingKeyStoreArn", "ownerEmail", "visitorEmail"],
     async run(ctx) {
       await ctx.serving();
-      const reachable = await untilReachable(ctx);
-      if (reachable !== 200)
-        return fail(`before presenting a Grant, /echo still answered ${reachable}, not 200`);
+      const unreachable = await untilReachable(ctx);
+      if (unreachable) return fail(`before presenting a Grant, /echo ${unreachable}`);
       const { tunnelHost, tunnelDomain, secondTunnelName } = ctx.env;
       const issued = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost));
       const sessionIssued = sessionCookies(issued);

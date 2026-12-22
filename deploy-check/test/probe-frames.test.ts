@@ -101,6 +101,10 @@ describe("responseIsComplete", () => {
     );
   });
 
+  it("is not complete when a message is not a frame", () => {
+    expect(responseIsComplete([new Uint8Array([1, 2, 3])])).toBe(false);
+  });
+
   it("is not complete without an END", () => {
     expect(responseIsComplete(wire([frame(FrameType.RES_HEAD, 0, head)]))).toBe(false);
   });
