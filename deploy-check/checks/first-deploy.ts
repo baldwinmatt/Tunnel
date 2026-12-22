@@ -20,6 +20,13 @@ const LOG_DELIVERY_BOUND_MS = 15 * 60_000;
 const REVOKE_HARD_TIMEOUT_MS = 120_000;
 const MIN_ACCOUNT_CONCURRENCY = 150;
 const BUDGET_THRESHOLDS = [50, 100];
+// The CloudFront Function receives `request.querystring` as an object, which
+// carries no parameter order, so the redirect cannot preserve it.
+function splitQuery(url: string): [string, string[]] {
+  const [base = "", query = ""] = url.split("?", 2) as [string, string?];
+  return [base, query.split("&").sort()];
+}
+
 /** `KeysError::Conflict` and `KeyStoreError::Conflict` in `crates/tunnel-cli/src/signing_keys.rs`. */
 const ROTATE_CONFLICT = /the key store changed/;
 
@@ -278,7 +285,7 @@ export const firstDeploy: DeployCheck[] = [
   {
     id: "first-deploy.redirect-query-encoding",
     area: "first-deploy",
-    title: "The login redirect carries the query string byte for byte",
+    title: "The login redirect carries every query parameter, each value encoded verbatim",
     async run(ctx) {
       const query = "a=%26&b=%23&c=%3D&d=%2B&e=%20&f=+&debug";
       const reply = await ctx.raw(`https://${ctx.env.tunnelHost}/?${query}`, {
@@ -287,11 +294,12 @@ export const firstDeploy: DeployCheck[] = [
       const problem = matchReply(reply, { status: 302, headers: { location: /return_to=/ } });
       if (problem) return fail(problem);
       const location = reply.headers.find(([name]) => name.toLowerCase() === "location")![1];
-      const returnTo = new URL(location).searchParams.get("return_to");
-      const expected = `https://${ctx.env.tunnelHost}/?${query}`;
-      return returnTo === expected
-        ? pass("return_to equals the original path and query")
-        : fail(`return_to is "${returnTo}", expected "${expected}"`);
+      const returnTo = new URL(location).searchParams.get("return_to") ?? "";
+      const [sentBase, sentPairs] = splitQuery(`https://${ctx.env.tunnelHost}/?${query}`);
+      const [gotBase, gotPairs] = splitQuery(returnTo);
+      return gotBase === sentBase && gotPairs.join("&") === sentPairs.join("&")
+        ? pass("return_to equals the original path, with every parameter verbatim")
+        : fail(`return_to is "${returnTo}", expected the same parameters as "?${query}"`);
     },
   },
   {
