@@ -38,10 +38,7 @@ export interface Ctx {
 const ONLINE_LINE = /state: online/;
 const ONLINE_TIMEOUT_MS = 90_000;
 
-export function createCtx(
-  env: DeployEnv,
-  options: { yes: boolean; secrets: readonly string[] },
-): Ctx {
+export function createCtx(env: DeployEnv, options: { yes: boolean }): Ctx {
   const awsEnv: NodeJS.ProcessEnv = {
     AWS_REGION: env.awsRegion,
     AWS_DEFAULT_REGION: env.awsRegion,
@@ -60,10 +57,11 @@ export function createCtx(
           : undefined;
     return value ? { cookie: `__Host-tunnel-session=${value}` } : {};
   };
-  const tunnelOptions = (extra: HttpOptions & { as?: Identity } = {}): HttpOptions => ({
-    ...extra,
-    headers: { ...cookieHeader(extra.as ?? "owner"), ...extra.headers },
-  });
+  const tunnelOptions = (extra: HttpOptions & { as?: Identity } = {}): HttpOptions => {
+    const session = cookieHeader(extra.as ?? "owner").cookie;
+    const cookie = [session, extra.headers?.["cookie"]].filter(Boolean).join("; ");
+    return { ...extra, headers: { ...extra.headers, ...(cookie ? { cookie } : {}) } };
+  };
   const tunnelUrl = (path: string) => `https://${env.tunnelHost}${path}`;
 
   async function startServing(
@@ -117,7 +115,9 @@ export function createCtx(
     },
     cli: (args) => exec(env.tunnelBin, args, { env: awsEnv }),
     async serving() {
-      primary ??= await startServing("A", env.fixturePort, []);
+      if (primary?.cli.hasExited()) await primary.fixture.stop();
+      if (!primary || primary.cli.hasExited())
+        primary = await startServing("A", env.fixturePort, []);
       return primary;
     },
     async stopServing() {

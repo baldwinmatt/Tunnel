@@ -39,3 +39,8 @@ export function resumeCommands({
     ],
   ];
 }
+
+/** The command as it is written in a runbook: one line, JSON arguments in single quotes. */
+export function renderShell(command: AwsCommand): string {
+  return ["aws", ...command.map((part) => (part.startsWith("{") ? `'${part}'` : part))].join(" ");
+}

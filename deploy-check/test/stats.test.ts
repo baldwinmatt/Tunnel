@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ON_FAILURE_LADDER,
   evaluateScenario,
+  renderCapacityReport,
   findStalls,
   percentile,
   type StreamTrace,
@@ -39,7 +40,7 @@ describe("evaluateScenario", () => {
     const verdict = evaluateScenario({
       traces: [healthy, healthy],
       seqGaps: 0,
-      ninthRejectedAfterMs: 300,
+      ninth: { rejectedAfterMs: 300 },
       shortRequestMs: undefined,
     });
     expect(verdict).toEqual({ pass: true, failures: [] });
@@ -50,7 +51,7 @@ describe("evaluateScenario", () => {
     const verdict = evaluateScenario({
       traces: [stalled],
       seqGaps: 0,
-      ninthRejectedAfterMs: 10,
+      ninth: { rejectedAfterMs: 10 },
       shortRequestMs: undefined,
     });
     expect(verdict.pass).toBe(false);
@@ -61,7 +62,7 @@ describe("evaluateScenario", () => {
     const verdict = evaluateScenario({
       traces: [healthy],
       seqGaps: 1,
-      ninthRejectedAfterMs: 10,
+      ninth: { rejectedAfterMs: 10 },
       shortRequestMs: undefined,
     });
     expect(verdict.failures.join()).toMatch(/seq gap/);
@@ -71,14 +72,14 @@ describe("evaluateScenario", () => {
     const slow = evaluateScenario({
       traces: [healthy],
       seqGaps: 0,
-      ninthRejectedAfterMs: 1500,
+      ninth: { rejectedAfterMs: 1500 },
       shortRequestMs: undefined,
     });
     expect(slow.failures.join()).toMatch(/9th request.*1500 ms/);
     const admitted = evaluateScenario({
       traces: [healthy],
       seqGaps: 0,
-      ninthRejectedAfterMs: undefined,
+      ninth: { rejectedAfterMs: undefined },
       shortRequestMs: undefined,
     });
     expect(admitted.failures.join()).toMatch(/9th request was not rejected/);
@@ -88,7 +89,6 @@ describe("evaluateScenario", () => {
     const verdict = evaluateScenario({
       traces: [healthy],
       seqGaps: 0,
-      ninthRejectedAfterMs: 10,
       shortRequestMs: [100, 200, 1200],
     });
     expect(verdict.failures.join()).toMatch(/p95 1200 ms/);
@@ -101,5 +101,29 @@ describe("ON_FAILURE_LADDER", () => {
     expect(ON_FAILURE_LADDER[0]).toMatch(/floor of 4/);
     expect(ON_FAILURE_LADDER[1]).toMatch(/second MQTT connection/);
     expect(ON_FAILURE_LADDER[2]).toMatch(/Relay/);
+  });
+});
+
+describe("evaluateScenario without the 9th request", () => {
+  it("does not require it when the scenario never fills the slots", () => {
+    expect(
+      evaluateScenario({ traces: [healthy], seqGaps: 0, shortRequestMs: undefined }).pass,
+    ).toBe(true);
+  });
+});
+
+describe("renderCapacityReport", () => {
+  const pass = { name: "(a)", verdict: { pass: true, failures: [] }, detail: "2 uploads ok" };
+  const failing = {
+    name: "(b)",
+    verdict: { pass: false, failures: ["stream 1: stall of 6000 ms"] },
+    detail: "6 downloads",
+  };
+
+  it("prints the ladder only when a scenario failed", () => {
+    expect(renderCapacityReport([pass], "t")).not.toContain("floor of 4");
+    const text = renderCapacityReport([pass, failing], "t");
+    expect(text).toContain("| (b) | FAIL | 6 downloads; stream 1: stall of 6000 ms |");
+    expect(text).toContain("floor of 4");
   });
 });

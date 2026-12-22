@@ -8,8 +8,8 @@ export interface StreamTrace {
 export interface ScenarioMeasurements {
   traces: StreamTrace[];
   seqGaps: number;
-  /** Time the 9th concurrent request took to be rejected; undefined if it was admitted. */
-  ninthRejectedAfterMs: number | undefined;
+  /** Present only in scenarios that fill all 8 slots; `rejectedAfterMs` is undefined if the 9th was admitted. */
+  ninth?: { rejectedAfterMs: number | undefined };
   /** Scenario (c) only. */
   shortRequestMs: number[] | undefined;
 }
@@ -57,12 +57,15 @@ export function evaluateScenario(measured: ScenarioMeasurements): Verdict {
   });
   if (measured.seqGaps > 0) failures.push(`${measured.seqGaps} seq gap(s) or silent drop(s)`);
 
-  if (measured.ninthRejectedAfterMs === undefined) {
-    failures.push("the 9th request was not rejected with busy");
-  } else if (measured.ninthRejectedAfterMs > MAX_REJECTION_MS) {
-    failures.push(
-      `the 9th request took ${measured.ninthRejectedAfterMs} ms to be rejected (limit ${MAX_REJECTION_MS} ms)`,
-    );
+  if (measured.ninth) {
+    const { rejectedAfterMs } = measured.ninth;
+    if (rejectedAfterMs === undefined) {
+      failures.push("the 9th request was not rejected with busy");
+    } else if (rejectedAfterMs > MAX_REJECTION_MS) {
+      failures.push(
+        `the 9th request took ${rejectedAfterMs} ms to be rejected (limit ${MAX_REJECTION_MS} ms)`,
+      );
+    }
   }
 
   if (measured.shortRequestMs !== undefined) {
@@ -72,4 +75,30 @@ export function evaluateScenario(measured: ScenarioMeasurements): Verdict {
     }
   }
   return { pass: failures.length === 0, failures };
+}
+
+export interface ScenarioReport {
+  name: string;
+  verdict: Verdict;
+  detail: string;
+}
+
+export function renderCapacityReport(
+  reports: readonly ScenarioReport[],
+  startedAt: string,
+): string {
+  const failed = reports.some((report) => !report.verdict.pass);
+  const rows = reports.map(
+    (report) =>
+      `| ${report.name} | ${report.verdict.pass ? "PASS" : "FAIL"} | ${[report.detail, ...report.verdict.failures].join("; ").replace(/\|/g, "\\|")} |`,
+  );
+  return [
+    `# Capacity gate ${startedAt}`,
+    "",
+    "| Scenario | Result | Detail |",
+    "|---|---|---|",
+    ...rows,
+    "",
+    ...(failed ? ["On failure, in order:", ...ON_FAILURE_LADDER, ""] : []),
+  ].join("\n");
 }
