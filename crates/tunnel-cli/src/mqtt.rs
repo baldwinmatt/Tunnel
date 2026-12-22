@@ -28,7 +28,7 @@ const KEEP_ALIVE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_QUEUE: usize = 64;
-const INCOMING_QUEUE: usize = 64;
+const INCOMING_QUEUE: usize = 256;
 /// Largest packet accepted or sent: a frame is at most 100 KB plus the topic.
 const MAX_PACKET_BYTES: usize = 128 * 1024;
 
@@ -292,6 +292,7 @@ impl Transport for MqttTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tunnel_proto::limits::{MAX_STREAMS, SEND_WINDOW};
 
     fn message(n: u8) -> Driven {
         Driven::Message {
@@ -308,7 +309,7 @@ mod tests {
         }
         assert!(
             !forward(&events_tx, message(0)),
-            "the 65th event must not wait"
+            "an event past the queue must not wait"
         );
         drop(events_tx);
 
@@ -320,6 +321,20 @@ mod tests {
             delivered, INCOMING_QUEUE,
             "queued events are still delivered, then the channel closes"
         );
+    }
+
+    #[tokio::test]
+    async fn a_burst_from_eight_uploads_while_publishing_is_slow_fits_the_queue() {
+        // Per upload: head, a full send window of DATA, END, and the PINGs and
+        // ACKs that pile up while the consumer waits on a slow publish.
+        let per_upload = 1 + SEND_WINDOW as usize + 1 + 2 + 2;
+        let burst = MAX_STREAMS * per_upload;
+        assert!(burst > 64, "the burst must exceed the old queue of 64");
+
+        let (events_tx, _events) = mpsc::channel(INCOMING_QUEUE);
+        for n in 0..burst {
+            assert!(forward(&events_tx, message(n as u8)), "dropped event {n}");
+        }
     }
 
     #[tokio::test]
