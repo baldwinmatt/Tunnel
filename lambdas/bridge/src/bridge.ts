@@ -153,7 +153,7 @@ async function serve(
     }).run();
     if (outcome) return outcome;
   }
-  return answer(RESPONSES.badGateway, "publish_failed");
+  return answer(RESPONSES.badGateway, "connect_failed");
 }
 
 function viewerGone(): StreamOutcome {

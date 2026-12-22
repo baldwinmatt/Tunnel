@@ -23,6 +23,8 @@ export const GAP_TIMEOUT_MS = 2_000;
 export const SILENCE_TIMEOUT_MS = 45_000;
 export const PING_INTERVAL_MS = 15_000;
 export const SLOW_VIEWER_TIMEOUT_MS = 30_000;
+export const SSE_KEEPALIVE_MS = 15_000;
+export const SUBSCRIBE_TIMEOUT_MS = 10_000;
 export const MAX_STREAM_DURATION_MS = 880_000;
 
 export const BUSY_RETRY_AFTER_SECONDS = 2;

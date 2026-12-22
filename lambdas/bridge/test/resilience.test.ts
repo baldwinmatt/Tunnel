@@ -97,7 +97,7 @@ describe("retry on a transport that failed before anything was published", () =>
     await world.advanceUntilDone(done);
     expect(world.connectCalls).toEqual([false, true]);
     expect(sink.head?.status).toBe(502);
-    expect(world.logs[0]!.closeReason).toBe("publish_failed");
+    expect(world.logs[0]!.closeReason).toBe("connect_failed");
     expect(world.cli.received).toHaveLength(0);
   });
 

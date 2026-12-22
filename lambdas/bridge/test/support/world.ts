@@ -78,13 +78,20 @@ class BrokerTransport implements BridgeTransport {
       return Promise.reject(new Error("subscribe failed"));
     }
     this.world.transportEvents.push(`subscribe ${topic}`);
-    this.world.broker.subscribe(this.connection, topic);
-    const entry = { topic, listener };
-    this.world.bridgeListeners.push(entry);
-    return Promise.resolve(() => {
-      this.world.bridgeListeners = this.world.bridgeListeners.filter((e) => e !== entry);
-      return Promise.resolve();
-    });
+    const activate = (): (() => Promise<void>) => {
+      this.world.broker.subscribe(this.connection, topic);
+      const entry = { topic, listener };
+      this.world.bridgeListeners.push(entry);
+      return () => {
+        this.world.bridgeListeners = this.world.bridgeListeners.filter((e) => e !== entry);
+        return Promise.resolve();
+      };
+    };
+    if (this.world.subscribeHangs > 0) {
+      this.world.subscribeHangs -= 1;
+      return new Promise((resolve) => this.world.hungSubscribes.push(() => resolve(activate())));
+    }
+    return Promise.resolve(activate());
   }
 
   close(): Promise<void> {
@@ -237,6 +244,9 @@ export class World {
   readonly connectCalls: boolean[] = [];
   connectDelayMs = 0;
   subscribeFailures = 0;
+  /** Subscribes that never answer until `releaseHungSubscribes`. */
+  subscribeHangs = 0;
+  readonly hungSubscribes: (() => void)[] = [];
   publishFailures = 0;
   readonly publishAttempts: Uint8Array[] = [];
   transportConnected = true;
@@ -373,6 +383,10 @@ export class World {
     ];
     const present = candidates.filter((value): value is number => value !== undefined);
     return present.length === 0 ? undefined : Math.min(...present);
+  }
+
+  releaseHungSubscribes(): void {
+    this.hungSubscribes.splice(0).forEach((release) => release());
   }
 
   lostConnection(): void {

@@ -30,6 +30,10 @@ export class ManualScheduler implements Scheduler {
     };
   }
 
+  pendingTimers(): number {
+    return this.timers.length;
+  }
+
   nextTimerAt(): number | undefined {
     return this.timers.length === 0 ? undefined : Math.min(...this.timers.map((t) => t.at));
   }
