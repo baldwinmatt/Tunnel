@@ -2,6 +2,7 @@
 //! protocol logic can be driven against an in-memory transport.
 
 pub mod backoff;
+pub mod claims;
 pub mod connection;
 pub mod credentials;
 pub mod credentials_store;
