@@ -157,11 +157,29 @@ describe("identity pool", () => {
         RoleARN: { "Fn::GetAtt": [expect.stringMatching(/^IdentityOwnerRole/), "Arn"] },
       },
     ]);
-    expect(attachment?.Properties.Roles).toBeUndefined();
+  });
+
+  it("sets the `roles` Cognito requires to a role that permits nothing, never the Owner role", () => {
+    const [attachment] = Object.values(
+      tunnel.findResources("AWS::Cognito::IdentityPoolRoleAttachment"),
+    );
+    const roles = attachment?.Properties.Roles;
+    expect(Object.keys(roles)).toEqual(["authenticated"]);
+    const fallbackId = roles.authenticated["Fn::GetAtt"][0] as string;
+    expect(fallbackId).toMatch(/^IdentityUnmappedRole/);
+    expect(JSON.stringify(roles)).not.toContain("IdentityOwnerRole");
+    const policiesOfFallback = Object.values(tunnel.findResources("AWS::IAM::Policy")).filter(
+      (policy) => JSON.stringify(policy.Properties.Roles).includes(fallbackId),
+    );
+    expect(policiesOfFallback).toEqual([]);
+    const fallback = tunnel.findResources("AWS::IAM::Role")[fallbackId];
+    expect(fallback?.Properties.ManagedPolicyArns).toBeUndefined();
+    expect(fallback?.Properties.Policies).toBeUndefined();
   });
 
   it("lets only this identity pool's authenticated identities assume the Owner role", () => {
     tunnel.hasResourceProperties("AWS::IAM::Role", {
+      Description: Match.stringLikeRegexp("^The Owner's CLI"),
       AssumeRolePolicyDocument: {
         Statement: [
           {

@@ -28,6 +28,12 @@ export interface SigningKeyStoreProps {
  */
 export class SigningKeyStore extends Construct {
   readonly store: cloudfront.KeyValueStore;
+  /**
+   * Complete only once both slots are written, which the store accepts only when it is fully
+   * provisioned. A CloudFront Function must depend on this, not on the store's ARN: CloudFormation
+   * exposes the ARN while the store is still being created, and the association is then refused.
+   */
+  readonly seed: CustomResource;
 
   constructor(scope: Construct, id: string, props: SigningKeyStoreProps) {
     super(scope, id);
@@ -56,7 +62,7 @@ export class SigningKeyStore extends Construct {
       onEventHandler: seeder,
       logGroup: createLogGroup(this, "SeedProviderLogs"),
     });
-    new CustomResource(this, "Seed", {
+    this.seed = new CustomResource(this, "Seed", {
       serviceToken: provider.serviceToken,
       properties: { KvsArn: this.store.keyValueStoreArn },
     });

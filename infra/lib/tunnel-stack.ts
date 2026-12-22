@@ -128,6 +128,7 @@ export class TunnelStack extends Stack {
       keyValueStore: signingKeys.store,
       comment: "Verifies the Session, overwrites identity headers, redirects to login",
     });
+    viewerRequest.node.addDependency(signingKeys.seed);
     const authViewerRequest = new cloudfront.Function(this, "AuthViewerRequest", {
       code: cloudfront.FunctionCode.fromInline(authViewerRequestSource()),
       runtime: cloudfront.FunctionRuntime.JS_2_0,
