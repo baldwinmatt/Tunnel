@@ -83,14 +83,16 @@ function decodeKey(encoded) {
 }
 
 async function currentKey() {
-  return decodeKey(await cf.kvs().get("current"));
+  const encoded = await cf.kvs().get("current");
+  return decodeKey(encoded);
 }
 
 // Both slots are seeded at creation, so an unusable `previous` is an anomaly:
 // it is treated as absent and only costs Sessions signed before the last rotation.
 async function previousKey() {
   try {
-    return decodeKey(await cf.kvs().get("previous"));
+    const encoded = await cf.kvs().get("previous");
+    return decodeKey(encoded);
   } catch (err) {
     return null;
   }
@@ -144,7 +146,8 @@ async function verifiedEmail(cookies, host) {
   if (!wellFormed) return null;
 
   const signed = SESSION_MAC_DOMAIN + "\n" + parts[1];
-  let authentic = constantTimeEquals(macOf(await currentKey(), signed), parts[2]);
+  const key = await currentKey();
+  let authentic = constantTimeEquals(macOf(key, signed), parts[2]);
   if (!authentic) {
     const previous = await previousKey();
     authentic = previous !== null && constantTimeEquals(macOf(previous, signed), parts[2]);
@@ -196,7 +199,8 @@ function queryOf(querystring) {
 // the key and never repeated.
 async function loginRedirect(event, host) {
   const requestId = event.context.requestId;
-  const nonce = macOf(await currentKey(), NONCE_MAC_DOMAIN + "\n" + requestId);
+  const key = await currentKey();
+  const nonce = macOf(key, NONCE_MAC_DOMAIN + "\n" + requestId);
   const nonceHash = toBase64Url(crypto.createHash("sha256").update(nonce).digest("base64"));
   const request = event.request;
   const returnTo = "https://" + host + request.uri + queryOf(request.querystring);
