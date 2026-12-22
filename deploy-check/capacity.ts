@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Ctx } from "./lib/ctx.ts";
 import { patternBytes } from "./fixture/origin.ts";
 import { drain, patternDigest } from "./lib/streams.ts";
@@ -6,6 +8,7 @@ import {
   evaluateScenario,
   type ScenarioMeasurements,
   type ScenarioReport,
+  renderCapacityReport,
   type StreamTrace,
 } from "./lib/stats.ts";
 import type { LiveResponse } from "./lib/http.ts";
@@ -211,4 +214,17 @@ export async function runCapacity(ctx: Ctx): Promise<ScenarioReport[]> {
     reports.push(report);
   }
   return reports;
+}
+
+/** Writes the report under `results/` and returns its path and text. */
+export function writeCapacityReport(
+  reports: readonly ScenarioReport[],
+  startedAt: string,
+): { file: string; text: string } {
+  const directory = join(import.meta.dirname, "results");
+  mkdirSync(directory, { recursive: true });
+  const file = join(directory, `capacity-${startedAt.replace(/[:.]/g, "-")}.md`);
+  const text = renderCapacityReport(reports, startedAt);
+  writeFileSync(file, text);
+  return { file, text };
 }

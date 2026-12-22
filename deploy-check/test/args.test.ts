@@ -3,7 +3,7 @@ import { AREAS, parseRunArgs } from "../lib/args.ts";
 
 describe("parseRunArgs", () => {
   it("runs every area by default", () => {
-    expect(parseRunArgs([])).toEqual({ only: [...AREAS], yes: false, slow: false, list: false });
+    expect(parseRunArgs([])).toEqual({ only: [...AREAS], fast: false, list: false });
   });
 
   it("narrows to the named areas", () => {
@@ -24,10 +24,11 @@ describe("parseRunArgs", () => {
   });
 
   it("reads the flags", () => {
-    expect(parseRunArgs(["--yes", "--slow", "--list"])).toMatchObject({
-      yes: true,
-      slow: true,
-      list: true,
-    });
+    expect(parseRunArgs(["--fast", "--list"])).toMatchObject({ fast: true, list: true });
+  });
+
+  it("no longer accepts the prompts and gates of the attended run", () => {
+    expect(() => parseRunArgs(["--yes"])).toThrow(/--yes/);
+    expect(() => parseRunArgs(["--slow"])).toThrow(/--slow/);
   });
 });

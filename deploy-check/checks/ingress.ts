@@ -39,7 +39,7 @@ export const ingress: DeployCheck[] = [
     id: "ingress.body-4mb",
     area: "ingress",
     title: "4 MB POST and PUT succeed; 4 MB plus one byte gets 413",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const post = await sendBody(ctx, "POST", FOUR_MIB);
@@ -85,7 +85,7 @@ export const ingress: DeployCheck[] = [
     id: "ingress.bridge-deadline",
     area: "ingress",
     title: "An Origin silent for 55 s gets the bridge's own 504 at about 50 s",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const reply = await ctx.http("/sleep/55000", { timeoutMs: 90_000 });

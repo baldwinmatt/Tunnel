@@ -30,7 +30,7 @@ async function takeover(ctx: Ctx): Promise<TakeoverFacts> {
   await sleep(EVENT_SETTLE_MS);
 
   let answeredBy: string[] | undefined;
-  if (ctx.env.sessionCookie) {
+  if (ctx.env.ownerSession) {
     answeredBy = [];
     for (let attempt = 0; attempt < 3; attempt++)
       answeredBy.push(parseEcho(await ctx.http("/echo")).fixture);
@@ -69,7 +69,7 @@ export const takeoverChecks: DeployCheck[] = [
     id: "takeover.no-new-requests",
     area: "takeover",
     title: "The displaced CLI receives no new requests",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       const facts = await once(ctx, "takeover", () => takeover(ctx));
       return allOf(
@@ -110,10 +110,6 @@ export const takeoverChecks: DeployCheck[] = [
     title: "Force-release, reclaim, then the old CLI's delayed disconnect changes nothing",
     needs: ["registryTable"],
     async run(ctx) {
-      const confirmed = await ctx.confirm(
-        `This force-releases ${ctx.env.tunnelName}, deleting its claim and visitor list. Go ahead?`,
-      );
-      if (!confirmed) return { status: "SKIP", reason: "not confirmed" };
       try {
         return await forceReleaseAndReclaim(ctx);
       } finally {
@@ -139,7 +135,7 @@ async function forceReleaseAndReclaim(ctx: Ctx): Promise<Outcome> {
   const first = await readPresence(ctx);
   await sleep(EVENT_SETTLE_MS);
   const later = await readPresence(ctx);
-  const answeredBy = ctx.env.sessionCookie ? parseEcho(await ctx.http("/echo")).fixture : "C";
+  const answeredBy = ctx.env.ownerSession ? parseEcho(await ctx.http("/echo")).fixture : "C";
   return allOf(
     [
       first?.generation ? undefined : "the reclaim wrote no presence",

@@ -3,7 +3,7 @@ import { runChecks, selectChecks, type Check } from "../lib/runner.ts";
 
 type Ctx = { name: string };
 const ctx: Ctx = { name: "ctx" };
-const env = { sessionCookie: undefined as string | undefined, tunnelBin: "tunnel" };
+const env = { ownerSession: undefined as string | undefined, tunnelBin: "tunnel" };
 
 function check(overrides: Partial<Check<Ctx, typeof env>> = {}): Check<Ctx, typeof env> {
   return {
@@ -15,7 +15,7 @@ function check(overrides: Partial<Check<Ctx, typeof env>> = {}): Check<Ctx, type
   };
 }
 
-const options = { env, ctx, slow: false, secrets: [] as string[] };
+const options = { env, ctx, fast: false, secrets: [] as string[] };
 
 describe("selectChecks", () => {
   it("keeps only the requested areas, in the original order", () => {
@@ -48,20 +48,42 @@ describe("runChecks", () => {
 
   it("skips a check whose required settings are missing, naming them", async () => {
     const needy = check({
-      needs: ["sessionCookie"],
+      needs: ["ownerSession"],
       run: () => Promise.reject(new Error("must not run")),
     });
     const [result] = await runChecks([needy], options);
     expect(result).toMatchObject({ status: "SKIP" });
-    expect(result!.reason).toMatch(/sessionCookie/);
+    expect(result!.reason).toMatch(/ownerSession/);
   });
 
-  it("skips a slow check unless asked", async () => {
+  it("runs a slow check by default and skips it under --fast, saying why", async () => {
     const slow = check({ slowMinutes: 15 });
-    expect((await runChecks([slow], options))[0]).toMatchObject({ status: "SKIP" });
-    expect((await runChecks([slow], { ...options, slow: true }))[0]).toMatchObject({
-      status: "PASS",
+    expect((await runChecks([slow], options))[0]).toMatchObject({ status: "PASS" });
+    const [skipped] = await runChecks([slow], { ...options, fast: true });
+    expect(skipped).toMatchObject({ status: "SKIP" });
+    expect(skipped!.reason).toMatch(/--fast/);
+    expect(skipped!.byFast).toBe(true);
+  });
+
+  it("marks a skip for a missing setting as not caused by --fast, even for a slow check", async () => {
+    const [skipped] = await runChecks(
+      [check({ slowMinutes: 15, needs: ["ownerSession"] })],
+      options,
+    );
+    expect(skipped).toMatchObject({ status: "SKIP" });
+    expect(skipped!.byFast).toBeUndefined();
+  });
+
+  it("redacts a secret added to the list after the run began", async () => {
+    const secrets: string[] = [];
+    const leaky = check({
+      run: async () => {
+        secrets.push("minted-late-value");
+        return { status: "FAIL", reason: "refused minted-late-value" };
+      },
     });
+    const [result] = await runChecks([leaky], { ...options, secrets });
+    expect(result!.reason).toBe("refused [redacted]");
   });
 
   it("reports each result as it completes", async () => {

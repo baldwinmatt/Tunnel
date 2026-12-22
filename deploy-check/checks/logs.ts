@@ -74,6 +74,21 @@ async function awaitVerdict(read: () => Promise<LogVerdict>, timeoutMs: number):
   return verdict.status === "PASS" ? pass(verdict.reason) : fail(verdict.reason);
 }
 
+/** The object's text, gunzipped when it is compressed. */
+export async function readLogObject(ctx: Ctx, bucket: string, key: string): Promise<string> {
+  const scratch = mkdtempSync(join(tmpdir(), "deploy-check-"));
+  try {
+    const file = join(scratch, "object");
+    const download = await ctx.aws(["s3", "cp", `s3://${bucket}/${key}`, file]);
+    if (download.code !== 0)
+      throw new Error(`could not read a CloudFront log object: ${download.stderr.trim()}`);
+    const bytes = readFileSync(file);
+    return (bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes).toString();
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 async function cloudfrontLogText(ctx: Ctx, since: number): Promise<string> {
   const { cloudfrontLogBucket: bucket, cloudfrontLogPrefix: prefix } = ctx.env;
   const listing = (await ctx.awsJson([
@@ -90,19 +105,7 @@ async function cloudfrontLogText(ctx: Ctx, since: number): Promise<string> {
     (object) => Date.parse(object.LastModified) >= since - 60_000,
   );
   const texts: string[] = [];
-  const scratch = mkdtempSync(join(tmpdir(), "deploy-check-"));
-  try {
-    for (const [index, object] of recent.entries()) {
-      const file = join(scratch, String(index));
-      const download = await ctx.aws(["s3", "cp", `s3://${bucket}/${object.Key}`, file]);
-      if (download.code !== 0)
-        throw new Error(`could not read a CloudFront log object: ${download.stderr.trim()}`);
-      const bytes = readFileSync(file);
-      texts.push((bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes).toString());
-    }
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
+  for (const object of recent) texts.push(await readLogObject(ctx, bucket!, object.Key));
   return texts.join("\n");
 }
 
@@ -111,7 +114,7 @@ export const logs: DeployCheck[] = [
     id: "logs.bridge",
     area: "logs",
     title: "The bridge log line has the request id and no query string",
-    needs: ["sessionCookie", "bridgeLogGroup"],
+    needs: ["ownerSession", "bridgeLogGroup"],
     async run(ctx) {
       const probe = await once(ctx, "logs-probe", () => sendProbeRequests(ctx));
       if (!probe.requestId)
@@ -148,7 +151,7 @@ export const logs: DeployCheck[] = [
     id: "logs.cloudfront",
     area: "logs",
     title: "The CloudFront log has the URI stem and no query string",
-    needs: ["sessionCookie", "cloudfrontLogBucket"],
+    needs: ["ownerSession", "cloudfrontLogBucket"],
     async run(ctx) {
       const probe = await once(ctx, "logs-probe", () => sendProbeRequests(ctx));
       await sleep(30_000);

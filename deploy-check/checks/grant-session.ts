@@ -1,5 +1,7 @@
+import type { Ctx } from "../lib/ctx.ts";
 import { headerValues, matchReply } from "../lib/expect.ts";
-import { allOf, manualCheck, type DeployCheck } from "./support.ts";
+import { NONCE_COOKIE_NAME, SESSION_COOKIE_NAME, type MintedGrant } from "../lib/session-mint.ts";
+import { allOf, type DeployCheck } from "./support.ts";
 
 /** 43 base64url characters, the shape of a nonce hash the login route accepts. */
 const NONCE_HASH = "A".repeat(43);
@@ -65,15 +67,80 @@ export const grantSession: DeployCheck[] = [
           };
     },
   },
-  manualCheck({
+  {
     id: "grant-session.replay-wrong-host-no-nonce",
     area: "grant-session",
     title: "A replayed Grant, a wrong-host Grant and a missing nonce are rejected",
-    steps: `Needs a real Grant, which exists only during a browser login.
-1. In a private window with developer tools open (Network, Preserve log), open the Tunnel URL and complete login.
-2. Find the request to /_tunnel/grant?g=...&to=... on the Tunnel host. Copy it as cURL. Do not paste it anywhere else: the g value is a credential for 60 seconds.
-3. Replay it at once with the same nonce cookie: expect 403 (the jti was consumed).
-4. Replay it with the nonce cookie removed: expect 403 and no Session cookie.
-5. Replay the g value against another Tunnel host (https://<other name>.<TUNNEL_DOMAIN>/_tunnel/grant?g=...&to=/): expect 403.`,
-  }),
+    needs: ["signingKeyStoreArn", "ownerEmail", "visitorEmail"],
+    async run(ctx) {
+      await ctx.serving();
+      const { tunnelHost, tunnelDomain, secondTunnelName } = ctx.env;
+      const issued = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost));
+      const sessionIssued = sessionCookies(issued);
+      const session = sessionValue(sessionIssued[0]);
+      if (session) ctx.secrets.push(session);
+      const replayed = await presentGrant(ctx, tunnelHost, issued.grant);
+      const noNonce = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost), {
+        withNonce: false,
+      });
+      const otherHost = `${secondTunnelName}.${tunnelDomain}`;
+      const wrongHost = await presentGrant(ctx, otherHost, await ctx.grant(tunnelHost));
+      const refused = (label: string, attempt: GrantAttempt) => [
+        matchReply(attempt.reply, { status: 403, headersAbsent: ["location"] })?.replace(
+          /^/,
+          `${label}: `,
+        ),
+        sessionCookies(attempt).length === 0 ? undefined : `${label}: a Session cookie was set`,
+      ];
+      const works = session
+        ? await ctx.raw(`https://${tunnelHost}/echo`, {
+            headers: { cookie: `${SESSION_COOKIE_NAME}=${session}` },
+          })
+        : undefined;
+      return allOf(
+        [
+          matchReply(issued.reply, { status: 302, headers: { location: "/" } })?.replace(
+            /^/,
+            "first use: ",
+          ),
+          session ? undefined : "first use: no Session cookie was set",
+          works
+            ? matchReply(works, { status: 200 })?.replace(/^/, "Session from the Grant: ")
+            : undefined,
+          ...refused("replay", replayed),
+          ...refused("no nonce cookie", noNonce),
+          ...refused("another host", wrongHost),
+        ],
+        "first use redirected with a Session that works; a replay, a missing nonce and another host got 403 and no Session",
+      );
+    },
+  },
 ];
+
+interface GrantAttempt {
+  grant: MintedGrant;
+  reply: Awaited<ReturnType<Ctx["raw"]>>;
+}
+
+/** Sends a Grant to `/_tunnel/grant` the way the login host's redirect would. */
+async function presentGrant(
+  ctx: Ctx,
+  host: string,
+  grant: MintedGrant,
+  options: { withNonce?: boolean } = {},
+): Promise<GrantAttempt> {
+  const cookie =
+    options.withNonce === false ? undefined : { cookie: `${NONCE_COOKIE_NAME}=${grant.nonce}` };
+  const reply = await ctx.raw(`https://${host}/_tunnel/grant?g=${grant.token}&to=%2F`, {
+    headers: cookie,
+  });
+  return { grant, reply };
+}
+
+const sessionCookies = (attempt: GrantAttempt) =>
+  headerValues(attempt.reply, "set-cookie").filter((cookie) =>
+    cookie.startsWith(SESSION_COOKIE_NAME),
+  );
+
+const sessionValue = (setCookie: string | undefined) =>
+  setCookie?.slice(SESSION_COOKIE_NAME.length + 1).split(";")[0];

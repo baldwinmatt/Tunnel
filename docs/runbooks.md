@@ -35,7 +35,7 @@ Deploys are local and use your own AWS profile. Order matters: the Google secret
 8. **DNS and certificate.** The stack looks up the parent zone, creates the zone for `t.<parent-domain>` and writes the NS delegation record into the parent zone, so a parent zone in the same account needs nothing by hand. ACM validation completes only after that delegation resolves; a deploy that waits on the certificate for more than a few minutes is waiting for delegation. Check it with `dig NS t.<parent-domain>`. If the parent zone is not in this account, copy the four name servers of the new zone (`aws route53 get-hosted-zone --id <zone id>`) into an NS record for `t` at the parent by hand.
 9. **Google redirect URI.** Add `https://<CognitoLoginDomain output>/oauth2/idpresponse` to the OAuth client.
 10. **Configure the CLI.** Build it (`cargo build --release -p tunnel-cli`), then `tunnel init --outputs <path outside the repo>/outputs.json`. It writes `~/.config/tunnel/config.toml` (mode `0600`, no secrets).
-11. **Verify.** Fill `deploy-check/env.local` (`node --no-warnings --experimental-transform-types deploy-check/main.ts outputs <outputs.json>` prints most values), run [login](#login), then `deploy-check/run.sh` and work through [release-checklist.md](release-checklist.md).
+11. **Verify.** Fill `deploy-check/env.local` (`node --no-warnings --experimental-transform-types deploy-check/main.ts outputs <outputs.json>` prints most values), run [login](#login), then `deploy-check/run.sh`: it runs every scripted check unattended and, only if they all pass, asks the few manual ones. See [release-checklist.md](release-checklist.md).
 
 Confirm the SNS subscription email now: until you do, no alarm or budget alert reaches you (see [Alarms](#alarms-and-the-sns-confirmation)).
 
@@ -80,7 +80,7 @@ Setting concurrency back is what lets requests through; deleting the item is wha
 
 The bridge Function URL has auth NONE, so the only gate is the `x-tunnel-ingress` header CloudFront adds. The bridge accepts a `current` and a `previous` secret from Secrets Manager. Rotation swaps the pair first, then the CloudFront header, then drops the old one.
 
-`deploy-check/run.sh --only ingress --slow` automates the steps below and verifies them (about 15 minutes, asks first); use this section as the reference, and to finish by hand when that check is interrupted. Never write an empty `previous`: an empty value would match an empty header. Remove the key instead.
+`deploy-check/run.sh --only ingress` automates the steps below and verifies them (about 15 minutes; a default run does it without asking, `--fast` leaves it out); use this section as the reference, and to finish by hand when that check is interrupted. Never write an empty `previous`: an empty value would match an empty header. Remove the key instead.
 
 1. Find the secret from the bridge's environment and write the pair without printing either value (needs `jq` and `openssl`):
 
@@ -108,7 +108,7 @@ Unverified until the first deploy: whether CloudFormation accepts the Secrets Ma
 - `tunnel revoke --rotate` is the routine rotation: `previous := current`, `current := new`. Nobody is logged out.
 - `tunnel revoke --all` replaces both signing keys and logs everyone out, Visitors and Owner alike.
 
-Both write the CloudFront KeyValueStore in one `UpdateKeys` call. Propagation is not instant: the edge learns the new keys eventually (measure the delay on your first deploy, see the checklist) and the Auth Lambda caches keys for up to 60 s. Allow a few minutes before treating a revoked cookie as dead, and confirm by replaying an old Session cookie: it should be sent to login. A Session minted just before the change by the old key is refused once the edge catches up.
+Both write the CloudFront KeyValueStore in one `UpdateKeys` call. Propagation is not instant: the edge learns the new keys eventually (measure the delay on your first deploy, see the checklist) and the Auth Lambda caches keys for up to 60 s. Allow a few minutes before treating a revoked cookie as dead, and confirm by replaying an old Session cookie: it should be sent to login. A Session minted just before the change by the old key is refused once the edge catches up. `deploy-check/run.sh` measures this: `first-deploy.revoke-all-propagation` records the seconds between `tunnel revoke --all` returning and the edge refusing an old Session.
 
 ## Concurrency check
 

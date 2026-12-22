@@ -19,15 +19,18 @@ const complete = {
   TUNNEL_NAME: "deploycheck",
 };
 
+const defaults = { runId: "run1" };
+const keyStore = "arn:aws:cloudfront::123456789012:key-value-store/example";
+
 describe("loadDeployEnv", () => {
   it("names every missing required key at once", () => {
-    expect(() => loadDeployEnv({ TUNNEL_DOMAIN: "t.example.test" })).toThrow(
+    expect(() => loadDeployEnv({ TUNNEL_DOMAIN: "t.example.test" }, defaults)).toThrow(
       /LOGIN_HOST.*AWS_REGION.*TUNNEL_NAME/s,
     );
   });
 
   it("applies defaults and exposes optional keys as undefined when blank", () => {
-    const env = loadDeployEnv({ ...complete, SESSION_COOKIE: "" });
+    const env = loadDeployEnv({ ...complete, SESSION_COOKIE: "" }, defaults);
     expect(env.tunnelBin).toBe("target/release/tunnel");
     expect(env.fixturePort).toBe(18080);
     expect(env.sessionCookie).toBeUndefined();
@@ -35,12 +38,65 @@ describe("loadDeployEnv", () => {
     expect(env.bridgeReservedConcurrency).toBe(50);
   });
 
+  it("mints both Sessions, with a throwaway Visitor address, when the key store and Owner are known", () => {
+    const env = loadDeployEnv(
+      { ...complete, SIGNING_KEY_STORE_ARN: keyStore },
+      { ...defaults, ownerEmail: "owner@example.test" },
+    );
+    expect(env).toMatchObject({
+      ownerSession: "minted",
+      visitorSession: "minted",
+      visitorEmail: "visitor-run1@example.test",
+      ownerEmail: "owner@example.test",
+    });
+  });
+
+  it("prefers pasted cookies and a named Visitor over minting", () => {
+    const env = loadDeployEnv(
+      {
+        ...complete,
+        SIGNING_KEY_STORE_ARN: keyStore,
+        OWNER_EMAIL: "owner@example.test",
+        SESSION_COOKIE: "pasted",
+        VISITOR_EMAIL: "named@example.test",
+      },
+      defaults,
+    );
+    expect(env).toMatchObject({
+      ownerSession: "pasted",
+      visitorSession: "minted",
+      visitorEmail: "named@example.test",
+    });
+  });
+
+  it("has no Session at all without a key store or a pasted cookie", () => {
+    const env = loadDeployEnv(complete, { ...defaults, ownerEmail: "owner@example.test" });
+    expect(env).toMatchObject({ ownerSession: undefined, visitorEmail: undefined });
+  });
+
+  it("accepts only an @example.test VISITOR_EMAIL, since the checks remove it afterwards", () => {
+    expect(() =>
+      loadDeployEnv({ ...complete, VISITOR_EMAIL: "someone@mail.invalid" }, defaults),
+    ).toThrow(/VISITOR_EMAIL must be an @example\.test/);
+  });
+
+  it("derives a valid second name and rejects an invalid one", () => {
+    expect(loadDeployEnv(complete, defaults).secondTunnelName).toBe("deploycheck-b");
+    expect(() => loadDeployEnv({ ...complete, SECOND_TUNNEL_NAME: "No_Good" }, defaults)).toThrow(
+      /SECOND_TUNNEL_NAME/,
+    );
+  });
+
   it("rejects a non-numeric port", () => {
-    expect(() => loadDeployEnv({ ...complete, FIXTURE_PORT: "http" })).toThrow(/FIXTURE_PORT/);
+    expect(() => loadDeployEnv({ ...complete, FIXTURE_PORT: "http" }, defaults)).toThrow(
+      /FIXTURE_PORT/,
+    );
   });
 
   it("rejects a name that cannot be a DNS label", () => {
-    expect(() => loadDeployEnv({ ...complete, TUNNEL_NAME: "Bad_Name" })).toThrow(/TUNNEL_NAME/);
+    expect(() => loadDeployEnv({ ...complete, TUNNEL_NAME: "Bad_Name" }, defaults)).toThrow(
+      /TUNNEL_NAME/,
+    );
   });
 });
 

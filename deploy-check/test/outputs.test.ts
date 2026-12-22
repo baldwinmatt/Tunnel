@@ -71,8 +71,22 @@ describe("outputsToEnvLines", () => {
     expect(lines).toContain("BRIDGE_FUNCTION_NAME=fn");
   });
 
-  it("never copies the signing key store ARN or unknown outputs", () => {
-    const lines = outputsToEnvLines({ SigningKeyStoreArn: "arn:x", Mystery: "m" });
-    expect(lines.join("\n")).not.toMatch(/arn:x|Mystery|=m$/);
+  it("copies the resource ids the minted Sessions and AWS checks need", () => {
+    const lines = outputsToEnvLines({
+      SigningKeyStoreArn: "arn:x",
+      AlarmTopicArn: "arn:topic",
+      UserPoolId: "pool",
+      CliAppClientId: "client",
+    });
+    expect(lines).toEqual([
+      "SIGNING_KEY_STORE_ARN=arn:x",
+      "ALARM_TOPIC_ARN=arn:topic",
+      "USER_POOL_ID=pool",
+      "CLI_APP_CLIENT_ID=client",
+    ]);
+  });
+
+  it("never copies unknown outputs", () => {
+    expect(outputsToEnvLines({ Mystery: "m" })).toEqual([]);
   });
 });

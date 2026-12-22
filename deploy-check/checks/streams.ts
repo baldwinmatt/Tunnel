@@ -11,7 +11,7 @@ export const streams: DeployCheck[] = [
     id: "streams.quiet-sse",
     area: "streams",
     title: "A quiet SSE stream survives past 60 s",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const reply = await ctx.http("/sse?count=2&first=0&interval=70000", {
@@ -35,7 +35,7 @@ export const streams: DeployCheck[] = [
     id: "streams.tab-close",
     area: "streams",
     title: "Closing the tab cancels the Origin request",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       const { fixture } = await ctx.serving();
       const before = fixture.state.closedEarly.length;
@@ -59,7 +59,7 @@ export const streams: DeployCheck[] = [
     id: "streams.mid-body-interruption",
     area: "streams",
     title: "An Origin dying mid-body fails the transfer",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const live = await ctx.stream("/cut");
@@ -75,7 +75,7 @@ export const streams: DeployCheck[] = [
     id: "streams.slow-viewer",
     area: "streams",
     title: "A viewer that stops reading is aborted after 30 s",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       const { fixture } = await ctx.serving();
       const before = fixture.state.closedEarly.length;
@@ -101,7 +101,7 @@ export const streams: DeployCheck[] = [
     id: "streams.size-declared",
     area: "streams",
     title: "A declared length over 180 MB is refused before headers",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const live = await ctx.stream(`/bytes/${200 * MIB}`);
@@ -115,7 +115,7 @@ export const streams: DeployCheck[] = [
     id: "streams.size-streamed",
     area: "streams",
     title: "A streamed response over 180 MB is aborted, not silently cut",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     slowMinutes: 12,
     async run(ctx) {
       await ctx.serving();
@@ -133,7 +133,7 @@ export const streams: DeployCheck[] = [
     id: "streams.clean-cut-880",
     area: "streams",
     title: "A long SSE stream is cut cleanly at about 880 s",
-    needs: ["sessionCookie"],
+    needs: ["ownerSession"],
     slowMinutes: 16,
     async run(ctx) {
       await ctx.serving();

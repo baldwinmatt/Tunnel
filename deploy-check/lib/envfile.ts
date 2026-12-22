@@ -11,6 +11,8 @@ export function parseEnvFile(text: string): Record<string, string> {
   return values;
 }
 
+export type SessionSource = "pasted" | "minted";
+
 export interface DeployEnv {
   tunnelDomain: string;
   loginHost: string;
@@ -21,10 +23,24 @@ export interface DeployEnv {
   tunnelHost: string;
   tunnelBin: string;
   fixturePort: number;
-  /** Value of the Owner's `__Host-tunnel-session` cookie for `tunnelHost`, copied from the browser. */
+  /** Optional override: the Owner's `__Host-tunnel-session` value for `tunnelHost`, copied from a browser. */
   sessionCookie: string | undefined;
-  visitorEmail: string | undefined;
+  /** Optional override for the Visitor, paired with `VISITOR_EMAIL`. */
   visitorSessionCookie: string | undefined;
+  ownerEmail: string | undefined;
+  /** An address on the Allow-list only while a check holds it; a throwaway unless `VISITOR_EMAIL` is set. */
+  visitorEmail: string | undefined;
+  /** Where a check's Session comes from; `minted` ones are signed with the key in the KeyValueStore. */
+  ownerSession: SessionSource | undefined;
+  visitorSession: SessionSource | undefined;
+  /** A second name the checks may claim and release, for scenarios that need two hosts. */
+  secondTunnelName: string;
+  /** `infra/deploy.config.json` when it exists: the redeploy in the rotation check reads it. */
+  deployConfigPath: string | undefined;
+  signingKeyStoreArn: string | undefined;
+  alarmTopicArn: string | undefined;
+  userPoolId: string | undefined;
+  cliAppClientId: string | undefined;
   bridgeFunctionUrl: string | undefined;
   bridgeFunctionName: string | undefined;
   bridgeReservedConcurrency: number;
@@ -52,7 +68,15 @@ function integer(raw: Record<string, string>, key: string, fallback: number): nu
   return Number(value);
 }
 
-export function loadDeployEnv(raw: Record<string, string>): DeployEnv {
+export interface EnvDefaults {
+  /** From the deploy config, used when `OWNER_EMAIL` is not set. */
+  ownerEmail?: string;
+  deployConfigPath?: string;
+  /** Makes the throwaway Visitor address unique to this run. */
+  runId: string;
+}
+
+export function loadDeployEnv(raw: Record<string, string>, defaults: EnvDefaults): DeployEnv {
   const missing = REQUIRED.filter((key) => optional(raw, key) === undefined);
   if (missing.length > 0) throw new Error(`env.local is missing ${missing.join(", ")}`);
 
@@ -61,6 +85,23 @@ export function loadDeployEnv(raw: Record<string, string>): DeployEnv {
     throw new Error(`TUNNEL_NAME "${tunnelName}" must follow the Tunnel name rules`);
   }
   const tunnelDomain = raw["TUNNEL_DOMAIN"]!;
+  const secondTunnelName = optional(raw, "SECOND_TUNNEL_NAME") ?? `${tunnelName}-b`;
+  if (!DNS_LABEL.test(secondTunnelName)) {
+    throw new Error(`SECOND_TUNNEL_NAME "${secondTunnelName}" must follow the Tunnel name rules`);
+  }
+  const ownerEmail = optional(raw, "OWNER_EMAIL") ?? defaults.ownerEmail;
+  const signingKeyStoreArn = optional(raw, "SIGNING_KEY_STORE_ARN");
+  const canMint = signingKeyStoreArn !== undefined && ownerEmail !== undefined;
+  const sessionCookie = optional(raw, "SESSION_COOKIE");
+  const visitorSessionCookie = optional(raw, "VISITOR_SESSION_COOKIE");
+  const namedVisitor = optional(raw, "VISITOR_EMAIL");
+  if (namedVisitor !== undefined && !namedVisitor.endsWith("@example.test")) {
+    throw new Error(
+      "VISITOR_EMAIL must be an @example.test address: the checks remove it from the Allow-list when they finish",
+    );
+  }
+  const visitorEmail =
+    namedVisitor ?? (canMint ? `visitor-${defaults.runId}@example.test` : undefined);
 
   return {
     tunnelDomain,
@@ -71,9 +112,18 @@ export function loadDeployEnv(raw: Record<string, string>): DeployEnv {
     tunnelHost: `${tunnelName}.${tunnelDomain}`,
     tunnelBin: optional(raw, "TUNNEL_BIN") ?? "target/release/tunnel",
     fixturePort: integer(raw, "FIXTURE_PORT", 18080),
-    sessionCookie: optional(raw, "SESSION_COOKIE"),
-    visitorEmail: optional(raw, "VISITOR_EMAIL"),
-    visitorSessionCookie: optional(raw, "VISITOR_SESSION_COOKIE"),
+    sessionCookie,
+    visitorSessionCookie,
+    ownerEmail,
+    visitorEmail,
+    ownerSession: sessionCookie ? "pasted" : canMint ? "minted" : undefined,
+    visitorSession: visitorSessionCookie ? "pasted" : canMint ? "minted" : undefined,
+    secondTunnelName,
+    deployConfigPath: defaults.deployConfigPath,
+    signingKeyStoreArn,
+    alarmTopicArn: optional(raw, "ALARM_TOPIC_ARN"),
+    userPoolId: optional(raw, "USER_POOL_ID"),
+    cliAppClientId: optional(raw, "CLI_APP_CLIENT_ID"),
     bridgeFunctionUrl: optional(raw, "BRIDGE_FUNCTION_URL"),
     bridgeFunctionName: optional(raw, "BRIDGE_FUNCTION_NAME"),
     bridgeReservedConcurrency: integer(raw, "BRIDGE_RESERVED_CONCURRENCY", 50),

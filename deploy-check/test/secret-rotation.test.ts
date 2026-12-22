@@ -19,7 +19,6 @@ const reply = (status: number): Reply => ({
 /** Stands in for the deployed stack: the bridge accepts whatever the stored pair holds. */
 function fakeStack(
   options: {
-    confirmed?: boolean;
     deployCode?: number;
     deployThrows?: boolean;
     putThrows?: boolean;
@@ -36,7 +35,7 @@ function fakeStack(
 
   const ctx = {
     env: { bridgeFunctionName: "bridge-fn", bridgeFunctionUrl: "https://bridge.example.test/" },
-    confirm: async () => options.confirmed ?? true,
+    secrets: [] as string[],
     serving: async () => ({}),
     say: (line: string) => said.push(line),
     onDispose: (cleanup: () => Promise<void>) => cleanups.push(cleanup),
@@ -109,11 +108,9 @@ describe("secret pair", () => {
 });
 
 describe("ingress.secret-rotation", () => {
-  it("is opt-in: it declares itself slow and does nothing unconfirmed", async () => {
+  it("declares itself slow, so --fast leaves it out, and needs the deploy config", () => {
     expect(check!.slowMinutes).toBeGreaterThan(0);
-    const stack = fakeStack({ confirmed: false });
-    expect((await check!.run(stack.ctx)).status).toBe("SKIP");
-    expect(stack.events).toEqual([]);
+    expect(check!.needs).toContain("deployConfigPath");
   });
 
   it("writes the pair, redeploys, then drops previous, and leaves no empty previous", async () => {

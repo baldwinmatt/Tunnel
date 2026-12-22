@@ -3,32 +3,9 @@ import type { Ctx } from "../lib/ctx.ts";
 import type { DeployEnv } from "../lib/envfile.ts";
 import type { Reply } from "../lib/expect.ts";
 import { headerValues } from "../lib/expect.ts";
-import { manual, pass, fail, type Check, type Outcome } from "../lib/runner.ts";
-import type { Area } from "../lib/args.ts";
+import { pass, fail, type Check, type Outcome } from "../lib/runner.ts";
 
 export type DeployCheck = Check<Ctx, DeployEnv>;
-
-export function manualCheck(spec: {
-  id: string;
-  area: Area;
-  title: string;
-  steps: string;
-  /** Start the CLI and fixture Origin first, so the steps have something to open. */
-  serve?: boolean;
-}): DeployCheck {
-  return {
-    id: spec.id,
-    area: spec.area,
-    title: spec.title,
-    async run(ctx) {
-      if (spec.serve) await ctx.serving();
-      const answer = await ctx.ask(spec.steps);
-      if (answer === "yes") return pass("confirmed by the Owner");
-      if (answer === "no") return fail("the Owner reported a failure");
-      return manual("not answered; steps are in the check's description above");
-    },
-  };
-}
 
 /** Outcome for a check that is a list of assertions: the first miss fails it. */
 export function allOf(problems: readonly (string | undefined)[], success: string): Outcome {
@@ -56,6 +33,13 @@ export function parseEcho(reply: Reply): Echo {
 export function echoedHeader(echo: Echo, name: string): string | undefined {
   return echo.headers.find(([key]) => key.toLowerCase() === name)?.[1];
 }
+
+/** The Tunnel under `SECOND_TUNNEL_NAME`, claimed once per run and shared by every check that needs a second host. */
+export function secondServing(ctx: Ctx) {
+  return once(ctx, "second-name", () => ctx.serveNamed(ctx.env.secondTunnelName, "S"));
+}
+
+export const secondHost = (ctx: Ctx) => `${ctx.env.secondTunnelName}.${ctx.env.tunnelDomain}`;
 
 export const setCookies = (reply: Reply) => headerValues(reply, "set-cookie");
 
