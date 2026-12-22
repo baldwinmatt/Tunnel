@@ -148,7 +148,7 @@ fn is_region(value: &str) -> bool {
 fn check_region(value: &str) -> Result<(), &'static str> {
     is_region(value)
         .then_some(())
-        .ok_or("not a region such as `us-east-1`")
+        .ok_or("not a region name (lowercase words joined by hyphens, ending in a number)")
 }
 
 fn check_host(value: &str) -> Result<(), &'static str> {
