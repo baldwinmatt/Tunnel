@@ -48,7 +48,7 @@ const PAGES_DIR = fileURLToPath(new URL("../../pages", import.meta.url));
 
 const ASSETS_PATH = "/_tunnel/assets/*";
 const AUTH_ROUTE_PATHS = ["/_tunnel/grant", "/_tunnel/logout"];
-const BRIDGE_ORIGIN_TIMEOUT = Duration.seconds(60);
+const ORIGIN_READ_TIMEOUT = Duration.seconds(60);
 
 /** Statuses whose CloudFront error cache must be off so a transient failure never sticks. */
 const UNCACHED_ERROR_STATUSES = [400, 403, 404, 405, 414, 500, 501, 502, 503, 504];
@@ -105,10 +105,13 @@ export class TunnelStack extends Stack {
       [INGRESS_HEADER]: ingressHeaderValue(ingressSecret, config.ingressSecretVersion),
     };
     const bridgeOrigin = new origins.FunctionUrlOrigin(bridge.url, {
-      readTimeout: BRIDGE_ORIGIN_TIMEOUT,
+      readTimeout: ORIGIN_READ_TIMEOUT,
       customHeaders: ingressHeaders,
     });
-    const authOrigin = new origins.FunctionUrlOrigin(auth.url, { customHeaders: ingressHeaders });
+    const authOrigin = new origins.FunctionUrlOrigin(auth.url, {
+      readTimeout: ORIGIN_READ_TIMEOUT,
+      customHeaders: ingressHeaders,
+    });
     const pagesOrigin = origins.S3BucketOrigin.withOriginAccessControl(pagesBucket);
 
     const securityHeaders = new cloudfront.ResponseHeadersPolicy(this, "SecurityHeaders", {

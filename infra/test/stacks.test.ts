@@ -235,15 +235,15 @@ describe("stack skeleton", () => {
       }
     });
 
-    it("sets origin response timeout to 60 s on the bridge origin", () => {
-      const tunnelDistribution = distributions().find((config) =>
-        config.Aliases.includes("t.example.test"),
-      );
-      const bridgeOrigin = tunnelDistribution.Origins.find(
-        (origin: { CustomOriginConfig?: unknown }) => origin.CustomOriginConfig,
-      );
-      expect(bridgeOrigin.CustomOriginConfig.OriginReadTimeout).toBe(60);
-      expect(bridgeOrigin.CustomOriginConfig.OriginProtocolPolicy).toBe("https-only");
+    it("sets origin response timeout to 60 s on every custom origin", () => {
+      const customOrigins = distributions()
+        .flatMap((config) => config.Origins)
+        .filter((origin: { CustomOriginConfig?: unknown }) => origin.CustomOriginConfig);
+      expect(customOrigins.length).toBeGreaterThan(0);
+      for (const origin of customOrigins) {
+        expect(origin.CustomOriginConfig.OriginReadTimeout).toBe(60);
+        expect(origin.CustomOriginConfig.OriginProtocolPolicy).toBe("https-only");
+      }
     });
 
     it("sends the ingress secret as an origin custom header, not as a plaintext value", () => {
