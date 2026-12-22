@@ -12,7 +12,9 @@ use tracing::{debug, trace, warn};
 use tunnel_proto::admission::{accepts_event_stream, admit, is_long, Load, NewRequest};
 use tunnel_proto::frame::{parse_ack_payload, Frame, FrameType, Role, StreamId};
 use tunnel_proto::head::{self, ErrorBody, ErrorCode, RequestHead};
-use tunnel_proto::limits::{LEASE_TIMEOUT, MAX_PAYLOAD, MAX_UPLOADS, PING_INTERVAL, SEND_WINDOW};
+use tunnel_proto::limits::{
+    GAP_TIMEOUT, LEASE_TIMEOUT, MAX_PAYLOAD, MAX_UPLOADS, PING_INTERVAL, SEND_WINDOW,
+};
 use tunnel_proto::scheduler::{Poll, Scheduler};
 
 use crate::origin::{check_request, Origin};
@@ -27,6 +29,9 @@ const SHARED_QUEUE_FRAMES: usize = 64;
 const TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
 const TOMBSTONE_LIMIT: usize = 4096;
 const CLOSING_LIMIT: usize = 1024;
+/// Request content that arrived before its `REQ_HEAD` is held for the gap timeout, then dropped.
+const EARLY_FRAMES_PER_STREAM: usize = STREAM_QUEUE_FRAMES;
+const EARLY_FRAMES_TOTAL: usize = 32;
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
 const REFRESH_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -108,6 +113,13 @@ struct LiveStream {
     abort: AbortHandle,
 }
 
+/// `DATA` and `END` that the broker delivered ahead of their stream's `REQ_HEAD`. IoT Core does not
+/// promise ordering across publishes, and the stream task's sequencing only exists once the head is in.
+struct EarlyFrames {
+    since: Instant,
+    frames: Vec<Frame>,
+}
+
 struct Closing {
     terminal: FrameType,
     since: Instant,
@@ -123,6 +135,7 @@ pub struct Connection<T: Transport> {
     started: Instant,
     streams: HashMap<StreamId, LiveStream>,
     closing: HashMap<StreamId, Closing>,
+    early: HashMap<StreamId, EarlyFrames>,
     tombstones: Tombstones,
     tasks: JoinSet<()>,
     task_streams: HashMap<tokio::task::Id, StreamId>,
@@ -148,6 +161,7 @@ impl<T: Transport> Connection<T> {
             started: Instant::now(),
             streams: HashMap::new(),
             closing: HashMap::new(),
+            early: HashMap::new(),
             tombstones: Tombstones::default(),
             tasks: JoinSet::new(),
             task_streams: HashMap::new(),
@@ -310,8 +324,41 @@ impl<T: Transport> Connection<T> {
             && !self.tombstones.contains(&frame.stream_id)
         {
             self.admit_request(&frame);
+        } else if matches!(frame.kind, FrameType::Data | FrameType::End)
+            && !self.tombstones.contains(&frame.stream_id)
+        {
+            self.hold_early(frame);
         } else {
             debug!(stream = ?frame.stream_id, kind = ?frame.kind, "dropped frame for an unknown or ended stream");
+        }
+    }
+
+    fn hold_early(&mut self, frame: Frame) {
+        let held: usize = self.early.values().map(|early| early.frames.len()).sum();
+        let entry = self
+            .early
+            .entry(frame.stream_id)
+            .or_insert_with(|| EarlyFrames {
+                since: Instant::now(),
+                frames: Vec::new(),
+            });
+        if held >= EARLY_FRAMES_TOTAL || entry.frames.len() >= EARLY_FRAMES_PER_STREAM {
+            debug!(stream = ?frame.stream_id, "dropped early frame: buffer full");
+            return;
+        }
+        entry.frames.push(frame);
+    }
+
+    fn replay_early(&mut self, stream: StreamId) {
+        let Some(mut early) = self.early.remove(&stream) else {
+            return;
+        };
+        early.frames.sort_by_key(|frame| frame.seq);
+        for frame in early.frames {
+            if !self.streams.contains_key(&stream) {
+                return;
+            }
+            self.route_to_stream(frame);
         }
     }
 
@@ -438,6 +485,7 @@ impl<T: Transport> Connection<T> {
                 abort: handle,
             },
         );
+        self.replay_early(stream);
     }
 
     fn is_upload(&self, stream: &StreamId) -> bool {
@@ -609,6 +657,9 @@ impl<T: Transport> Connection<T> {
     fn housekeeping(&mut self) {
         let now = Instant::now();
         self.tombstones.expire(now);
+        let gap_timeout = self.timing.wall(GAP_TIMEOUT);
+        self.early
+            .retain(|_, early| now.duration_since(early.since) < gap_timeout);
         let stale: Vec<StreamId> = self
             .closing
             .iter()
