@@ -37,6 +37,8 @@ function logCalls(text: string): string[] {
   return calls;
 }
 
+// A tripwire for the common ways of logging a request, not a proof: it cannot see logging through
+// an aliased or wrapped logger. The behavioural log tests in each Lambda are the real guard.
 describe("log content guard (source scan)", () => {
   it("scans the Lambda sources it is meant to guard", () => {
     for (const lambda of ["auth", "bridge", "lifecycle"]) {
@@ -50,6 +52,20 @@ describe("log content guard (source scan)", () => {
         .filter((argument) => argument !== SAFE_ARGUMENT)
         .map((argument) => `${path}: console call with ${argument}`),
     );
+    expect(offenders).toEqual([]);
+  });
+
+  it("writes nothing to stdout or stderr directly and never passes console around", () => {
+    const offenders = lambdaSources.flatMap((path) => {
+      const text = readFileSync(join(REPO, path), "utf8");
+      const direct = [...text.matchAll(/\bprocess\.(?:stdout|stderr)\b/g)].map(
+        () => `${path}: direct process stream use`,
+      );
+      const aliased = [...text.matchAll(/\bconsole\b(?!\.\w+\()/g)].map(
+        () => `${path}: console used other than as a direct call`,
+      );
+      return [...direct, ...aliased];
+    });
     expect(offenders).toEqual([]);
   });
 

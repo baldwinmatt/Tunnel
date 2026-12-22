@@ -1,4 +1,4 @@
-import { RemovalPolicy, Stack, type StackProps, Duration } from "aws-cdk-lib";
+import { Duration, RemovalPolicy, Stack, type StackProps } from "aws-cdk-lib";
 import * as iam from "aws-cdk-lib/aws-iam";
 import * as logs from "aws-cdk-lib/aws-logs";
 import * as s3 from "aws-cdk-lib/aws-s3";
@@ -48,20 +48,30 @@ export class TunnelEdgeLogsStack extends Stack {
       removalPolicy: RemovalPolicy.RETAIN,
       lifecycleRules: [{ expiration: LOG_RETENTION }],
     });
+    const deliveryService = new iam.ServicePrincipal("delivery.logs.amazonaws.com");
+    const fromThisAccount = {
+      "aws:SourceAccount": this.account,
+    };
+    const fromDeliverySources = {
+      "aws:SourceArn": `arn:${this.partition}:logs:${this.region}:${this.account}:delivery-source:*`,
+    };
     bucket.addToResourcePolicy(
       new iam.PolicyStatement({
-        principals: [new iam.ServicePrincipal("delivery.logs.amazonaws.com")],
+        principals: [deliveryService],
         actions: ["s3:PutObject"],
-        resources: [bucket.arnForObjects(`AWSLogs/${this.account}/CloudFront/*`)],
+        resources: [bucket.arnForObjects(`AWSLogs/${this.account}/*`)],
         conditions: {
-          StringEquals: {
-            "aws:SourceAccount": this.account,
-            "s3:x-amz-acl": "bucket-owner-full-control",
-          },
-          ArnLike: {
-            "aws:SourceArn": `arn:${this.partition}:logs:${this.region}:${this.account}:delivery-source:*`,
-          },
+          StringEquals: { ...fromThisAccount, "s3:x-amz-acl": "bucket-owner-full-control" },
+          ArnLike: fromDeliverySources,
         },
+      }),
+    );
+    bucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        principals: [deliveryService],
+        actions: ["s3:GetBucketAcl"],
+        resources: [bucket.bucketArn],
+        conditions: { StringEquals: fromThisAccount, ArnLike: fromDeliverySources },
       }),
     );
 
@@ -87,8 +97,6 @@ export class TunnelEdgeLogsStack extends Stack {
       deliveryDestinationArn: destination.attrArn,
       recordFields: ACCESS_LOG_FIELDS,
     });
-    delivery.addResourceDependency(source);
-    delivery.addResourceDependency(destination);
     // The destination must not exist before the bucket policy lets the delivery service write to it.
     delivery.node.addDependency(bucket);
   }

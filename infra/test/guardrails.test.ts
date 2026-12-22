@@ -54,13 +54,14 @@ describe("guardrails: SNS topic and budget", () => {
     other.hasResourceProperties("AWS::SNS::Subscription", { Endpoint: "alerts@example.test" });
   });
 
-  it("budgets 20 USD a month, notify only, at 50% and 100% of actual cost", () => {
+  it("budgets 20 USD a month of cost before credits and refunds, notify only", () => {
     tunnel.resourceCountIs("AWS::Budgets::Budget", 1);
     const [, budget] = resourcesOf(tunnel, "AWS::Budgets::Budget")[0]!;
     expect(budget.Budget).toMatchObject({
       BudgetType: "COST",
       TimeUnit: "MONTHLY",
       BudgetLimit: { Amount: 20, Unit: "USD" },
+      CostTypes: { IncludeCredit: false, IncludeRefund: false },
     });
     const notifications = budget.NotificationsWithSubscribers.map(
       (entry: any) => entry.Notification,
@@ -78,10 +79,16 @@ describe("guardrails: SNS topic and budget", () => {
         Threshold: 100,
         ThresholdType: "PERCENTAGE",
       },
+      {
+        NotificationType: "FORECASTED",
+        ComparisonOperator: "GREATER_THAN",
+        Threshold: 100,
+        ThresholdType: "PERCENTAGE",
+      },
     ]);
   });
 
-  it("publishes both notifications to the shared topic", () => {
+  it("publishes every notification to the shared topic", () => {
     const topicId = logicalIdOf(tunnel, "AWS::SNS::Topic", /^Guardrails/);
     const [, budget] = resourcesOf(tunnel, "AWS::Budgets::Budget")[0]!;
     for (const entry of budget.NotificationsWithSubscribers) {
@@ -184,6 +191,17 @@ describe("guardrails: log retention", () => {
     }
   });
 
+  it("leaves only CDK's own cross-region export functions without a managed log group", () => {
+    const { app } = synth();
+    const unmanaged = [app.edgeStack, app.tunnelStack, app.logsStack].flatMap((stack) =>
+      resourcesOf(Template.fromStack(stack), "AWS::Lambda::Function")
+        .filter(([, properties]) => properties.LoggingConfig?.LogGroup === undefined)
+        .map(([id]) => id),
+    );
+    expect(unmanaged.length).toBeGreaterThan(0);
+    for (const id of unmanaged) expect(id).toMatch(/^CustomCrossRegionExport/);
+  });
+
   it("keeps log groups of the signing-key seeder and its provider among them", () => {
     const names = ownLambdas().map(([id]) => id);
     expect(names.some((id) => id.startsWith("SigningKeysSeedFunction"))).toBe(true);
@@ -268,15 +286,21 @@ describe("guardrails: CloudFront access logs", () => {
       ([, policy]) => policy.PolicyDocument.Statement,
     );
     const allows = statements.filter((statement: any) => statement.Effect === "Allow");
-    expect(allows).toHaveLength(1);
-    expect(allows[0]).toMatchObject({
-      Principal: { Service: "delivery.logs.amazonaws.com" },
-      Action: "s3:PutObject",
-    });
-    const condition = JSON.stringify(allows[0].Condition);
-    expect(condition).toContain("aws:SourceAccount");
-    expect(condition).toContain("bucket-owner-full-control");
-    expect(JSON.stringify(allows[0].Resource)).toContain("/AWSLogs/");
+    expect(allows.map((statement: any) => statement.Action).sort()).toEqual([
+      "s3:GetBucketAcl",
+      "s3:PutObject",
+    ]);
+    for (const statement of allows) {
+      expect(statement.Principal).toEqual({ Service: "delivery.logs.amazonaws.com" });
+      const condition = JSON.stringify(statement.Condition);
+      expect(condition).toContain("aws:SourceAccount");
+      expect(condition).toContain("delivery-source:*");
+    }
+    const put = allows.find((statement: any) => statement.Action === "s3:PutObject");
+    expect(JSON.stringify(put.Condition)).toContain("bucket-owner-full-control");
+    expect(JSON.stringify(put.Resource)).toMatch(/\/AWSLogs\/.*\/\*/);
+    const getAcl = allows.find((statement: any) => statement.Action === "s3:GetBucketAcl");
+    expect(JSON.stringify(getAcl.Resource)).not.toContain("AWSLogs");
     expect(JSON.stringify(statements.filter((s: any) => s.Effect === "Deny"))).toContain(
       '"aws:SecureTransport":"false"',
     );
@@ -343,6 +367,14 @@ describe("guardrails: saved Logs Insights queries", () => {
     }
   });
 
+  it("parses the JSON line out of @message, since Lambda logs are TEXT format", () => {
+    for (const query of queries()) {
+      expect(query.QueryString).toMatch(
+        /^parse @message \/\(\?<line>\\\{\.\*\\\}\)\/ \| fields jsonParse\(line\) as r \| filter r\.event = "stream"/,
+      );
+    }
+  });
+
   it("queries only fields the per-stream log line has", () => {
     const fields = new Set([
       "event",
@@ -357,8 +389,9 @@ describe("guardrails: saved Logs Insights queries", () => {
       "durationMs",
     ]);
     for (const query of queries()) {
-      const camelCaseNames = (query.QueryString as string).match(/\b[a-z]+[A-Z]\w*\b/g) ?? [];
-      for (const name of camelCaseNames) expect(fields.has(name), name).toBe(true);
+      const used = [...(query.QueryString as string).matchAll(/\br\.(\w+)/g)].map((m) => m[1]!);
+      expect(used.length).toBeGreaterThan(0);
+      for (const name of used) expect(fields.has(name), name).toBe(true);
     }
   });
 });

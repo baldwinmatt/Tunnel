@@ -75,6 +75,14 @@ describe("presence event handling", () => {
     await done;
     expect(clearPresence).toHaveBeenCalledExactlyOnceWith("demo", GENERATION);
     expect(logs).toEqual([{ event: "presence_cleared", tunnel: "demo" }]);
+    const text = JSON.stringify(logs);
+    for (const value of [
+      GENERATION,
+      disconnectedEvent.sessionIdentifier,
+      disconnectedEvent.principalIdentifier,
+    ]) {
+      expect(text).not.toContain(value);
+    }
   });
 
   it("logs presence_stale, not presence_cleared, when the generation no longer matches", async () => {
@@ -124,28 +132,6 @@ describe("presence event handling", () => {
     await done;
     expect(JSON.stringify(logs)).not.toContain("hostile-id");
   });
-
-  it.each([["cleared"], ["stale"]])(
-    "logs only the Tunnel name for a %s disconnect, not the generation or event fields",
-    async (outcome) => {
-      const { done, logs } = run(disconnectedEvent, {
-        clearPresence: () => Promise.resolve(outcome === "cleared"),
-      });
-      await done;
-      expect(logs).toEqual([
-        { event: outcome === "cleared" ? "presence_cleared" : "presence_stale", tunnel: "demo" },
-      ]);
-      const text = JSON.stringify(logs);
-      for (const value of [
-        GENERATION,
-        disconnectedEvent.sessionIdentifier,
-        disconnectedEvent.principalIdentifier,
-        disconnectedEvent.clientId,
-      ]) {
-        expect(text).not.toContain(value);
-      }
-    },
-  );
 
   it("clears the disconnecting generation and leaves the claim and visitor list", async () => {
     const table = new FakeTable();

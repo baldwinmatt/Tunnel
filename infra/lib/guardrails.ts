@@ -11,7 +11,11 @@ import { Construct } from "constructs";
 import type { DeployConfig } from "./config.ts";
 
 const ALARM_PERIOD = Duration.minutes(5);
-const BUDGET_ALERT_PERCENTAGES = [50, 100];
+const BUDGET_ALERTS = [
+  { notificationType: "ACTUAL", threshold: 50 },
+  { notificationType: "ACTUAL", threshold: 100 },
+  { notificationType: "FORECASTED", threshold: 100 },
+];
 
 export interface GuardrailsProps {
   config: DeployConfig;
@@ -57,10 +61,12 @@ export class Guardrails extends Construct {
         budgetType: "COST",
         timeUnit: "MONTHLY",
         budgetLimit: { amount: amountUsd, unit: "USD" },
+        // Credits would hide real spend until they run out.
+        costTypes: { includeCredit: false, includeRefund: false },
       },
-      notificationsWithSubscribers: BUDGET_ALERT_PERCENTAGES.map((threshold) => ({
+      notificationsWithSubscribers: BUDGET_ALERTS.map(({ notificationType, threshold }) => ({
         notification: {
-          notificationType: "ACTUAL",
+          notificationType,
           comparisonOperator: "GREATER_THAN",
           threshold,
           thresholdType: "PERCENTAGE",
@@ -92,30 +98,33 @@ export class Guardrails extends Construct {
   }
 
   private addSavedQueries(bridge: lambda.Function): void {
+    // Lambda's default TEXT log format prefixes each line, so the JSON is parsed out of @message.
+    const parseLine =
+      'parse @message /(?<line>\\{.*\\})/ | fields jsonParse(line) as r | filter r.event = "stream"';
     const streamFields =
-      "fields @timestamp, requestId, tunnel, visitor, status, closeReason, durationMs";
+      "fields @timestamp, r.requestId, r.tunnel, r.visitor, r.status, r.closeReason, r.durationMs";
     const queries: Array<[string, string]> = [
       [
         "tunnel/bridge-by-tunnel",
-        'filter event = "stream" | stats count(*) as streams, sum(bytes) as bytes by tunnel | sort streams desc',
+        "stats count(*) as streams, sum(r.bytes) as bytes by r.tunnel | sort streams desc",
       ],
       [
         "tunnel/bridge-by-close-reason",
-        'filter event = "stream" | stats count(*) as streams by closeReason, tunnel | sort streams desc',
+        "stats count(*) as streams by r.closeReason, r.tunnel | sort streams desc",
       ],
       [
         "tunnel/bridge-slow-viewers",
-        `filter event = "stream" and closeReason = "slow_viewer" | ${streamFields} | sort @timestamp desc | limit 100`,
+        `filter r.closeReason = "slow_viewer" | ${streamFields} | sort @timestamp desc | limit 100`,
       ],
       [
         "tunnel/bridge-errors",
-        `filter event = "stream" and status >= 500 | ${streamFields} | sort @timestamp desc | limit 100`,
+        `filter r.status >= 500 | ${streamFields} | sort @timestamp desc | limit 100`,
       ],
     ];
     for (const [name, queryString] of queries) {
       new logs.CfnQueryDefinition(this, name.replace(/\W/g, ""), {
         name,
-        queryString,
+        queryString: `${parseLine} | ${queryString}`,
         logGroupNames: [bridge.logGroup.logGroupName],
       });
     }
