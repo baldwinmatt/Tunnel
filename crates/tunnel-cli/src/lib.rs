@@ -4,6 +4,7 @@
 pub mod access;
 pub mod backoff;
 pub mod claims;
+pub mod commands;
 pub mod config;
 pub mod connection;
 pub mod credentials;
