@@ -14,6 +14,7 @@ pub mod origin;
 pub mod registry;
 pub mod report;
 pub mod shutdown;
+pub mod signing_keys;
 pub mod stream;
 pub mod supervisor;
 pub mod table;
