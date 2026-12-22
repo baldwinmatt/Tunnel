@@ -10,6 +10,7 @@ export const handler = awslambda.streamifyResponse<FunctionUrlEvent>(
   async (event, responseStream) => {
     const sink = createLambdaSink(responseStream);
     await handleVisitorRequest(event, sink, deps);
+    // After the bridge has logged and cancelled the CLI: the throw hands the invocation to the runtime.
     sink.throwIfAborted();
   },
 );

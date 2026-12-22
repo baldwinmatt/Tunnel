@@ -1,8 +1,8 @@
 import { FrameType } from "@tunnel/codec";
 import { Writable } from "node:stream";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleVisitorRequest } from "../src/bridge.ts";
-import { createLambdaSink } from "../src/lambda-sink.ts";
+import { ABORT_FLUSH_TIMEOUT_MS, createLambdaSink } from "../src/lambda-sink.ts";
 import { visitorEvent } from "./support/events.ts";
 import { World } from "./support/world.ts";
 
@@ -131,16 +131,9 @@ describe("a response aborted after its head was committed", () => {
     expect(connection.writableEnded).toBe(false);
     expect(escaped).toEqual([]);
     expect(() => sink.throwIfAborted()).toThrow("response aborted");
+    expect(world.logs).toHaveLength(1);
     expect(world.logs[0]).toMatchObject({ closeReason: "cli_error" });
-  });
-
-  it("is what makes destroying the runtime's stream unsafe", async () => {
-    const connection = new RuntimeResponseStream();
-
-    connection.destroy(new Error("response aborted"));
-    await nextMacrotask();
-
-    expect(escaped).toHaveLength(1);
+    expect(world.cli.framesOfType(FrameType.CANCEL)).toHaveLength(0);
   });
 
   it("does not throw for a Visitor who already left", async () => {
@@ -157,6 +150,9 @@ describe("a response aborted after its head was committed", () => {
     await nextMacrotask();
 
     expect(() => sink.throwIfAborted()).not.toThrow();
+    expect(world.logs).toHaveLength(1);
+    expect(world.logs[0]).toMatchObject({ closeReason: "viewer_closed" });
+    expect(world.cli.framesOfType(FrameType.CANCEL)).toHaveLength(1);
   });
 
   it("leaves a cleanly completed response unerrored", async () => {
@@ -187,13 +183,49 @@ describe("the sink's destroy", () => {
     expect(() => sink.throwIfAborted()).not.toThrow();
   });
 
-  it("marks a response that was never started as aborted without destroying the stream", () => {
+  it("does not mark a response that was never started as aborted, so the error page stands", () => {
     const connection = new ViewerConnection();
     const sink = createLambdaSink(connection);
 
     sink.destroy();
 
     expect(connection.destroyed).toBe(false);
-    expect(() => sink.throwIfAborted()).toThrow();
+    expect(() => sink.throwIfAborted()).not.toThrow();
+  });
+
+  it("destroys the stream only if the runtime has not flushed the error trailer in time", async () => {
+    vi.useFakeTimers();
+    try {
+      const connection = new RuntimeResponseStream();
+      connection.on("error", () => undefined);
+      const sink = createLambdaSink(connection);
+      sink.start({ status: 200, headers: {}, cookies: [] });
+      sink.destroy();
+      expect(() => sink.throwIfAborted()).toThrow();
+
+      await vi.advanceTimersByTimeAsync(ABORT_FLUSH_TIMEOUT_MS - 1);
+      expect(connection.destroyed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(connection.destroyed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves the stream alone once the runtime has finished it", async () => {
+    vi.useFakeTimers();
+    try {
+      const connection = new RuntimeResponseStream();
+      const sink = createLambdaSink(connection);
+      sink.start({ status: 200, headers: {}, cookies: [] });
+      sink.destroy();
+      expect(() => sink.throwIfAborted()).toThrow();
+
+      connection.emit("finish");
+      await vi.advanceTimersByTimeAsync(ABORT_FLUSH_TIMEOUT_MS * 2);
+      expect(connection.destroyed).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -15,10 +15,18 @@ declare global {
   var awslambda: AwsLambdaGlobal;
 }
 
+/**
+ * How long the runtime may take to flush the error trailer. A Visitor that stopped reading can leave the
+ * stream backpressured, and the runtime does not wait on that when it fails the invocation.
+ */
+export const ABORT_FLUSH_TIMEOUT_MS = 5_000;
+
 export interface LambdaSink extends ResponseSink {
   /**
-   * Throws if a failure aborted the response. The handler calls it as its last step: the runtime then ends
-   * the response with an error trailer, which is how a streamed response is made to fail.
+   * Throws if a failure aborted a started response; the handler's last step. The runtime then ends the
+   * response with an error trailer, which is how a streamed response is made to fail. If the trailer is
+   * not flushed in time the stream is destroyed after all: that exits the execution environment, which
+   * frees the invocation sooner than the function timeout would.
    */
   throwIfAborted(): void;
 }
@@ -26,17 +34,22 @@ export interface LambdaSink extends ResponseSink {
 /** Adapts the Lambda response stream; `write` resolves when the runtime has taken the chunk. */
 export function createLambdaSink(responseStream: Writable): LambdaSink {
   let stream: Writable = responseStream;
+  let started = false;
   let viewerGone = false;
   let aborted = false;
   // A Visitor or CloudFront dropping mid-stream surfaces as 'error' (`socket hang up`); an 'error' event
   // with no listener is an uncaught exception that kills the execution environment. This listener exists
   // from creation so the event is never fatal, even before anyone calls `onClose`; `onClose` also listens
   // for 'error' so the departure is reported even if the runtime's stream does not emit 'close' after it.
-  responseStream.on("error", () => undefined);
-  responseStream.on("close", () => (viewerGone = true));
-  responseStream.on("error", () => (viewerGone = true));
+  responseStream.on("error", () => {
+    viewerGone = true;
+  });
+  responseStream.on("close", () => {
+    viewerGone = true;
+  });
   return {
     start(head: ResponseStart) {
+      started = true;
       stream = awslambda.HttpResponseStream.from(responseStream, {
         statusCode: head.status,
         headers: head.headers,
@@ -51,16 +64,21 @@ export function createLambdaSink(responseStream: Writable): LambdaSink {
     end() {
       stream.end();
     },
-    // The runtime's stream must never be destroyed: that rejects its internal response promise before
-    // anything awaits it, and the resulting unhandled rejection kills the whole execution environment,
-    // streams of other Visitors included. A Visitor already gone has nobody to tell, so only a live
-    // response is marked aborted; a late abort of an ended one is ignored.
+    // The runtime's stream must never be destroyed on a failure: that rejects its internal response
+    // promise before anything awaits it, and the unhandled rejection exits the execution environment.
+    // Only a live, started response is marked aborted. A Visitor already gone has nobody to tell, a late
+    // abort of an ended response must not fail it, and before the head the bridge's error page answers.
     destroy() {
-      if (viewerGone || stream.destroyed || stream.writableEnded) return;
+      if (!started || viewerGone || stream.destroyed || stream.writableEnded) return;
       aborted = true;
     },
     throwIfAborted() {
-      if (aborted) throw new Error("response aborted");
+      if (!aborted) return;
+      const watchdog = setTimeout(() => responseStream.destroy(), ABORT_FLUSH_TIMEOUT_MS);
+      watchdog.unref();
+      responseStream.once("close", () => clearTimeout(watchdog));
+      responseStream.once("finish", () => clearTimeout(watchdog));
+      throw new Error("response aborted");
     },
     onClose(listener) {
       responseStream.on("close", listener);
