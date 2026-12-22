@@ -1,7 +1,8 @@
 import type { Ctx } from "../lib/ctx.ts";
 import { headerValues, matchReply } from "../lib/expect.ts";
 import { NONCE_COOKIE_NAME, SESSION_COOKIE_NAME, type MintedGrant } from "../lib/session-mint.ts";
-import { allOf, type DeployCheck } from "./support.ts";
+import { fail } from "../lib/runner.ts";
+import { allOf, untilReachable, type DeployCheck } from "./support.ts";
 
 /** 43 base64url characters, the shape of a nonce hash the login route accepts. */
 const NONCE_HASH = "A".repeat(43);
@@ -74,6 +75,8 @@ export const grantSession: DeployCheck[] = [
     needs: ["signingKeyStoreArn", "ownerEmail", "visitorEmail"],
     async run(ctx) {
       await ctx.serving();
+      const unreachable = await untilReachable(ctx);
+      if (unreachable) return fail(`before presenting a Grant, /echo ${unreachable}`);
       const { tunnelHost, tunnelDomain, secondTunnelName } = ctx.env;
       const issued = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost));
       const sessionIssued = sessionCookies(issued);

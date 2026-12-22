@@ -5,7 +5,7 @@ import { parseArgs } from "node:util";
 import { fromEnv } from "@aws-sdk/credential-provider-env";
 import { FrameType, encodeFrame, encodeRequestHead } from "@tunnel/codec";
 import { createMqttTransport } from "../lambdas/bridge/src/mqtt-transport.ts";
-import { checkProbeResponse } from "./lib/probe-frames.ts";
+import { checkProbeResponse, responseIsComplete } from "./lib/probe-frames.ts";
 
 const REPLY_TIMEOUT_MS = 20_000;
 
@@ -33,12 +33,9 @@ const transport = await createMqttTransport({
 });
 
 const received: Uint8Array[] = [];
-let sawEnd = false;
 await transport.subscribe(`t/v1/${name}/s/${streamId.toString("hex")}`, {
   onMessage(payload) {
     received.push(payload);
-    // A frame of type END ends the response; the header byte at offset 0 is the type.
-    if (payload[0] === FrameType.END) sawEnd = true;
   },
   onLost() {},
 });
@@ -62,7 +59,8 @@ await transport.publish(
 await transport.publish(requestTopic, toCli(FrameType.END, 1));
 
 const deadline = Date.now() + REPLY_TIMEOUT_MS;
-while (!sawEnd && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100));
+while (!responseIsComplete(received) && Date.now() < deadline)
+  await new Promise((resolve) => setTimeout(resolve, 100));
 await transport.close();
 
 const verdict = checkProbeResponse(received);

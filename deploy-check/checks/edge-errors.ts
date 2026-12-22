@@ -11,6 +11,9 @@ import { allOf, poll, sleep, type DeployCheck } from "./support.ts";
 
 const MAX_STREAMS = 8;
 const HOLD_MS = 12_000;
+const WARM_UP_HOLD_MS = 1_500;
+/** Lets the Bridge and the CLI release the warm-up's slots before the holders take them. */
+const WARM_UP_SETTLE_MS = 1_000;
 const THROTTLED_TO = 1;
 const THROTTLE_TAKES_EFFECT_MS = 90_000;
 
@@ -46,10 +49,29 @@ export const edgeErrors: DeployCheck[] = [
   {
     id: "edge-errors.busy",
     area: "edge-errors",
-    title: "The 9th concurrent request gets the busy page with Retry-After 2",
+    title:
+      "The 9th concurrent request gets the busy page with Retry-After 2 (warm path within 1 s)",
     needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
+      // Every in-flight request occupies its own Bridge execution environment, so without a
+      // warm-up the 9th request would start a cold one. The 1 s bound below is therefore the warm-path
+      // guarantee; the cold busy page's time is only reported. The warm-up's own 9th request is
+      // busy-rejected, which is expected, and it is the cold measurement.
+      const warmUp = await Promise.all(
+        Array.from({ length: MAX_STREAMS + 1 }, () =>
+          ctx.http(`/sleep/${WARM_UP_HOLD_MS}`).catch((error: Error) => error),
+        ),
+      );
+      const failedWarmUps = warmUp.filter((result) => result instanceof Error);
+      if (failedWarmUps.length === warmUp.length)
+        return fail(`every warm-up request failed: ${failedWarmUps[0]!.message}`);
+      const cold = warmUp[MAX_STREAMS];
+      const coldNote =
+        cold && !(cold instanceof Error) && cold.status === 503
+          ? `; cold busy page ${cold.elapsedMs} ms`
+          : "";
+      await sleep(WARM_UP_SETTLE_MS);
       // Each holder's error is captured at creation, so one failing early cannot go unobserved.
       const holders = Array.from({ length: MAX_STREAMS }, () =>
         ctx.http(`/sleep/${HOLD_MS}`).then(
@@ -70,7 +92,7 @@ export const edgeErrors: DeployCheck[] = [
             : `the busy page took ${ninth.elapsedMs} ms (limit 1000 ms)`,
           holderErrors.length === 0 ? undefined : `a holding request failed: ${holderErrors[0]}`,
         ],
-        `503 busy with Retry-After 2 in ${ninth.elapsedMs} ms`,
+        `503 busy with Retry-After 2 in ${ninth.elapsedMs} ms${coldNote}`,
       );
     },
   },

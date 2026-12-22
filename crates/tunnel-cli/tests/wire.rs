@@ -394,3 +394,54 @@ async fn a_stale_if_match_is_a_conflict() {
         .unwrap_err();
     assert!(matches!(error, KeyStoreError::Conflict), "{error:?}");
 }
+
+#[tokio::test]
+async fn a_stale_if_match_reported_as_a_failed_precondition_is_a_conflict() {
+    let client = StaticReplayClient::new(vec![ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(400)
+            .header("x-amzn-errortype", "ValidationException")
+            .body(SdkBody::from(
+                json!({"Message": "Pre-Condition failed during UpdateKeys: ETag does not match"})
+                    .to_string(),
+            ))
+            .unwrap(),
+    )]);
+    let error = key_store_over(&client)
+        .update(
+            "STALE",
+            &[KeyPut {
+                slot: "current",
+                value: Secret::new("NEW".to_owned()),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, KeyStoreError::Conflict), "{error:?}");
+}
+
+#[tokio::test]
+async fn any_other_validation_failure_is_unavailable() {
+    let client = StaticReplayClient::new(vec![ReplayEvent::new(
+        http::Request::builder().body(SdkBody::empty()).unwrap(),
+        http::Response::builder()
+            .status(400)
+            .header("x-amzn-errortype", "ValidationException")
+            .body(SdkBody::from(
+                json!({"Message": "Key too long"}).to_string(),
+            ))
+            .unwrap(),
+    )]);
+    let error = key_store_over(&client)
+        .update(
+            "ETAG",
+            &[KeyPut {
+                slot: "current",
+                value: Secret::new("NEW".to_owned()),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, KeyStoreError::Unavailable(_)), "{error:?}");
+}

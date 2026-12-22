@@ -4,6 +4,27 @@ export type ProbeVerdict =
   { ok: true; status: number; body: string; contentFrames: number } | { ok: false; reason: string };
 
 /**
+ * True once an END has arrived and every content frame before it is there too. The broker does not
+ * order publishes, so END alone does not mean the response is over.
+ */
+export function responseIsComplete(messages: readonly Uint8Array[]): boolean {
+  const seqs = new Set<number>();
+  let endSeq: number | undefined;
+  for (const message of messages) {
+    let frame: Frame;
+    try {
+      frame = decodeFrame(message);
+    } catch {
+      return false;
+    }
+    if (frame.type === FrameType.END) endSeq = frame.seq;
+    if (isContent(frame)) seqs.add(frame.seq);
+  }
+  if (endSeq === undefined) return false;
+  return Array.from({ length: endSeq }, (_, seq) => seq).every((seq) => seqs.has(seq));
+}
+
+/**
  * What the Node codec makes of the Rust CLI's reply on the real IoT topics: every content frame present
  * exactly once from seq 0 to END, whatever order the broker delivered them in.
  */
@@ -15,10 +36,7 @@ export function checkProbeResponse(messages: readonly Uint8Array[]): ProbeVerdic
     const frame = decodeFrame(message);
     if (frame.type === FrameType.ERROR)
       return { ok: false, reason: "the CLI answered with an ERROR frame" };
-    const isContent = [FrameType.RES_HEAD, FrameType.DATA, FrameType.END].includes(
-      frame.type as 2 | 3 | 4,
-    );
-    if (!isContent) continue;
+    if (!isContent(frame)) continue;
     const earlier = content.get(frame.seq);
     // QoS 1 may redeliver a frame; only a different frame under the same seq is a protocol fault.
     if (earlier && !sameFrame(earlier, frame)) {
@@ -50,6 +68,10 @@ export function checkProbeResponse(messages: readonly Uint8Array[]): ProbeVerdic
     body: body.toString("utf8"),
     contentFrames: content.size,
   };
+}
+
+function isContent(frame: Frame): boolean {
+  return [FrameType.RES_HEAD, FrameType.DATA, FrameType.END].some((type) => type === frame.type);
 }
 
 function sameFrame(a: Frame, b: Frame): boolean {
