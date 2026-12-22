@@ -55,6 +55,10 @@ export interface Bridge {
   waitForLog(describe: string, matches: (line: LogLine) => boolean): Promise<LogLine>;
   /** What the registry now says about the Tunnel, as the CLI's presence write would set it. */
   setPresence(generation: string): void;
+  /** Takes the Visitor off the Tunnel's list, as `visitors rm` would. */
+  removeVisitor(email: string): void;
+  /** Engages or clears the kill flag. */
+  setKilled(engaged: boolean): void;
   stop(): Promise<void>;
 }
 
@@ -84,6 +88,7 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   };
 
   let tunnel: TunnelItem | undefined;
+  let killed = false;
   const scheduler = acceleratedScheduler(options.speedup);
   const opened: BridgeTransport[] = [];
   const connect = createTransportCache(async () => {
@@ -102,12 +107,14 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     );
     opened.push(transport);
     return transport;
-  });
+  }, scheduler);
 
   const deps: BridgeDeps = {
     secretHeader: INGRESS_HEADER,
     loadSecrets: async () => ({ current: INGRESS_SECRET }),
-    registry: { getTunnel: async (name) => (name === options.name ? tunnel : undefined) },
+    registry: {
+      read: async (name) => ({ tunnel: name === options.name ? tunnel : undefined, killed }),
+    },
     pages: createPageStore(async () => ({})),
     connect,
     scheduler,
@@ -167,6 +174,12 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
         leaseExpiresAt: Math.floor(scheduler.now() / 1000) + 10_000_000,
         protocolVersion: 1,
       };
+    },
+    removeVisitor(email) {
+      (tunnel?.visitors as Set<string> | undefined)?.delete(email);
+    },
+    setKilled(engaged) {
+      killed = engaged;
     },
     async stop() {
       server.closeAllConnections();
