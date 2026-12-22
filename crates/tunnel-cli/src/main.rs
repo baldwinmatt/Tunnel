@@ -2,8 +2,15 @@ use tokio::io::AsyncWriteExt;
 
 use anyhow::{bail, Context};
 use aws_config::{BehaviorVersion, Region};
-use clap::Parser;
+use aws_credential_types::provider::SharedCredentialsProvider;
+use clap::{Args, Parser, Subcommand};
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+use tunnel_cli::credentials::{
+    CognitoSource, IdentityPool, IotPolicyAttacher, LoginCredentials, LoginProblem,
+};
+use tunnel_cli::credentials_store::{FallbackStore, FileStore, KeychainStore};
+use tunnel_cli::login::{self, ReqwestHttp};
 use tunnel_cli::mqtt::MqttConnector;
 use tunnel_cli::names;
 use tunnel_cli::origin::Origin;
@@ -12,10 +19,43 @@ use tunnel_cli::report::Reporter;
 use tunnel_cli::shutdown;
 use tunnel_cli::supervisor::{Exit, Supervisor};
 
-/// Serve a local Origin as a named Tunnel.
 #[derive(Parser)]
-#[command(name = "tunnel", version)]
-struct Args {
+#[command(
+    name = "tunnel",
+    version,
+    args_conflicts_with_subcommands = true,
+    arg_required_else_help = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    serve: Option<ServeArgs>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Log in with Google through the Tunnel's Cognito user pool.
+    Login(LoginArgs),
+    /// Show the login state.
+    Status,
+}
+
+#[derive(Args)]
+struct LoginArgs {
+    /// Cognito hosted UI domain, such as `<prefix>.auth.<region>.amazoncognito.com`.
+    #[arg(long, env = "TUNNEL_LOGIN_DOMAIN")]
+    login_domain: String,
+
+    /// Client id of the CLI app client.
+    #[arg(long, env = "TUNNEL_CLIENT_ID")]
+    client_id: String,
+}
+
+/// Serve a local Origin as a named Tunnel.
+#[derive(Args)]
+struct ServeArgs {
     /// Port of the Origin on 127.0.0.1.
     port: u16,
 
@@ -38,9 +78,25 @@ struct Args {
     #[arg(long, env = "TUNNEL_REGION")]
     region: String,
 
-    /// AWS profile to take credentials from.
+    /// Take AWS credentials from this profile instead of `tunnel login`.
     #[arg(long, env = "TUNNEL_PROFILE")]
     profile: Option<String>,
+
+    /// Cognito hosted UI domain, as for `tunnel login`.
+    #[arg(long, env = "TUNNEL_LOGIN_DOMAIN")]
+    login_domain: Option<String>,
+
+    /// Client id of the CLI app client.
+    #[arg(long, env = "TUNNEL_CLIENT_ID")]
+    client_id: Option<String>,
+
+    /// Cognito user pool id (stack output `UserPoolId`).
+    #[arg(long, env = "TUNNEL_USER_POOL_ID")]
+    user_pool_id: Option<String>,
+
+    /// Cognito identity pool id (stack output `IdentityPoolId`).
+    #[arg(long, env = "TUNNEL_IDENTITY_POOL_ID")]
+    identity_pool_id: Option<String>,
 
     /// IoT Core data endpoint host name.
     #[arg(long, env = "TUNNEL_IOT_ENDPOINT")]
@@ -51,7 +107,7 @@ struct Args {
     table: String,
 }
 
-fn chosen_name(args: &Args) -> anyhow::Result<String> {
+fn chosen_name(args: &ServeArgs) -> anyhow::Result<String> {
     if let Some(flag) = &args.name {
         return Ok(names::from_flag(flag)?);
     }
@@ -79,21 +135,104 @@ fn init_tracing(verbose: bool) {
         .init();
 }
 
+fn token_store() -> anyhow::Result<FallbackStore<KeychainStore, FileStore>> {
+    Ok(FallbackStore::new(KeychainStore, FileStore::in_home()?))
+}
+
+fn required<'a>(value: &'a Option<String>, flag: &str) -> anyhow::Result<&'a str> {
+    value.as_deref().with_context(|| {
+        format!("--{flag} is missing; log in with `tunnel login` after `tunnel init`")
+    })
+}
+
+async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
+    init_tracing(false);
+    let config = login::provider_config(&args.login_domain, &args.client_id)?;
+    login::run_login(&config, &ReqwestHttp::new()?, &token_store()?, |url| {
+        println!("Opening your browser to log in. If it does not open, visit:\n{url}");
+        let _ = open::that(url);
+    })
+    .await?;
+    println!("Logged in.");
+    Ok(())
+}
+
+type LoginProblemWatch = watch::Receiver<Option<LoginProblem>>;
+
+fn login_credentials(
+    args: &ServeArgs,
+) -> anyhow::Result<(SharedCredentialsProvider, LoginProblemWatch)> {
+    let provider = login::provider_config(
+        required(&args.login_domain, "login-domain")?,
+        required(&args.client_id, "client-id")?,
+    )?;
+    let pool = IdentityPool {
+        region: args.region.clone(),
+        user_pool_id: required(&args.user_pool_id, "user-pool-id")?.to_owned(),
+        identity_pool_id: required(&args.identity_pool_id, "identity-pool-id")?.to_owned(),
+    };
+    let source = CognitoSource::new(ReqwestHttp::new()?, provider, pool);
+    let attacher = IotPolicyAttacher::new(args.region.clone());
+    let credentials = LoginCredentials::new(token_store()?, source, attacher);
+    let problem = credentials.problem();
+    Ok((SharedCredentialsProvider::new(credentials), problem))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    match Cli::parse() {
+        Cli {
+            command: Some(Command::Login(args)),
+            ..
+        } => run_login(args).await,
+        Cli {
+            command: Some(Command::Status),
+            ..
+        } => {
+            println!("{}", login::status_line(&token_store()?)?);
+            Ok(())
+        }
+        Cli {
+            serve: Some(args), ..
+        } => serve(args).await,
+        Cli { .. } => unreachable!("clap requires a subcommand or a port"),
+    }
+}
+
+/// Resolves when the login credentials report a problem retrying cannot fix;
+/// never, when credentials come from a profile.
+async fn login_problem_arrived(problem: Option<LoginProblemWatch>) -> LoginProblem {
+    let Some(mut problem) = problem else {
+        return std::future::pending().await;
+    };
+    let found = problem.wait_for(Option::is_some).await.map(|found| *found);
+    match found {
+        Ok(found) => found.unwrap_or(LoginProblem::Expired),
+        Err(_) => std::future::pending().await,
+    }
+}
+
+async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     init_tracing(args.verbose);
     let name = chosen_name(&args)?;
 
     let mut loader =
         aws_config::defaults(BehaviorVersion::latest()).region(Region::new(args.region.clone()));
-    if let Some(profile) = &args.profile {
-        loader = loader.profile_name(profile);
-    }
+    let login_problem = match &args.profile {
+        Some(profile) => {
+            loader = loader.profile_name(profile);
+            None
+        }
+        None => {
+            let (credentials, problem) = login_credentials(&args)?;
+            loader = loader.credentials_provider(credentials);
+            Some(problem)
+        }
+    };
     let sdk_config = loader.load().await;
     let credentials = sdk_config
         .credentials_provider()
-        .context("no AWS credentials found for the selected profile")?;
+        .context("no AWS credentials found")?;
 
     let (reporter, mut lines) = Reporter::channel();
     let printer = tokio::spawn(async move {
@@ -123,7 +262,10 @@ async fn main() -> anyhow::Result<()> {
         origin: Origin::new(args.port),
         reporter,
     };
-    let exit = supervisor.run(shutdown).await?;
+    let exit = tokio::select! {
+        exit = supervisor.run(shutdown) => exit?,
+        problem = login_problem_arrived(login_problem) => bail!("{problem}"),
+    };
     let _ = printer.await;
     match exit {
         Exit::Shutdown => Ok(()),

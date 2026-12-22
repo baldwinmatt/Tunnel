@@ -33,7 +33,6 @@ Deploys are local only; CI has no AWS credentials.
 
 ### Skeleton limits
 
-- **Deploy needs P10 merged.** The Auth Lambda reads `COGNITO_DOMAIN`, `COGNITO_CLIENT_ID` and `COGNITO_ISSUER` at start-up and fails without them; the stack does not set them until P10 adds the user pool. The Lambda is wired (login host, `/_tunnel/grant`, `/_tunnel/logout`) but its Cognito settings (`COGNITO_DOMAIN`, `COGNITO_CLIENT_ID`) arrive with P10; `tunnel init` outputs omit the user pool, app client, login domain and identity pool until then.
 - The Budget, SNS topic, alarms and CloudFront logging are not deployed yet, so **no cost alert exists**. Watch the bill by hand until they land.
 - The IoT lifecycle-event rule is created disabled.
 
@@ -61,3 +60,24 @@ Check on the first deploy (none of this can be verified offline):
 - Query string encoding. Send a navigation without a Session to `/?a=%26&b=%23&c=%3D&d=%2B&e=%20&f=+&debug` and read the `return_to` parameter of the redirect (decode it once). Expected if the runtime hands over raw values: `https://<host>/?a=%26&b=%23&c=%3D&d=%2B&e=%20&f=+&debug`, and nothing to change. If it hands over decoded values, `return_to` shows `a=&`, `b=#`, `c==`, `d=+`, `e= `, and `f=` with a space; then change `queryComponent` in `viewer-request.js` to `encodeURIComponent`, which gives `%26 %23 %3D %2B %20 %20`. A `+` that arrives as a space is the decoded-form signature for `f`. A valueless parameter must stay `debug`.
 - The Auth origin header uses the same Secrets Manager reference as the bridge (see above); if CloudFormation refuses it for the Auth origin it will refuse it for both.
 - `signature-v4a` and the KeyValueStore client are bundled into the seeding Lambda (a test bundles it with esbuild); confirm the custom resource succeeds on the first deploy.
+
+## Login
+
+The CLI logs in with Google through the stack's Cognito user pool. Cognito's identity pool maps only the Owner's verified `email` to an AWS role; any other Google account gets no credentials.
+
+**Before the first deploy** (the stack reads a secret that must already exist):
+
+1. In the Google Cloud console, create an OAuth client of type "Web application". The redirect URI it needs, `https://<login domain>/oauth2/idpresponse`, uses the `CognitoLoginDomain` stack output, which exists only after the first deploy: add the URI then.
+2. Store the client in Secrets Manager in the home region, as JSON, under the name `tunnel/google-oauth`: `{"clientId": "...", "clientSecret": "..."}`.
+
+**Commands**
+
+- `tunnel login --login-domain <CognitoLoginDomain> --client-id <CliAppClientId>` opens the browser, completes authorization-code login with PKCE on `http://localhost:53682/callback` (the listener answers on both `127.0.0.1` and `[::1]`), and stores the refresh token (valid 30 days). If the port is busy it says so and stops.
+- `tunnel status` says whether a login is stored. It does not contact Cognito.
+- `tunnel <port>` takes AWS credentials from the login: it also needs `--user-pool-id` and `--identity-pool-id` (stack outputs `UserPoolId` and `IdentityPoolId`), `--region`, `--iot-endpoint`, `--table` and `--domain`. Each flag has a `TUNNEL_*` environment variable. `--profile` uses that AWS profile instead of the login.
+- A rejected or expired refresh token ends the run with "run `tunnel login`". A Google account other than the Owner's is refused by a Cognito Pre Token Generation trigger before any token is issued; `tunnel login` then says "this account is not allowed to use this Tunnel".
+- After the first credentials the CLI attaches the stack's IoT policy (`TunnelCliPolicy`) to the Cognito identity; IoT Core checks that policy as well as the role's IAM policy.
+
+**Unverified until the first deploy** (none of it can be checked offline): the Pre Token Generation V1_0 trigger on the user pool's feature plan, its SSM read of the CLI client id, the exact error Cognito returns to the CLI when the trigger refuses, `http://localhost` as the registered callback, and `iot:AttachPolicy` with Resource `*` (the Owner role's only such action: it cannot list or detach, and the CLI always attaches `TunnelCliPolicy`). AWS lists no policy resource type for it, so the deployed check must confirm the attach works and that a login is not denied.
+
+The refresh token lives in the OS keychain. If the keychain cannot be used (no secret service on a headless Linux box, for instance), it is kept in `~/.config/tunnel/credentials.json` with mode `0600` and the CLI warns at login. While that file exists it is the current login; a later successful keychain save removes it. ID and access tokens and the AWS credentials are never written to disk.
