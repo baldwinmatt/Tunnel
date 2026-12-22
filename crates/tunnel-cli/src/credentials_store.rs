@@ -4,7 +4,7 @@
 //! and AWS credentials stay in memory.
 
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use loopback_pkce::Secret;
@@ -30,6 +30,8 @@ pub trait TokenStore: Send + Sync {
     /// `None` when nothing is stored.
     fn load(&self) -> Result<Option<Secret>, StoreError>;
     fn save(&self, token: &Secret) -> Result<(), StoreError>;
+    /// Removes the stored token; nothing stored is not an error.
+    fn forget(&self) -> Result<(), StoreError>;
 }
 
 pub struct KeychainStore;
@@ -53,6 +55,13 @@ impl TokenStore for KeychainStore {
         Self::entry()?
             .set_password(token.expose())
             .map_err(classify_keyring_error)
+    }
+
+    fn forget(&self) -> Result<(), StoreError> {
+        match Self::entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(error) => Err(classify_keyring_error(error)),
+        }
     }
 }
 
@@ -107,8 +116,9 @@ impl TokenStore for FileStore {
         Ok(Some(Secret::new(stored.refresh_token)))
     }
 
-    /// Written to a sibling file created `0600` and renamed into place, so the
-    /// token is never readable by others, even for an instant.
+    /// Written to an exclusive `0600` temporary file in the same directory and
+    /// renamed into place, so the token is never readable by others, even for
+    /// an instant, and a leftover file from a crash is never reused.
     fn save(&self, token: &Secret) -> Result<(), StoreError> {
         let failed = |error: std::io::Error| StoreError::Failed(error.to_string());
         let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
@@ -122,18 +132,40 @@ impl TokenStore for FileStore {
         })
         .map_err(|error| StoreError::Failed(error.to_string()))?;
 
-        let pending = self.path.with_extension("json.pending");
-        let _ = std::fs::remove_file(&pending);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&pending)
-            .map_err(failed)?;
-        file.write_all(&body).map_err(failed)?;
-        file.sync_all().map_err(failed)?;
-        std::fs::rename(&pending, &self.path).map_err(failed)
+        let pending = directory.join(format!(".credentials-{:016x}.tmp", rand::random::<u64>()));
+        let written = write_private(&pending, &body, directory)
+            .and_then(|()| std::fs::rename(&pending, &self.path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&pending);
+        }
+        written.map_err(failed)
     }
+
+    fn forget(&self) -> Result<(), StoreError> {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StoreError::Failed(error.to_string())),
+        }
+    }
+}
+
+fn write_private(path: &Path, body: &[u8], directory: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(body)?;
+    file.sync_all()?;
+    // A directory that already existed keeps its mode unless it is ours (the
+    // file just created tells whose that is) and open to others.
+    let directory_metadata = std::fs::metadata(directory)?;
+    if directory_metadata.uid() == file.metadata()?.uid() && directory_metadata.mode() & 0o077 != 0
+    {
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// The keychain when it works, the file when it does not.
@@ -148,22 +180,44 @@ impl<K, F> FallbackStore<K, F> {
     }
 }
 
+/// The file exists only while the keychain could not take the latest save, so
+/// when it is present it is newer than anything in the keychain.
 impl<K: TokenStore, F: TokenStore> TokenStore for FallbackStore<K, F> {
     fn load(&self) -> Result<Option<Secret>, StoreError> {
+        if let Some(token) = self.file.load()? {
+            return Ok(Some(token));
+        }
         match self.keychain.load() {
-            Ok(Some(token)) => Ok(Some(token)),
-            Ok(None) | Err(StoreError::Unavailable(_)) => self.file.load(),
-            Err(error) => Err(error),
+            Err(StoreError::Unavailable(_)) => Ok(None),
+            other => other,
         }
     }
 
     fn save(&self, token: &Secret) -> Result<(), StoreError> {
         match self.keychain.save(token) {
+            Ok(()) => {
+                if let Err(error) = self.file.forget() {
+                    warn!(%error, "could not remove the old credentials file");
+                }
+                Ok(())
+            }
             Err(StoreError::Unavailable(reason)) => {
                 warn!(%reason, "keychain unavailable; keeping the login in a private file instead");
-                self.file.save(token)
+                self.file.save(token)?;
+                // Best effort: a locked keychain cannot be cleaned, which is
+                // why `load` prefers the file.
+                let _ = self.keychain.forget();
+                Ok(())
             }
-            other => other,
+            Err(error) => Err(error),
+        }
+    }
+
+    fn forget(&self) -> Result<(), StoreError> {
+        let from_file = self.file.forget();
+        match self.keychain.forget() {
+            Err(StoreError::Unavailable(_)) | Ok(()) => from_file,
+            Err(error) => Err(error),
         }
     }
 }
@@ -171,6 +225,7 @@ impl<K: TokenStore, F: TokenStore> TokenStore for FallbackStore<K, F> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     use super::*;
@@ -178,14 +233,14 @@ mod tests {
     #[derive(Default)]
     struct FakeStore {
         token: Mutex<Option<String>>,
-        unavailable: bool,
+        locked: AtomicBool,
         broken: bool,
     }
 
     impl FakeStore {
-        fn unavailable() -> Self {
+        fn locked() -> Self {
             Self {
-                unavailable: true,
+                locked: AtomicBool::new(true),
                 ..Self::default()
             }
         }
@@ -202,8 +257,8 @@ mod tests {
         }
 
         fn check(&self) -> Result<(), StoreError> {
-            if self.unavailable {
-                return Err(StoreError::Unavailable("no session bus".into()));
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable("locked".into()));
             }
             if self.broken {
                 return Err(StoreError::Failed("corrupt".into()));
@@ -223,6 +278,12 @@ mod tests {
             *self.token.lock().unwrap() = Some(token.expose().to_owned());
             Ok(())
         }
+
+        fn forget(&self) -> Result<(), StoreError> {
+            self.check()?;
+            *self.token.lock().unwrap() = None;
+            Ok(())
+        }
     }
 
     fn secret(value: &str) -> Secret {
@@ -238,22 +299,39 @@ mod tests {
     }
 
     #[test]
+    fn a_keychain_save_removes_the_fallback_file() {
+        let store = FallbackStore::new(FakeStore::default(), FakeStore::holding("R-old"));
+        store.save(&secret("R2")).unwrap();
+        assert_eq!(store.file.stored(), None);
+        assert_eq!(store.load().unwrap().unwrap().expose(), "R2");
+    }
+
+    #[test]
     fn saves_to_the_file_when_the_keychain_is_unavailable() {
-        let store = FallbackStore::new(FakeStore::unavailable(), FakeStore::default());
+        let store = FallbackStore::new(FakeStore::locked(), FakeStore::default());
         store.save(&secret("R1")).unwrap();
         assert_eq!(store.file.stored().as_deref(), Some("R1"));
         assert_eq!(store.load().unwrap().unwrap().expose(), "R1");
     }
 
     #[test]
-    fn a_keychain_that_is_merely_empty_falls_through_to_the_file() {
-        let store = FallbackStore::new(FakeStore::default(), FakeStore::holding("R-file"));
-        assert_eq!(store.load().unwrap().unwrap().expose(), "R-file");
+    fn a_login_saved_while_the_keychain_was_locked_beats_the_stale_keychain_entry() {
+        let store = FallbackStore::new(FakeStore::holding("R-old"), FakeStore::default());
+        store.keychain.locked.store(true, Ordering::SeqCst);
+        store.save(&secret("R-new")).unwrap();
+
+        store.keychain.locked.store(false, Ordering::SeqCst);
+        assert_eq!(store.keychain.stored().as_deref(), Some("R-old"));
+        assert_eq!(store.load().unwrap().unwrap().expose(), "R-new");
+
+        store.save(&secret("R-newest")).unwrap();
+        assert_eq!(store.file.stored(), None);
+        assert_eq!(store.load().unwrap().unwrap().expose(), "R-newest");
     }
 
     #[test]
-    fn the_keychain_wins_over_the_file() {
-        let store = FallbackStore::new(FakeStore::holding("R-key"), FakeStore::holding("R-file"));
+    fn the_keychain_is_used_when_there_is_no_file() {
+        let store = FallbackStore::new(FakeStore::holding("R-key"), FakeStore::default());
         assert_eq!(store.load().unwrap().unwrap().expose(), "R-key");
     }
 
@@ -263,18 +341,17 @@ mod tests {
             broken: true,
             ..FakeStore::default()
         };
-        let store = FallbackStore::new(broken, FakeStore::holding("R-file"));
+        let store = FallbackStore::new(broken, FakeStore::default());
         assert!(matches!(store.load(), Err(StoreError::Failed(_))));
         assert!(matches!(
             store.save(&secret("R1")),
             Err(StoreError::Failed(_))
         ));
-        assert_eq!(store.file.stored().as_deref(), Some("R-file"));
     }
 
     #[test]
     fn nothing_stored_anywhere_is_none() {
-        let store = FallbackStore::new(FakeStore::unavailable(), FakeStore::default());
+        let store = FallbackStore::new(FakeStore::locked(), FakeStore::default());
         assert!(store.load().unwrap().is_none());
     }
 
@@ -324,7 +401,33 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        assert!(!store.path().with_extension("json.pending").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(directory.path()).unwrap().collect();
+        assert_eq!(leftovers.len(), 1, "no temporary file is left behind");
+    }
+
+    #[test]
+    fn a_config_directory_of_ours_that_is_open_to_others_is_tightened() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("tunnel");
+        std::fs::create_dir(&config).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        FileStore::new(config.join("credentials.json"))
+            .save(&secret("R"))
+            .unwrap();
+
+        let mode = std::fs::metadata(&config).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn forgetting_removes_the_file_and_tolerates_its_absence() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = FileStore::new(directory.path().join("credentials.json"));
+        store.forget().unwrap();
+        store.save(&secret("R")).unwrap();
+        store.forget().unwrap();
+        assert!(store.load().unwrap().is_none());
     }
 
     #[test]

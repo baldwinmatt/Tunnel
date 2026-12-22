@@ -10,7 +10,9 @@ use loopback_pkce::{HttpClient, HttpError, HttpResponse, Secret};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tracing_subscriber::fmt::MakeWriter;
-use tunnel_cli::credentials::{CredentialSource, Issued, LoginCredentials, SourceError};
+use tunnel_cli::credentials::{
+    CredentialSource, Issued, LoginCredentials, LoginProblem, PolicyAttacher, SourceError,
+};
 use tunnel_cli::credentials_store::{FallbackStore, FileStore, StoreError, TokenStore};
 use tunnel_cli::login::{provider_config, run_login};
 
@@ -51,6 +53,9 @@ impl TokenStore for NoKeychain {
     fn save(&self, _: &Secret) -> Result<(), StoreError> {
         Err(StoreError::Unavailable("no session bus".into()))
     }
+    fn forget(&self) -> Result<(), StoreError> {
+        Err(StoreError::Unavailable("no session bus".into()))
+    }
 }
 
 struct Provider;
@@ -72,7 +77,7 @@ struct ExpiredLogin;
 
 impl CredentialSource for ExpiredLogin {
     async fn issue(&self, _: &Secret) -> Result<Issued, SourceError> {
-        Err(SourceError::LoginExpired)
+        Err(LoginProblem::Expired.into())
     }
 }
 
@@ -83,7 +88,7 @@ async fn browser(url: String) {
             .into_owned()
             .collect();
     let port = params["redirect_uri"]
-        .strip_prefix("http://127.0.0.1:")
+        .strip_prefix("http://localhost:")
         .unwrap()
         .strip_suffix("/callback")
         .unwrap()
@@ -92,7 +97,7 @@ async fn browser(url: String) {
         .await
         .unwrap();
     let request = format!(
-        "GET /callback?code={}&state={} HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /callback?code={}&state={} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n",
         SECRETS[3], params["state"]
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -116,7 +121,7 @@ async fn login_stores_only_the_refresh_token_in_a_private_file_and_leaks_nothing
     let credentials_path = file.path().to_owned();
     let store = FallbackStore::new(NoKeychain, file);
 
-    let mut config = provider_config("login.example.test", "client-1");
+    let mut config = provider_config("login.example.test", "client-1").unwrap();
     config.callback_port = 0;
     let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
     let mut url_tx = Some(url_tx);
@@ -149,16 +154,14 @@ async fn login_stores_only_the_refresh_token_in_a_private_file_and_leaks_nothing
 
 #[tokio::test]
 async fn an_expired_login_surfaces_as_a_stop_signal_and_leaks_nothing() {
-    let provider = LoginCredentials::new(FixedToken, ExpiredLogin);
-    let stop = provider.login_required();
+    let provider = LoginCredentials::new(FixedToken, ExpiredLogin, NoAttach);
+    let mut stop = provider.problem();
 
     let error = aws_credential_types::provider::ProvideCredentials::provide_credentials(&provider)
         .await
         .unwrap_err();
 
-    tokio::time::timeout(std::time::Duration::from_secs(1), stop.notified())
-        .await
-        .unwrap();
+    assert_eq!(*stop.borrow_and_update(), Some(LoginProblem::Expired));
     let text = format!("{error} {error:?}");
     for secret in SECRETS {
         assert!(!text.contains(secret));
@@ -174,6 +177,21 @@ impl TokenStore for FixedToken {
     fn save(&self, _: &Secret) -> Result<(), StoreError> {
         Ok(())
     }
+    fn forget(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+struct NoAttach;
+
+impl PolicyAttacher for NoAttach {
+    async fn attach(
+        &self,
+        _: &aws_credential_types::Credentials,
+        _: &str,
+    ) -> Result<(), SourceError> {
+        unreachable!("no credentials were issued")
+    }
 }
 
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -187,6 +205,20 @@ fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     files
+}
+
+/// The stack creates the IoT policy under the name the CLI attaches.
+#[test]
+fn the_iot_policy_name_matches_the_stack() {
+    let stack = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../infra/lib/identity.ts"
+    ))
+    .unwrap();
+    assert!(stack.contains(&format!(
+        "CLI_IOT_POLICY_NAME = \"{}\"",
+        tunnel_cli::credentials::IOT_POLICY_NAME
+    )));
 }
 
 /// The Owner role allows MQTT connect only for client ids that end in

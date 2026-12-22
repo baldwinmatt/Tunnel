@@ -3,7 +3,6 @@
 //! temporary credentials. Everything but the refresh token lives in memory.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use aws_credential_types::provider::error::CredentialsError;
@@ -11,25 +10,39 @@ use aws_credential_types::provider::{self, ProvideCredentials};
 use aws_credential_types::Credentials;
 use loopback_pkce::{HttpClient, ProviderConfig, RefreshError, Secret};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
-use tokio::time::Instant;
+use tokio::sync::{watch, Mutex};
+use tokio::time::{timeout, Instant};
 use tracing::{debug, warn};
 
-use crate::credentials_store::{StoreError, TokenStore};
+use crate::credentials_store::TokenStore;
 
 /// Credentials are renewed this long before they expire, so one handed to a
 /// reconnect is good for the presign window and the first requests after it.
 const RENEW_BEFORE_EXPIRY: Duration = Duration::from_secs(5 * 60);
+/// Bounds the refresh, both Cognito calls and the policy attachment together,
+/// so a stalled network cannot hold every caller behind one renewal.
+const ISSUE_TIMEOUT: Duration = Duration::from_secs(20);
 const CREDENTIALS_SOURCE: &str = "tunnel-login";
+
+/// Name of the IoT policy the stack creates for the Owner's CLI
+/// (`CLI_IOT_POLICY_NAME` in `infra/lib/identity.ts`).
+pub const IOT_POLICY_NAME: &str = "TunnelCliPolicy";
+
+/// Why no amount of retrying will produce credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum LoginProblem {
+    #[error("the login is missing or expired; run `tunnel login`")]
+    Expired,
+    #[error("this account is not allowed to use this Tunnel; run `tunnel login` with the Owner's Google account")]
+    NotAllowed,
+    #[error("AWS refused the request as misconfigured; check --user-pool-id and --identity-pool-id against the stack outputs and that the stack is deployed")]
+    Misconfigured,
+}
 
 #[derive(Debug, Error)]
 pub enum SourceError {
-    /// The refresh token is dead; only `tunnel login` helps.
-    #[error("the login has expired")]
-    LoginExpired,
-    /// Cognito accepted the login but granted no role: not the Owner's account.
-    #[error("this account is not allowed to use this Tunnel")]
-    NotAllowed,
+    #[error(transparent)]
+    Terminal(#[from] LoginProblem),
     #[error("could not get AWS credentials: {0}")]
     Unavailable(String),
 }
@@ -37,6 +50,7 @@ pub enum SourceError {
 #[derive(Debug)]
 pub struct Issued {
     pub credentials: Credentials,
+    pub identity_id: String,
     pub lifetime: Duration,
 }
 
@@ -49,65 +63,98 @@ pub trait CredentialSource: Send + Sync {
     ) -> impl Future<Output = Result<Issued, SourceError>> + Send;
 }
 
+/// Attaches the IoT policy to the Cognito identity: IoT Core evaluates an IoT
+/// policy on the identity as well as the role's IAM policy.
+pub trait PolicyAttacher: Send + Sync {
+    fn attach(
+        &self,
+        credentials: &Credentials,
+        identity_id: &str,
+    ) -> impl Future<Output = Result<(), SourceError>> + Send;
+}
+
 struct Cached {
     credentials: Credentials,
     renew_at: Instant,
 }
 
-pub struct LoginCredentials<S, C> {
-    store: S,
-    source: C,
-    cached: Mutex<Option<Cached>>,
-    login_required: Arc<Notify>,
+#[derive(Default)]
+struct State {
+    cached: Option<Cached>,
+    attached_identity: Option<String>,
 }
 
-impl<S: TokenStore, C: CredentialSource> LoginCredentials<S, C> {
-    pub fn new(store: S, source: C) -> Self {
+pub struct LoginCredentials<S, C, A> {
+    store: S,
+    source: C,
+    attacher: A,
+    state: Mutex<State>,
+    problem: watch::Sender<Option<LoginProblem>>,
+}
+
+impl<S: TokenStore, C: CredentialSource, A: PolicyAttacher> LoginCredentials<S, C, A> {
+    pub fn new(store: S, source: C, attacher: A) -> Self {
         Self {
             store,
             source,
-            cached: Mutex::new(None),
-            login_required: Arc::new(Notify::new()),
+            attacher,
+            state: Mutex::default(),
+            problem: watch::channel(None).0,
         }
     }
 
-    /// Notified when no amount of retrying will produce credentials until the
-    /// user runs `tunnel login`. A notification sent before anyone waits is
-    /// kept.
-    pub fn login_required(&self) -> Arc<Notify> {
-        Arc::clone(&self.login_required)
+    /// Becomes `Some` when no amount of retrying will produce credentials
+    /// until the user acts. The value is kept for late subscribers.
+    pub fn problem(&self) -> watch::Receiver<Option<LoginProblem>> {
+        self.problem.subscribe()
     }
 
     async fn current(&self) -> Result<Credentials, SourceError> {
-        let mut cached = self.cached.lock().await;
-        if let Some(fresh) = cached.as_ref().filter(|c| c.renew_at > Instant::now()) {
+        let mut state = self.state.lock().await;
+        if let Some(fresh) = state
+            .cached
+            .as_ref()
+            .filter(|c| c.renew_at > Instant::now())
+        {
             return Ok(fresh.credentials.clone());
         }
-        let issued = self.issue_new().await.inspect_err(|error| {
-            if matches!(error, SourceError::LoginExpired | SourceError::NotAllowed) {
-                self.login_required.notify_one();
-            }
-        })?;
+        let attached = state.attached_identity.clone();
+        let issued = timeout(ISSUE_TIMEOUT, self.issue_new(attached.as_deref()))
+            .await
+            .unwrap_or_else(|_| Err(SourceError::Unavailable("timed out".to_owned())))
+            .inspect_err(|error| {
+                if let SourceError::Terminal(problem) = error {
+                    self.problem.send_replace(Some(*problem));
+                }
+            })?;
         debug!(lifetime = ?issued.lifetime, "issued AWS credentials");
-        *cached = Some(Cached {
+        state.attached_identity = Some(issued.identity_id);
+        state.cached = Some(Cached {
             credentials: issued.credentials.clone(),
             renew_at: Instant::now() + issued.lifetime.saturating_sub(RENEW_BEFORE_EXPIRY),
         });
         Ok(issued.credentials)
     }
 
-    async fn issue_new(&self) -> Result<Issued, SourceError> {
-        let stored = self
-            .store
-            .load()
-            .map_err(|error: StoreError| SourceError::Unavailable(error.to_string()))?;
-        let token = stored.ok_or(SourceError::LoginExpired)?;
-        self.source.issue(&token).await
+    async fn issue_new(&self, attached_identity: Option<&str>) -> Result<Issued, SourceError> {
+        let stored = self.store.load().map_err(|error| {
+            // A stored login that cannot be read is as good as none.
+            warn!(%error, "cannot read the stored login");
+            LoginProblem::Expired
+        })?;
+        let token = stored.ok_or(LoginProblem::Expired)?;
+        let issued = self.source.issue(&token).await?;
+        if attached_identity != Some(issued.identity_id.as_str()) {
+            self.attacher
+                .attach(&issued.credentials, &issued.identity_id)
+                .await?;
+        }
+        Ok(issued)
     }
 }
 
-impl<S: TokenStore + 'static, C: CredentialSource + 'static> ProvideCredentials
-    for LoginCredentials<S, C>
+impl<S: TokenStore + 'static, C: CredentialSource + 'static, A: PolicyAttacher + 'static>
+    ProvideCredentials for LoginCredentials<S, C, A>
 {
     fn provide_credentials<'a>(&'a self) -> provider::future::ProvideCredentials<'a>
     where
@@ -118,16 +165,14 @@ impl<S: TokenStore + 'static, C: CredentialSource + 'static> ProvideCredentials
                 warn!(%error, "no AWS credentials");
                 match error {
                     SourceError::Unavailable(_) => CredentialsError::provider_error(error),
-                    SourceError::LoginExpired | SourceError::NotAllowed => {
-                        CredentialsError::not_loaded(error)
-                    }
+                    SourceError::Terminal(_) => CredentialsError::not_loaded(error),
                 }
             })
         })
     }
 }
 
-impl<S, C> std::fmt::Debug for LoginCredentials<S, C> {
+impl<S, C, A> std::fmt::Debug for LoginCredentials<S, C, A> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("LoginCredentials")
     }
@@ -182,7 +227,7 @@ impl<H: HttpClient> CredentialSource for CognitoSource<H> {
         let tokens = loopback_pkce::refresh(&self.provider, &self.http, refresh_token)
             .await
             .map_err(|error| match error {
-                RefreshError::Rejected => SourceError::LoginExpired,
+                RefreshError::Rejected => SourceError::Terminal(LoginProblem::Expired),
                 RefreshError::Failed(message) => SourceError::Unavailable(message),
             })?;
         let login_provider = self.pool.login_provider();
@@ -195,7 +240,7 @@ impl<H: HttpClient> CredentialSource for CognitoSource<H> {
             .logins(&login_provider, id_token)
             .send()
             .await
-            .map_err(|error| cognito_failure(&error))?;
+            .map_err(|error| classify_aws_failure(&error))?;
         let identity_id = identity
             .identity_id()
             .ok_or_else(|| SourceError::Unavailable("Cognito returned no identity".to_owned()))?;
@@ -207,7 +252,7 @@ impl<H: HttpClient> CredentialSource for CognitoSource<H> {
             .logins(&login_provider, id_token)
             .send()
             .await
-            .map_err(|error| cognito_failure(&error))?;
+            .map_err(|error| classify_aws_failure(&error))?;
         let raw = granted.credentials().ok_or_else(|| {
             SourceError::Unavailable("Cognito returned no credentials".to_owned())
         })?;
@@ -231,6 +276,7 @@ impl<H: HttpClient> CredentialSource for CognitoSource<H> {
                 Some(expires_at),
                 CREDENTIALS_SOURCE,
             ),
+            identity_id: identity_id.to_owned(),
             lifetime: expires_at
                 .duration_since(SystemTime::now())
                 .unwrap_or_default(),
@@ -238,36 +284,104 @@ impl<H: HttpClient> CredentialSource for CognitoSource<H> {
     }
 }
 
-/// Only the error code and message from Cognito are reported; the request,
-/// which carries the ID token, never is.
-fn cognito_failure<E, R>(error: &aws_sdk_cognitoidentity::error::SdkError<E, R>) -> SourceError
+/// Attaches [`IOT_POLICY_NAME`] with the credentials the identity pool just
+/// issued.
+pub struct IotPolicyAttacher {
+    region: String,
+}
+
+impl IotPolicyAttacher {
+    pub fn new(region: String) -> Self {
+        Self { region }
+    }
+}
+
+impl PolicyAttacher for IotPolicyAttacher {
+    async fn attach(
+        &self,
+        credentials: &Credentials,
+        identity_id: &str,
+    ) -> Result<(), SourceError> {
+        use aws_sdk_iot::error::ProvideErrorMetadata;
+        let config = aws_sdk_iot::Config::builder()
+            .behavior_version(aws_sdk_iot::config::BehaviorVersion::latest())
+            .region(aws_sdk_iot::config::Region::new(self.region.clone()))
+            .credentials_provider(credentials.clone())
+            .build();
+        let result = aws_sdk_iot::Client::from_conf(config)
+            .attach_policy()
+            .policy_name(IOT_POLICY_NAME)
+            .target(identity_id)
+            .send()
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.code() == Some("ResourceAlreadyExistsException") => Ok(()),
+            Err(error) => Err(classify_aws_failure(&error)),
+        }
+    }
+}
+
+/// Only the error code is reported; the request, which carries the ID token or
+/// credentials, never is.
+fn classify_aws_failure<E>(error: &aws_sdk_cognitoidentity::error::SdkError<E>) -> SourceError
 where
     E: aws_sdk_cognitoidentity::error::ProvideErrorMetadata,
 {
     use aws_sdk_cognitoidentity::error::ProvideErrorMetadata;
-    let code = error.code().unwrap_or("unknown");
-    match code {
-        "NotAuthorizedException" | "ResourceNotFoundException" => SourceError::NotAllowed,
-        _ => SourceError::Unavailable(format!("Cognito answered {code}")),
+    classify(
+        error.code(),
+        error
+            .raw_response()
+            .map(|response| response.status().as_u16()),
+    )
+}
+
+/// A 4xx other than throttling will not fix itself; network faults, 5xx and
+/// throttling are worth retrying.
+fn classify(code: Option<&str>, status: Option<u16>) -> SourceError {
+    let described = code.unwrap_or("unknown");
+    match (code, status) {
+        (Some("NotAuthorizedException" | "UnauthorizedException"), _) => {
+            LoginProblem::NotAllowed.into()
+        }
+        (Some(code), _) if code.contains("Throttl") || code == "TooManyRequestsException" => {
+            SourceError::Unavailable(format!("AWS answered {described}"))
+        }
+        (_, Some(400..=499)) => LoginProblem::Misconfigured.into(),
+        _ => SourceError::Unavailable(format!("AWS answered {described}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex as StdMutex;
+    use std::sync::{Arc, Mutex as StdMutex};
 
     use super::*;
+    use crate::credentials_store::StoreError;
 
-    struct FixedStore(Option<&'static str>);
+    enum FakeStore {
+        Token(&'static str),
+        Empty,
+        Corrupt,
+    }
 
-    impl TokenStore for FixedStore {
+    impl TokenStore for FakeStore {
         fn load(&self) -> Result<Option<Secret>, StoreError> {
-            Ok(self.0.map(|token| Secret::new(token.to_owned())))
+            match self {
+                Self::Token(token) => Ok(Some(Secret::new((*token).to_owned()))),
+                Self::Empty => Ok(None),
+                Self::Corrupt => Err(StoreError::Failed("not valid".into())),
+            }
         }
 
         fn save(&self, _: &Secret) -> Result<(), StoreError> {
             unreachable!("renewal never writes the store")
+        }
+
+        fn forget(&self) -> Result<(), StoreError> {
+            unreachable!("renewal never clears the store")
         }
     }
 
@@ -292,19 +406,58 @@ mod tests {
         }
     }
 
+    struct HangingSource;
+
+    impl CredentialSource for HangingSource {
+        async fn issue(&self, _: &Secret) -> Result<Issued, SourceError> {
+            std::future::pending().await
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeAttacher {
+        attached: StdMutex<Vec<String>>,
+        failure: StdMutex<Option<SourceError>>,
+    }
+
+    impl PolicyAttacher for Arc<FakeAttacher> {
+        async fn attach(&self, _: &Credentials, identity_id: &str) -> Result<(), SourceError> {
+            if let Some(error) = self.failure.lock().unwrap().take() {
+                return Err(error);
+            }
+            self.attached.lock().unwrap().push(identity_id.to_owned());
+            Ok(())
+        }
+    }
+
     fn issued(key: &str, lifetime: Duration) -> Result<Issued, SourceError> {
         Ok(Issued {
             credentials: Credentials::new(key, "secret", Some("session".into()), None, "test"),
+            identity_id: "example-region-1:identity".into(),
             lifetime,
         })
     }
 
     const HOUR: Duration = Duration::from_secs(3600);
 
+    fn provider(
+        store: FakeStore,
+        source: &Arc<ScriptedSource>,
+    ) -> (
+        LoginCredentials<FakeStore, Arc<ScriptedSource>, Arc<FakeAttacher>>,
+        Arc<FakeAttacher>,
+    ) {
+        let attacher = Arc::new(FakeAttacher::default());
+        (
+            LoginCredentials::new(store, Arc::clone(source), Arc::clone(&attacher)),
+            attacher,
+        )
+    }
+
     #[tokio::test(start_paused = true)]
     async fn reuses_credentials_until_shortly_before_they_expire() {
         let source = ScriptedSource::new(vec![issued("AK1", HOUR), issued("AK2", HOUR)]);
-        let provider = LoginCredentials::new(FixedStore(Some("R")), Arc::clone(&source));
+        let (provider, _) = provider(FakeStore::Token("R"), &source);
 
         assert_eq!(provider.current().await.unwrap().access_key_id(), "AK1");
         tokio::time::advance(HOUR - RENEW_BEFORE_EXPIRY - Duration::from_secs(1)).await;
@@ -317,12 +470,12 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn credentials_that_are_already_short_lived_are_renewed_on_every_use() {
+    async fn short_lived_credentials_are_renewed_on_every_use() {
         let source = ScriptedSource::new(vec![
             issued("AK1", Duration::from_secs(60)),
             issued("AK2", Duration::from_secs(60)),
         ]);
-        let provider = LoginCredentials::new(FixedStore(Some("R")), Arc::clone(&source));
+        let (provider, _) = provider(FakeStore::Token("R"), &source);
 
         provider.current().await.unwrap();
         provider.current().await.unwrap();
@@ -331,33 +484,73 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_rejected_refresh_token_signals_login_required_and_fails() {
-        let source = ScriptedSource::new(vec![Err(SourceError::LoginExpired)]);
-        let provider = LoginCredentials::new(FixedStore(Some("R")), Arc::clone(&source));
-        let signal = provider.login_required();
+    async fn the_iot_policy_is_attached_once_per_identity() {
+        let source = ScriptedSource::new(vec![issued("AK1", HOUR), issued("AK2", HOUR)]);
+        let (provider, attacher) = provider(FakeStore::Token("R"), &source);
 
-        let error = provider.current().await.unwrap_err();
+        provider.current().await.unwrap();
+        tokio::time::advance(HOUR).await;
+        provider.current().await.unwrap();
 
-        assert!(matches!(error, SourceError::LoginExpired));
-        tokio::time::timeout(Duration::from_secs(1), signal.notified())
-            .await
-            .expect("the stop signal is kept until someone waits");
+        assert_eq!(
+            *attacher.attached.lock().unwrap(),
+            vec!["example-region-1:identity".to_owned()]
+        );
     }
 
     #[tokio::test(start_paused = true)]
-    async fn no_stored_token_means_login_required_without_calling_the_source() {
-        let source = ScriptedSource::new(vec![]);
-        let provider = LoginCredentials::new(FixedStore(None), Arc::clone(&source));
-        let signal = provider.login_required();
+    async fn a_failed_attachment_yields_no_credentials_and_is_retried() {
+        let source = ScriptedSource::new(vec![issued("AK1", HOUR), issued("AK2", HOUR)]);
+        let (provider, attacher) = provider(FakeStore::Token("R"), &source);
+        *attacher.failure.lock().unwrap() = Some(SourceError::Unavailable("throttled".into()));
+
+        let error = provider.current().await.unwrap_err();
+
+        assert!(!format!("{error} {error:?}").contains("secret"));
+        assert_eq!(provider.current().await.unwrap().access_key_id(), "AK2");
+        assert_eq!(attacher.attached.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rejected_refresh_token_publishes_the_problem_and_fails() {
+        let source = ScriptedSource::new(vec![Err(LoginProblem::Expired.into())]);
+        let (provider, _) = provider(FakeStore::Token("R"), &source);
+        let mut problem = provider.problem();
+
+        let error = provider.current().await.unwrap_err();
 
         assert!(matches!(
-            provider.current().await,
-            Err(SourceError::LoginExpired)
+            error,
+            SourceError::Terminal(LoginProblem::Expired)
         ));
-        assert_eq!(source.calls.load(Ordering::SeqCst), 0);
-        tokio::time::timeout(Duration::from_secs(1), signal.notified())
-            .await
-            .unwrap();
+        assert_eq!(*problem.borrow_and_update(), Some(LoginProblem::Expired));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_or_unreadable_stored_login_means_run_login_without_calling_the_source() {
+        for store in [FakeStore::Empty, FakeStore::Corrupt] {
+            let source = ScriptedSource::new(vec![]);
+            let (provider, _) = provider(store, &source);
+
+            assert!(matches!(
+                provider.current().await,
+                Err(SourceError::Terminal(LoginProblem::Expired))
+            ));
+            assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(*provider.problem().borrow(), Some(LoginProblem::Expired));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn not_allowed_and_misconfigured_are_reported_as_themselves() {
+        for problem in [LoginProblem::NotAllowed, LoginProblem::Misconfigured] {
+            let source = ScriptedSource::new(vec![Err(problem.into())]);
+            let (provider, _) = provider(FakeStore::Token("R"), &source);
+            let _ = provider.current().await;
+            assert_eq!(*provider.problem().borrow(), Some(problem));
+        }
+        assert!(LoginProblem::NotAllowed.to_string().contains("not allowed"));
+        assert!(!LoginProblem::NotAllowed.to_string().contains("expired"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -366,26 +559,71 @@ mod tests {
             Err(SourceError::Unavailable("timed out".into())),
             issued("AK1", HOUR),
         ]);
-        let provider = LoginCredentials::new(FixedStore(Some("R")), Arc::clone(&source));
-        let signal = provider.login_required();
+        let (provider, _) = provider(FakeStore::Token("R"), &source);
 
         assert!(provider.current().await.is_err());
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), signal.notified())
-                .await
-                .is_err()
-        );
+        assert_eq!(*provider.problem().borrow(), None);
         assert_eq!(provider.current().await.unwrap().access_key_id(), "AK1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_source_gives_up_instead_of_blocking_every_caller() {
+        let provider = LoginCredentials::new(
+            FakeStore::Token("R"),
+            HangingSource,
+            Arc::new(FakeAttacher::default()),
+        );
+
+        let error = provider.current().await.unwrap_err();
+
+        assert!(matches!(error, SourceError::Unavailable(_)));
+        assert_eq!(*provider.problem().borrow(), None);
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_aws_provider_interface_serves_the_same_credentials() {
         let source = ScriptedSource::new(vec![issued("AK1", HOUR)]);
-        let provider = LoginCredentials::new(FixedStore(Some("R")), Arc::clone(&source));
+        let (provider, _) = provider(FakeStore::Token("R"), &source);
 
         let credentials = provider.provide_credentials().await.unwrap();
 
         assert_eq!(credentials.access_key_id(), "AK1");
+    }
+
+    #[test]
+    fn aws_errors_are_sorted_into_not_allowed_misconfigured_and_retryable() {
+        let terminal = |error: SourceError| match error {
+            SourceError::Terminal(problem) => Some(problem),
+            SourceError::Unavailable(_) => None,
+        };
+        assert_eq!(
+            terminal(classify(Some("NotAuthorizedException"), Some(400))),
+            Some(LoginProblem::NotAllowed)
+        );
+        for code in [
+            "InvalidParameterException",
+            "InvalidIdentityPoolConfigurationException",
+            "ResourceNotFoundException",
+        ] {
+            assert_eq!(
+                terminal(classify(Some(code), Some(400))),
+                Some(LoginProblem::Misconfigured),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            terminal(classify(Some("TooManyRequestsException"), Some(429))),
+            None
+        );
+        assert_eq!(
+            terminal(classify(Some("ThrottlingException"), Some(400))),
+            None
+        );
+        assert_eq!(
+            terminal(classify(Some("InternalErrorException"), Some(500))),
+            None
+        );
+        assert_eq!(terminal(classify(None, None)), None);
     }
 
     #[test]

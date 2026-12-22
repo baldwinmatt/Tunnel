@@ -1,13 +1,14 @@
-use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 use anyhow::{bail, Context};
 use aws_config::{BehaviorVersion, Region};
 use aws_credential_types::provider::SharedCredentialsProvider;
 use clap::{Args, Parser, Subcommand};
-use tokio::io::AsyncWriteExt;
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
-use tunnel_cli::credentials::{CognitoSource, IdentityPool, LoginCredentials};
+use tunnel_cli::credentials::{
+    CognitoSource, IdentityPool, IotPolicyAttacher, LoginCredentials, LoginProblem,
+};
 use tunnel_cli::credentials_store::{FallbackStore, FileStore, KeychainStore};
 use tunnel_cli::login::{self, ReqwestHttp};
 use tunnel_cli::mqtt::MqttConnector;
@@ -89,9 +90,11 @@ struct ServeArgs {
     #[arg(long, env = "TUNNEL_CLIENT_ID")]
     client_id: Option<String>,
 
+    /// Cognito user pool id (stack output `UserPoolId`).
     #[arg(long, env = "TUNNEL_USER_POOL_ID")]
     user_pool_id: Option<String>,
 
+    /// Cognito identity pool id (stack output `IdentityPoolId`).
     #[arg(long, env = "TUNNEL_IDENTITY_POOL_ID")]
     identity_pool_id: Option<String>,
 
@@ -144,7 +147,7 @@ fn required<'a>(value: &'a Option<String>, flag: &str) -> anyhow::Result<&'a str
 
 async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
     init_tracing(false);
-    let config = login::provider_config(&args.login_domain, &args.client_id);
+    let config = login::provider_config(&args.login_domain, &args.client_id)?;
     login::run_login(&config, &ReqwestHttp::new()?, &token_store()?, |url| {
         println!("Opening your browser to log in. If it does not open, visit:\n{url}");
         let _ = open::that(url);
@@ -154,20 +157,25 @@ async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn login_credentials(args: &ServeArgs) -> anyhow::Result<(SharedCredentialsProvider, Arc<Notify>)> {
+type LoginProblemWatch = watch::Receiver<Option<LoginProblem>>;
+
+fn login_credentials(
+    args: &ServeArgs,
+) -> anyhow::Result<(SharedCredentialsProvider, LoginProblemWatch)> {
     let provider = login::provider_config(
         required(&args.login_domain, "login-domain")?,
         required(&args.client_id, "client-id")?,
-    );
+    )?;
     let pool = IdentityPool {
         region: args.region.clone(),
         user_pool_id: required(&args.user_pool_id, "user-pool-id")?.to_owned(),
         identity_pool_id: required(&args.identity_pool_id, "identity-pool-id")?.to_owned(),
     };
     let source = CognitoSource::new(ReqwestHttp::new()?, provider, pool);
-    let credentials = LoginCredentials::new(token_store()?, source);
-    let login_required = credentials.login_required();
-    Ok((SharedCredentialsProvider::new(credentials), login_required))
+    let attacher = IotPolicyAttacher::new(args.region.clone());
+    let credentials = LoginCredentials::new(token_store()?, source, attacher);
+    let problem = credentials.problem();
+    Ok((SharedCredentialsProvider::new(credentials), problem))
 }
 
 #[tokio::main]
@@ -191,21 +199,34 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Resolves when the login credentials report a problem retrying cannot fix;
+/// never, when credentials come from a profile.
+async fn login_problem_arrived(problem: Option<LoginProblemWatch>) -> LoginProblem {
+    let Some(mut problem) = problem else {
+        return std::future::pending().await;
+    };
+    let found = problem.wait_for(Option::is_some).await.map(|found| *found);
+    match found {
+        Ok(found) => found.unwrap_or(LoginProblem::Expired),
+        Err(_) => std::future::pending().await,
+    }
+}
+
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     init_tracing(args.verbose);
     let name = chosen_name(&args)?;
 
     let mut loader =
         aws_config::defaults(BehaviorVersion::latest()).region(Region::new(args.region.clone()));
-    let login_required = match &args.profile {
+    let login_problem = match &args.profile {
         Some(profile) => {
             loader = loader.profile_name(profile);
-            Arc::new(Notify::new())
+            None
         }
         None => {
-            let (credentials, login_required) = login_credentials(&args)?;
+            let (credentials, problem) = login_credentials(&args)?;
             loader = loader.credentials_provider(credentials);
-            login_required
+            Some(problem)
         }
     };
     let sdk_config = loader.load().await;
@@ -243,9 +264,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     };
     let exit = tokio::select! {
         exit = supervisor.run(shutdown) => exit?,
-        () = login_required.notified() => {
-            bail!("the login is missing, expired or not accepted; run `tunnel login`")
-        }
+        problem = login_problem_arrived(login_problem) => bail!("{problem}"),
     };
     let _ = printer.await;
     match exit {

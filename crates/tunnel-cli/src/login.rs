@@ -9,7 +9,7 @@ use thiserror::Error;
 use crate::credentials_store::{StoreError, TokenStore};
 
 /// The one callback port registered on the CLI app client. The CDK stack
-/// registers `http://127.0.0.1:<this>/callback`; the two must change together.
+/// registers `http://localhost:<this>/callback`; the two must change together.
 pub const CALLBACK_PORT: u16 = 53682;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -17,8 +17,15 @@ const SCOPES: [&str; 3] = ["openid", "email", "profile"];
 
 #[derive(Debug, Error)]
 pub enum LoginCommandError {
+    /// Cognito's Pre Token Generation trigger refuses anyone but the Owner,
+    /// which surfaces as a provider error at the callback or at the token
+    /// endpoint. Nothing more is said, so the refusal reveals no detail.
+    #[error("this account is not allowed to use this Tunnel")]
+    NotAllowed,
     #[error(transparent)]
-    Login(#[from] LoginError),
+    Login(LoginError),
+    #[error("--login-domain must be a bare host name such as `<prefix>.auth.<region>.amazoncognito.com`")]
+    BadLoginDomain,
     #[error("the provider returned no refresh token")]
     NoRefreshToken,
     #[error(transparent)]
@@ -26,15 +33,38 @@ pub enum LoginCommandError {
 }
 
 /// The Cognito hosted UI of the CLI app client.
-pub fn provider_config(login_domain: &str, client_id: &str) -> ProviderConfig {
-    ProviderConfig {
+pub fn provider_config(
+    login_domain: &str,
+    client_id: &str,
+) -> Result<ProviderConfig, LoginCommandError> {
+    if !is_bare_host_name(login_domain) {
+        return Err(LoginCommandError::BadLoginDomain);
+    }
+    Ok(ProviderConfig {
         authorize_url: format!("https://{login_domain}/oauth2/authorize"),
         token_url: format!("https://{login_domain}/oauth2/token"),
         client_id: client_id.to_owned(),
         callback_port: CALLBACK_PORT,
+        // Cognito accepts plain `http` callbacks only for `localhost`.
+        redirect_host: "localhost".to_owned(),
+        extra_authorize_params: vec![("identity_provider".to_owned(), "Google".to_owned())],
         scopes: SCOPES.map(str::to_owned).to_vec(),
         login_timeout: LOGIN_TIMEOUT,
-    }
+    })
+}
+
+/// Labels of letters, digits and inner hyphens, joined by dots: no scheme,
+/// path, port or userinfo, which would redirect the login elsewhere.
+fn is_bare_host_name(host: &str) -> bool {
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
 }
 
 /// Logs in and stores the refresh token. `announce` receives the URL to open.
@@ -44,7 +74,13 @@ pub async fn run_login(
     store: &impl TokenStore,
     announce: impl FnOnce(&str),
 ) -> Result<(), LoginCommandError> {
-    let tokens = loopback_pkce::login(config, http, announce).await?;
+    let tokens =
+        loopback_pkce::login(config, http, announce)
+            .await
+            .map_err(|error| match error {
+                LoginError::Denied(_) | LoginError::CodeRejected => LoginCommandError::NotAllowed,
+                other => LoginCommandError::Login(other),
+            })?;
     let refresh_token = tokens
         .refresh_token
         .ok_or(LoginCommandError::NoRefreshToken)?;
@@ -129,18 +165,50 @@ mod tests {
             *self.0.lock().unwrap() = Some(token.expose().to_owned());
             Ok(())
         }
+
+        fn forget(&self) -> Result<(), StoreError> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
     }
 
     #[test]
     fn the_hosted_ui_endpoints_and_fixed_callback_come_from_the_login_domain() {
-        let config = provider_config("login.example.test", "client-1");
+        let config = provider_config("login.example.test", "client-1").unwrap();
         assert_eq!(
             config.authorize_url,
             "https://login.example.test/oauth2/authorize"
         );
         assert_eq!(config.token_url, "https://login.example.test/oauth2/token");
         assert_eq!(config.callback_port, CALLBACK_PORT);
+        assert_eq!(config.redirect_host, "localhost");
+        assert_eq!(
+            config.extra_authorize_params,
+            vec![("identity_provider".to_owned(), "Google".to_owned())]
+        );
         assert!(config.scopes.contains(&"email".to_owned()));
+    }
+
+    #[test]
+    fn a_login_domain_that_is_not_a_bare_host_name_is_refused() {
+        for bad in [
+            "https://login.example.test",
+            "login.example.test/path",
+            "login.example.test:8443",
+            "user@login.example.test",
+            "login.example.test.",
+            "",
+            "-bad.example.test",
+            "evil.example/.test",
+        ] {
+            assert!(
+                matches!(
+                    provider_config(bad, "c"),
+                    Err(LoginCommandError::BadLoginDomain)
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
