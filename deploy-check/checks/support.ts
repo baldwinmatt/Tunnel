@@ -106,6 +106,8 @@ export async function untilSlotsFree(
 ): Promise<string | undefined> {
   const { holdMs = 300, everyMs = 5_000 } = options;
   let lastSeen = "was never tried";
+  let bursts = 0;
+  let refusedBursts = 0;
   const free = await poll(
     async () => {
       const burst = await Promise.all(
@@ -116,13 +118,46 @@ export async function untilSlotsFree(
       const statuses = burst.map((reply) =>
         reply instanceof Error ? reply.message : reply.status,
       );
-      lastSeen = `burst answered ${statuses.join(", ")}`;
-      return statuses.every((status) => status === 200) ? true : undefined;
+      const served = statuses.every((status) => status === 200);
+      bursts++;
+      if (!served) refusedBursts++;
+      lastSeen = `burst answered ${statuses.join(", ")} (${refusedBursts} of ${bursts} bursts were refused)`;
+      return served ? true : undefined;
     },
     timeoutMs,
     everyMs,
   );
   return free ? undefined : lastSeen;
+}
+
+/**
+ * A Session minted just after the signing key changed can be refused by edge locations the key has not
+ * reached, so requests answer a mix of 200 and 401 for a while. Resolves to `undefined` once
+ * `consecutive` requests in a row answered 200, else to what the last one saw.
+ */
+export async function untilStable(
+  ctx: Ctx,
+  options: { consecutive?: number; timeoutMs?: number; everyMs?: number } = {},
+): Promise<string | undefined> {
+  const { consecutive = 20, timeoutMs = 120_000, everyMs = 500 } = options;
+  let streak = 0;
+  let lastSeen = "was never tried";
+  const stable = await poll(
+    async () => {
+      try {
+        const { status } = await ctx.http("/echo");
+        streak = status === 200 ? streak + 1 : 0;
+        lastSeen = `answered ${status}`;
+      } catch (error) {
+        streak = 0;
+        lastSeen = `failed: ${(error as Error).message}`;
+      }
+      return streak >= consecutive ? true : undefined;
+    },
+    timeoutMs,
+    everyMs,
+  );
+  return stable ? undefined : `${lastSeen}; never saw ${consecutive} consecutive 200s`;
 }
 
 /**

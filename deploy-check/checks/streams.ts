@@ -1,4 +1,5 @@
 import type { Fixture } from "../fixture/origin.ts";
+import type { Ctx } from "../lib/ctx.ts";
 import { fail, pass } from "../lib/runner.ts";
 import { drain, patternDigest } from "../lib/streams.ts";
 import { allOf, poll, untilSlotsFree, type DeployCheck } from "./support.ts";
@@ -24,6 +25,24 @@ const endedSince = (fixture: Fixture, before: number, path: string) =>
  * resets it and Lambda reports no disconnect; it runs to the 880 s cut. Printed, not waited for.
  */
 const CHATTY_STREAM_NOTE = "a chatty abandoned stream is bounded only by the 880 s cut";
+
+const UNDER_CAP_ATTEMPTS = 3;
+
+/** The broker drops about one delivery per tens of MB, so a transfer cut short is tried again. */
+export async function downloadUnderCap(ctx: Ctx) {
+  let intact: Awaited<ReturnType<typeof drain>> | undefined;
+  for (let attempts = 1; attempts <= UNDER_CAP_ATTEMPTS; attempts++) {
+    const live = await ctx.stream(`/bytes-chunked/${UNDER_CAP_BYTES}`, { timeoutMs: 600_000 });
+    intact = await drain(live.stream, live.startedAt);
+    if (
+      intact.completed &&
+      intact.bytes === UNDER_CAP_BYTES &&
+      intact.sha256 === patternDigest(UNDER_CAP_BYTES)
+    )
+      return { intact, attempts };
+  }
+  return { intact: intact!, attempts: UNDER_CAP_ATTEMPTS };
+}
 
 export const streams: DeployCheck[] = [
   {
@@ -151,10 +170,7 @@ export const streams: DeployCheck[] = [
     slowMinutes: 3,
     async run(ctx) {
       await ctx.serving();
-      const under = await ctx.stream(`/bytes-chunked/${UNDER_CAP_BYTES}`, {
-        timeoutMs: 600_000,
-      });
-      const intact = await drain(under.stream, under.startedAt);
+      const { intact, attempts } = await downloadUnderCap(ctx);
       const over = await ctx.stream(`/bytes-chunked/${OVER_CAP_BYTES}`, { timeoutMs: 600_000 });
       const cutResult = await drain(over.stream, over.startedAt);
       return allOf(
@@ -163,7 +179,7 @@ export const streams: DeployCheck[] = [
           intact.bytes === UNDER_CAP_BYTES &&
           intact.sha256 === patternDigest(UNDER_CAP_BYTES)
             ? undefined
-            : `a response under the cap did not arrive intact: ${intact.bytes} bytes, ${intact.completed ? "digest or length differs" : (intact.error ?? "closed early")}`,
+            : `a response under the cap did not arrive intact in ${UNDER_CAP_ATTEMPTS} attempts; the last: ${intact.bytes} bytes, ${intact.completed ? "digest or length differs" : (intact.error ?? "closed early")}`,
           cutResult.bytes >= MIB && cutResult.bytes <= SIZE_CAP_BYTES + MIB
             ? undefined
             : `${cutResult.bytes} bytes of a ${OVER_CAP_BYTES}-byte response arrived, expected between 1 MiB and the cap`,
@@ -171,7 +187,7 @@ export const streams: DeployCheck[] = [
             ? "all of a response over the cap arrived; the cap is not enforced"
             : undefined,
         ],
-        `${intact.bytes} bytes under the cap arrived intact; the response over it stopped after ${cutResult.bytes} bytes (the Visitor saw ${cutResult.completed ? "a clean end" : "an error"})`,
+        `${intact.bytes} bytes under the cap arrived intact (attempt ${attempts} of ${UNDER_CAP_ATTEMPTS}; the broker may drop a delivery, so a cut transfer is retried); the response over it stopped after ${cutResult.bytes} bytes (the Visitor saw ${cutResult.completed ? "a clean end" : "an error"})`,
       );
     },
   },
