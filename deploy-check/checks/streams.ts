@@ -6,12 +6,13 @@ import { allOf, poll, untilSlotsFree, type DeployCheck } from "./support.ts";
 const MIB = 1024 * 1024;
 const SSE = { accept: "text/event-stream" };
 /** A Visitor may see a truncated transfer as complete (a platform limit), so it is only printed. */
-const SIZE_CAP_BYTES = 50 * MIB;
-const UNDER_CAP_BYTES = 49_000_000;
-const OVER_CAP_BYTES = 60 * MIB;
+const SIZE_CAP_BYTES = 10 * MIB;
+const UNDER_CAP_BYTES = 9_500_000;
+const OVER_CAP_BYTES = 12 * MIB;
 /** The Bridge's idle ceiling (120 s) plus 30 s for the CLI and the edge to notice. */
 const ABANDONED_STREAM_ENDS_WITHIN_MS = 150_000;
-const SLOT_RELEASE_MS = 30_000;
+/** The CLI's 45 s lease on a stream the Bridge stopped refreshing, plus margin. */
+const SLOT_RELEASE_MS = 60_000;
 const WINDOW_SECONDS = ABANDONED_STREAM_ENDS_WITHIN_MS / 1000;
 
 /** The `path` request the fixture saw end after `before` requests had ended, so another check's leftovers do not count. */
@@ -101,7 +102,7 @@ export const streams: DeployCheck[] = [
     async run(ctx) {
       const { fixture } = await ctx.serving();
       const before = fixture.state.ended.length;
-      const path = `/bytes/${40 * MIB}`;
+      const path = `/bytes/${8 * MIB}`;
       // The viewer is idle for the whole window, so the socket's own idle timeout must outlast it.
       const live = await ctx.stream(path, { timeoutMs: ABANDONED_STREAM_ENDS_WITHIN_MS + 60_000 });
       await new Promise((resolve) => live.stream.once("data", resolve));
@@ -131,7 +132,7 @@ export const streams: DeployCheck[] = [
   {
     id: "streams.size-declared",
     area: "streams",
-    title: "A declared length over 50 MB is refused before headers",
+    title: "A declared length over 10 MB is refused before headers",
     needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
@@ -145,7 +146,7 @@ export const streams: DeployCheck[] = [
   {
     id: "streams.size-streamed",
     area: "streams",
-    title: "A streamed response just under 50 MB arrives intact and one over it is cut",
+    title: "A streamed response just under 10 MB arrives intact and one over it is cut",
     needs: ["ownerSession"],
     slowMinutes: 3,
     async run(ctx) {

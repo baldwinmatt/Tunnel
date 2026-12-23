@@ -70,8 +70,8 @@ describe("request bodies", () => {
     expect(elapsedMs).toBeGreaterThan(pacedMs * 0.8);
   });
 
-  it("downloads 20 MB, withholding ACKs while the Visitor is not reading", async () => {
-    const blocks = 20;
+  it("downloads 9 MB, withholding ACKs while the Visitor is not reading", async () => {
+    const blocks = 9;
     const speedup = 10;
     const rig = await startRig({
       speedup,

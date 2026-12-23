@@ -380,6 +380,10 @@ describe("the idle ceiling", () => {
 });
 
 describe("response size", () => {
+  it("caps a response at 10 MiB", () => {
+    expect(MAX_RESPONSE_BYTES).toBe(10 * 1024 * 1024);
+  });
+
   it("answers an error page, not headers, for a declared length over the response cap", async () => {
     const world = new World();
     const { sink, done } = await start(world);

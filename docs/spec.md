@@ -14,7 +14,7 @@ This spec is self-contained and build-ready. Where a later decision refined an e
 - HTTP and HTTPS to Visitors, plus SSE. Origin side is plain HTTP.
 - One Owner, an Allow-list of Visitors, and a per-Tunnel visitor list.
 - macOS and Ubuntu CLI, foreground only.
-- Request bodies up to 4 MB, enough for forms and JSON. Responses are streamed up to 50 MB, best effort.
+- Request bodies up to 4 MB, enough for forms and JSON. Responses are streamed up to 10 MB, best effort.
 
 **Not in v1** (see [Beyond v1](#12-beyond-v1))
 - Visitor-side WebSocket (returns 501).
@@ -140,7 +140,7 @@ Per request:
 
 **Idle ceiling.** A started response with no `DATA` from the CLI for 120 s is aborted and the CLI is sent `CANCEL`. `PING`, `ACK` and the bridge's own SSE keepalive do not count, since they continue while an Origin request stays open. This bounds a quiet abandoned stream (tab closed, stalled viewer, quiet SSE) to 120 s of Lambda time instead of 880 s. Lambda does not tell the bridge that a Visitor left, so tab close, mid-body interruption and slow viewer are best effort; the ceiling is the backstop. A chatty abandoned stream, one whose Origin keeps sending `DATA`, is not stopped by the ceiling and is bounded only by the 880 s cut, because Lambda gives no disconnect signal. Origins of quiet event streams should send an event at least every 120 s or accept a reconnect.
 
-**Response size.** Function URLs truncate a streamed response silently past their quota, so long downloads are best effort and there is no retransmit. A response that declares a length over 50 MB gets an error page before headers commit; a streamed one is aborted at 50 MB.
+**Response size.** Function URLs truncate a streamed response silently past their quota, so long downloads are best effort and there is no retransmit. A response that declares a length over 10 MB gets an error page before headers commit; a streamed one is aborted at 10 MB. The cap is low because the IoT broker drops about one delivery per tens of MB, which truncates the transfer.
 
 **SSE.** For `text/event-stream` only, the bridge writes `: keepalive\n\n` after 15 s with no body bytes, and only when the last bytes ended on a blank-line boundary or none were sent. The same write is the disconnect probe: a write error or response `close` makes the bridge send `CANCEL`, and the CLI aborts the Origin request (the 45 s `ACK` lease is the backstop). Non-SSE streams notice a departed Visitor only on the next body write, and before headers commit they run out their deadline; both are documented.
 
@@ -293,7 +293,7 @@ spec/      golden vectors shared by the Rust and TypeScript codecs
 
 - No WAF in v1. Unauthenticated requests end at the Function's cookie check and never reach a Lambda.
 - Reserved concurrency on the bridge (parameter, default 50). Excess requests are throttled and the Visitor sees AWS's native error response.
-- Caps from the protocol: 4 MB request body, 8 streams and 2 uploads per CLI, 50 MB response. This is a deliberate omission of any other rate limiter: there is no cheap place for per-Visitor counters.
+- Caps from the protocol: 4 MB request body, 8 streams and 2 uploads per CLI, 10 MB response. This is a deliberate omission of any other rate limiter: there is no cheap place for per-Visitor counters.
 - AWS Budgets alert by email, notify only: monthly amount default $20, alerts at 50% and 100%. No automatic action.
 - **Kill switch.** A documented pair of AWS CLI commands sets the bridge's reserved concurrency to 0 and writes the kill flag item; a second pair reverses it. New requests are rejected at once (throttled, and the Edge still rejects strangers). Open streams see the flag at their next 30 s re-check and are cancelled, so they end within about 30 s. No CLI command is added.
 - **Accepted tradeoffs.**
@@ -342,7 +342,7 @@ Scripted unless marked manual.
 | Hostile sibling Origins | An Origin that sends `Set-Cookie` with `Domain` or a `__Host-tunnel` name has it dropped; cookie tossing against a sibling host has no effect; an Origin cannot read another host's Session; a forged `X-Tunnel-User` is overwritten; a cross-site POST and a same-site POST from a sibling Tunnel are rejected |
 | Authorization changes | `visitors rm`, `allow rm` and `names release` stop new requests as soon as they commit, and cancel open streams within about 30 s; an interrupted `allow rm` is re-runnable |
 | Takeover | A late disconnect event from the displaced CLI does not clear the new presence; the displaced CLI exits naming the cause; it receives no new requests; force-release, reclaim of the same name, then a delayed disconnect from the old CLI leaves the new claim's presence intact |
-| Streams | Quiet SSE past 60 s; the 880 s clean cut; the Origin request stops and the Lambda slot frees within the 120 s idle ceiling plus margin after the Visitor leaves, a viewer stops draining, or the response is cut mid-body (quiet streams; a chatty abandoned one runs to the response cap or the 880 s cut); a streamed response past the 50 MB cap is aborted by the bridge. Best effort, not asserted: what the Visitor sees in those cases (a failed transfer or a clean end) and whether a slow viewer is noticed at 30 s |
+| Streams | Quiet SSE past 60 s; the 880 s clean cut; the Origin request stops and the Lambda slot frees within the 120 s idle ceiling plus margin after the Visitor leaves, a viewer stops draining, or the response is cut mid-body (quiet streams; a chatty abandoned one runs to the response cap or the 880 s cut); a streamed response past the 10 MB cap is aborted by the bridge. Best effort, not asserted: what the Visitor sees in those cases (a failed transfer or a clean end) and whether a slow viewer is noticed at 30 s |
 | Kill switch | New requests are rejected, strangers are still rejected, and open streams end within about 30 s; resume restores service |
 | Logs | A request with a query string leaves no query in the CloudFront log, the bridge log or the Auth Lambda log |
 | Browser fidelity | **Manual**, with a fixed fixture page: form post, multipart upload up to 4 MB, redirects, multiple `Set-Cookie`, duplicate and ordered headers, `Content-Encoding`. The result is recorded and any fidelity limit is added to the docs |
