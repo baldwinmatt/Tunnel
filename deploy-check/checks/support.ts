@@ -66,10 +66,16 @@ export async function poll<T>(
  * `undefined` once `/echo` answers 200, else to what the last attempt saw, so a caller can tell
  * "never became reachable" from its own assertions.
  */
-export async function untilReachable(ctx: Ctx, timeoutMs = 60_000): Promise<string | undefined> {
+export async function untilReachable(
+  ctx: Ctx,
+  timeoutMs = 60_000,
+  options: { rereadKeys?: boolean } = {},
+): Promise<string | undefined> {
   let lastSeen = "was never tried";
   const answered = await poll(
     async () => {
+      // A Session signed with a key that `revoke` has since replaced is refused however long it waits.
+      if (options.rereadKeys) ctx.forgetSessions();
       try {
         const { status } = await ctx.http("/echo");
         lastSeen = `answered ${status}`;

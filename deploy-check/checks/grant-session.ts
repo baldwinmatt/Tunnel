@@ -78,16 +78,16 @@ export const grantSession: DeployCheck[] = [
       const unreachable = await untilReachable(ctx);
       if (unreachable) return fail(`before presenting a Grant, /echo ${unreachable}`);
       const { tunnelHost, tunnelDomain, secondTunnelName } = ctx.env;
-      const issued = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost));
+      const issued = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost, "owner"));
       const sessionIssued = sessionCookies(issued);
       const session = sessionValue(sessionIssued[0]);
       if (session) ctx.secrets.push(session);
       const replayed = await presentGrant(ctx, tunnelHost, issued.grant);
-      const noNonce = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost), {
+      const noNonce = await presentGrant(ctx, tunnelHost, await ctx.grant(tunnelHost, "owner"), {
         withNonce: false,
       });
       const otherHost = `${secondTunnelName}.${tunnelDomain}`;
-      const wrongHost = await presentGrant(ctx, otherHost, await ctx.grant(tunnelHost));
+      const wrongHost = await presentGrant(ctx, otherHost, await ctx.grant(tunnelHost, "owner"));
       const refused = (label: string, attempt: GrantAttempt) => [
         matchReply(attempt.reply, { status: 403, headersAbsent: ["location"] })?.replace(
           /^/,

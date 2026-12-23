@@ -7,10 +7,12 @@ import {
   renderShell,
   reservedConcurrencyCommand,
 } from "../lib/runbook-commands.ts";
-import { allOf, poll, sleep, type DeployCheck } from "./support.ts";
+import { allOf, poll, sleep, untilReachable, type DeployCheck } from "./support.ts";
 
 const MAX_STREAMS = 8;
 const HOLD_MS = 12_000;
+/** The limit takes effect while earlier invocations may still be counted; a 429 on the first request is retried this long. */
+const FIRST_REQUEST_ADMITTED_MS = 30_000;
 const WARM_UP_HOLD_MS = 1_500;
 /** Lets the Bridge and the CLI release the warm-up's slots before the holders take them. */
 const WARM_UP_SETTLE_MS = 1_000;
@@ -104,6 +106,11 @@ export const edgeErrors: DeployCheck[] = [
     async run(ctx) {
       const functionName = ctx.env.bridgeFunctionName!;
       await ctx.serving();
+      // The busy check's holders end on the client before their Bridge invocations do, and a
+      // concurrency limit of 1 counts every invocation still running; the first request below
+      // is retried on 429 for the same reason.
+      const unreachable = await untilReachable(ctx);
+      if (unreachable) return fail(`before limiting concurrency, /echo ${unreachable}`);
       const original = parseReservedConcurrency(
         await ctx.awsJson(["lambda", "get-function-concurrency", "--function-name", functionName]),
       );
@@ -137,11 +144,26 @@ export const edgeErrors: DeployCheck[] = [
         if (limited.code !== 0)
           return fail(`could not limit concurrency: ${limited.stderr.trim()}`);
 
-        held = await ctx.stream("/sse?count=0&interval=1000", {
-          headers: { accept: "text/event-stream" },
-          timeoutMs: 180_000,
-        });
-        if (held.status !== 200) return fail(`the first request got ${held.status}, not a stream`);
+        const firstStatuses: number[] = [];
+        held = await poll(
+          async () => {
+            const stream = await ctx.stream("/sse?count=0&interval=1000", {
+              headers: { accept: "text/event-stream" },
+              timeoutMs: 180_000,
+            });
+            firstStatuses.push(stream.status);
+            if (stream.status === 200) return stream;
+            stream.request.destroy();
+            // Anything but a throttle means the stream cannot be held, so retrying proves nothing.
+            return stream.status === THROTTLE_STATUS ? undefined : stream;
+          },
+          FIRST_REQUEST_ADMITTED_MS,
+          2_000,
+        );
+        if (held?.status !== 200)
+          return fail(
+            `the first request never became a stream; statuses seen: ${firstStatuses.join(", ")}`,
+          );
         let lastOther: Reply | undefined;
         const throttled = await poll(
           async () => {
