@@ -12,11 +12,17 @@ import {
   type StreamTrace,
 } from "./lib/stats.ts";
 import type { LiveResponse } from "./lib/http.ts";
-import { warmUpBridge } from "./checks/support.ts";
+import { untilSlotsFree, warmUpBridge } from "./checks/support.ts";
 
 const MIB = 1024 * 1024;
 const SSE = { accept: "text/event-stream" };
 const QUIET_SSE_MS = 5 * 60_000;
+const SSE_INTERVAL_MS = 3_000;
+/** Enough events that the Origin, not the client, ends each stream just after 5 minutes. */
+const SSE_EVENTS = QUIET_SSE_MS / SSE_INTERVAL_MS + 2;
+const DOWNLOAD_TIMEOUT_MS = 360_000;
+/** How long (d) waits for every Bridge slot to be free before it starts. */
+const SLOTS_FREE_WAIT_MS = 120_000;
 const SLOW_VIEWER_BYTES_PER_SECOND = 50 * 1024;
 
 interface Outcome {
@@ -34,7 +40,7 @@ function cliWarnings(lines: readonly string[]): number {
 /** A request that failed counts as not intact; nothing here rejects, so no stream is left unobserved. */
 async function download(ctx: Ctx, bytes: number): Promise<{ trace: StreamTrace; intact: boolean }> {
   try {
-    const live = await ctx.stream(`/bytes/${bytes}`);
+    const live = await ctx.stream(`/bytes/${bytes}`, { timeoutMs: DOWNLOAD_TIMEOUT_MS });
     const result = await drain(live.stream, live.startedAt);
     const intact =
       live.status === 200 &&
@@ -132,11 +138,18 @@ async function scenarioB(ctx: Ctx): Promise<Outcome> {
   };
 }
 
-/** (c) 6 SSE streams for 5 minutes, with short-request latency measured. Events every 3 s keep "no stall over 5 s" meaningful. */
+/**
+ * (c) 6 SSE streams for 5 minutes, with short-request latency measured. Events every 3 s keep "no stall
+ * over 5 s" meaningful. The Origin ends each stream: the Bridge cannot see a client leave, so a stream
+ * the client abandoned would hold its slot far past the end of the scenario.
+ */
 async function scenarioC(ctx: Ctx): Promise<Outcome> {
   const attempts = await Promise.allSettled(
     Array.from({ length: 6 }, () =>
-      ctx.stream("/sse?count=0&interval=3000", { headers: SSE, timeoutMs: QUIET_SSE_MS + 60_000 }),
+      ctx.stream(`/sse?count=${SSE_EVENTS}&interval=${SSE_INTERVAL_MS}`, {
+        headers: SSE,
+        timeoutMs: QUIET_SSE_MS + 60_000,
+      }),
     ),
   );
   const lives = attempts.flatMap((attempt) =>
@@ -146,12 +159,9 @@ async function scenarioC(ctx: Ctx): Promise<Outcome> {
     lives.forEach((live) => live.request.destroy());
     throw new Error(`only ${lives.length} of 6 SSE streams opened`);
   }
-  const readers = lives.map((live) => drain(live.stream, live.startedAt));
   const shorts = shortRequests(ctx);
-  await new Promise((resolve) => setTimeout(resolve, QUIET_SSE_MS));
+  const results = await Promise.all(lives.map((live) => drain(live.stream, live.startedAt)));
   const { latencies, statuses } = await shorts.stop();
-  lives.forEach((live) => live.request.destroy());
-  const results = await Promise.all(readers);
   const endedEarly = results.filter((result) => result.endedAtMs < QUIET_SSE_MS - 5_000).length;
   return {
     measured: {
@@ -167,13 +177,12 @@ async function scenarioC(ctx: Ctx): Promise<Outcome> {
   };
 }
 
-/** Reads a response at about 50 KB/s. */
-async function readSlowly(live: LiveResponse, untilMs: number): Promise<number> {
+/** Reads a response at about 50 KB/s until it ends or `isDone` turns true. */
+async function readSlowly(live: LiveResponse, isDone: () => boolean): Promise<number> {
   let bytes = 0;
-  const started = performance.now();
   for await (const chunk of live.stream as AsyncIterable<Buffer>) {
     bytes += chunk.length;
-    if (performance.now() - started > untilMs) break;
+    if (isDone()) break;
     live.stream.pause();
     await new Promise((resolve) =>
       setTimeout(resolve, (chunk.length / SLOW_VIEWER_BYTES_PER_SECOND) * 1000),
@@ -183,16 +192,30 @@ async function readSlowly(live: LiveResponse, untilMs: number): Promise<number> 
   return bytes;
 }
 
-/** (d) 1 slow viewer plus 7 healthy streams; the 9th request must be refused. */
-async function scenarioD(ctx: Ctx): Promise<Outcome> {
-  const slow = await ctx.stream(`/bytes/${20 * MIB}`);
-  const slowRead = readSlowly(slow, 90_000).catch(() => 0);
+/**
+ * (d) 1 slow viewer plus 7 healthy streams; the 9th request must be refused. Slots abandoned by an
+ * earlier scenario would leave fewer than 8 free, so it starts only once a burst of 8 is admitted.
+ * A write completes when the Lambda runtime accepts the chunk, so a slow viewer is not noticed: what
+ * it received is printed, not judged, and its pace is bounded by the CLI's per-connection pacing.
+ */
+async function scenarioD(ctx: Ctx, slotsFreeWaitMs: number): Promise<Outcome> {
+  const held = await untilSlotsFree(ctx, slotsFreeWaitMs, {
+    everyMs: Math.min(5_000, slotsFreeWaitMs),
+  });
+  if (held) throw new Error(`the Bridge slots were not all free before the scenario: ${held}`);
+  const slow = await ctx.stream(`/bytes/${40 * MIB}`, { timeoutMs: DOWNLOAD_TIMEOUT_MS });
+  let healthyDone = false;
+  const slowRead = readSlowly(slow, () => healthyDone).then(
+    (bytes) => `read ${bytes} bytes`,
+    (error: Error) => `failed: ${error.message}`,
+  );
   const healthy = Array.from({ length: 7 }, () => download(ctx, 10 * MIB));
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   const ninth = await ctx.http("/echo").catch((error: Error) => error);
   const results = await Promise.all(healthy);
+  healthyDone = true;
+  const slowSummary = await slowRead;
   slow.request.destroy();
-  const slowBytes = await slowRead;
   return {
     measured: {
       traces: results.map((r) => r.trace),
@@ -203,11 +226,15 @@ async function scenarioD(ctx: Ctx): Promise<Outcome> {
       },
       shortRequestMs: undefined,
     },
-    detail: `${results.filter((r) => r.intact).length} of 7 healthy intact; slow viewer read ${slowBytes} bytes; 9th request ended: ${describeReply(ninth)}`,
+    detail: `${results.filter((r) => r.intact).length} of 7 healthy intact; slow viewer ${slowSummary} (information, not judged); 9th request ended: ${describeReply(ninth)}`,
   };
 }
 
-export async function runCapacity(ctx: Ctx): Promise<ScenarioReport[]> {
+export async function runCapacity(
+  ctx: Ctx,
+  options: { slotsFreeWaitMs?: number } = {},
+): Promise<ScenarioReport[]> {
+  const { slotsFreeWaitMs = SLOTS_FREE_WAIT_MS } = options;
   const serving = await ctx.serving();
   // The 1 s short-request bound is the warm-path guarantee; the cold busy page's time is information.
   const warm = await warmUpBridge(ctx);
@@ -218,7 +245,7 @@ export async function runCapacity(ctx: Ctx): Promise<ScenarioReport[]> {
     ["(a) 2 uploads of 4 MB plus short requests", scenarioA],
     ["(b) 6 simultaneous 5 MB downloads", scenarioB],
     ["(c) 6 SSE streams for 5 minutes", scenarioC],
-    ["(d) 1 slow viewer plus 7 healthy streams", scenarioD],
+    ["(d) 1 slow viewer plus 7 healthy streams", (ctx) => scenarioD(ctx, slotsFreeWaitMs)],
   ];
   const reports: ScenarioReport[] = [];
   for (const [name, scenario] of scenarios) {

@@ -14,12 +14,12 @@ function brokenCtx(): Ctx {
 
 describe("runCapacity when every request fails", () => {
   it("reports each scenario as failed with the error, and does not throw or leave a rejection behind", async () => {
-    const reports = await runCapacity(brokenCtx());
+    const reports = await runCapacity(brokenCtx(), { slotsFreeWaitMs: 1 });
     expect(reports).toHaveLength(4);
     for (const report of reports) {
       expect(report.verdict.pass).toBe(false);
       expect(report.verdict.failures.join(" ")).toMatch(
-        /connection refused|short-request|seq gap|opened/,
+        /connection refused|short-request|transfer\(s\)|opened|slots were not/,
       );
     }
     // Let any stray rejection surface; vitest fails the run on an unhandled one.
