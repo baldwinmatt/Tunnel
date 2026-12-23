@@ -122,7 +122,7 @@ Below 150, request an increase in Service Quotas (Lambda, "Concurrent executions
 
 ## Logs
 
-Bridge logs go to the bridge function's log group (14 days retention): one JSON line per stream with `requestId`, `tunnel`, `visitor`, `status`, `bytes`, `framesLost`, `duplicatesDropped`, `closeReason` and `durationMs`. Save these in CloudWatch Logs Insights against that group:
+Bridge logs go to the bridge function's log group (14 days retention): one JSON line per stream with `requestId`, `tunnel`, `visitor`, `status`, `bytes`, `framesLost`, `duplicatesDropped`, `closeReason` and `durationMs`, plus `coldStart` and the setup phases in ms (`secretsMs`, `registryMs`, `connectMs`, `subscribeMs`, `publishMs`, `firstFrameMs`; a phase the request never reached is absent). Save these in CloudWatch Logs Insights against that group:
 
 ```
 # Slowest and failing streams

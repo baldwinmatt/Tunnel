@@ -87,6 +87,8 @@ export interface BridgeDeps {
   randomBytes(length: number): Uint8Array;
   log(line: LogLine): void;
   ownerEmail: string;
+  /** True for the first invocation of an execution environment only. */
+  coldStart(): boolean;
 }
 
 export interface IngressSecrets {

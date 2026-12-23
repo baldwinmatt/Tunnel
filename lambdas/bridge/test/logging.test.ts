@@ -38,8 +38,42 @@ describe("per-stream log line", () => {
       framesLost: 0,
       duplicatesDropped: 0,
       closeReason: "complete",
+      coldStart: false,
+      secretsMs: 0,
+      registryMs: 0,
+      connectMs: 0,
+      subscribeMs: 0,
+      publishMs: 0,
+      firstFrameMs: expect.any(Number),
       durationMs: expect.any(Number),
     });
+  });
+
+  it("splits setup time into the phases a request waits on, in order", async () => {
+    const world = new World();
+    world.coldStart = true;
+    world.connectDelayMs = 700;
+    const { done } = world.request(sensitiveEvent());
+    await world.settle();
+    await world.advance(1_000);
+    world.cli.serve(200, [], [new TextEncoder().encode("ok")]);
+    await world.advanceUntilDone(done);
+
+    expect(world.logs[0]).toMatchObject({ coldStart: true, connectMs: 700, registryMs: 0 });
+    expect(world.logs[0]!.firstFrameMs).toEqual(expect.any(Number));
+  });
+
+  it("leaves out the phases a request never reached", async () => {
+    const world = new World();
+    world.registry.delete("demo");
+    const { done } = world.request(sensitiveEvent());
+    await world.advanceUntilDone(done);
+
+    const line = world.logs[0]!;
+    expect(line).toMatchObject({ coldStart: false, secretsMs: 0, registryMs: 0 });
+    expect(line).not.toHaveProperty("connectMs");
+    expect(line).not.toHaveProperty("subscribeMs");
+    expect(line).not.toHaveProperty("firstFrameMs");
   });
 
   it("is written once for requests answered with a page too", async () => {

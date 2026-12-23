@@ -258,6 +258,7 @@ export class World {
   readonly publishAttempts: Uint8Array[] = [];
   transportConnected = true;
   pageReads: string[] = [];
+  coldStart = false;
   secretLoads = 0;
   private idCounter = 0;
 
@@ -335,6 +336,7 @@ export class World {
       },
       log: (line) => this.logs.push(line),
       ownerEmail: OWNER,
+      coldStart: () => this.coldStart,
     };
   }
 

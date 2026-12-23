@@ -284,6 +284,13 @@ describe("re-check of an open stream", () => {
         "framesLost",
         "duplicatesDropped",
         "closeReason",
+        "coldStart",
+        "secretsMs",
+        "registryMs",
+        "connectMs",
+        "subscribeMs",
+        "publishMs",
+        "firstFrameMs",
         "durationMs",
       ].sort(),
     );

@@ -39,6 +39,7 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
   const region = required(env, "AWS_REGION");
   const iotEndpoint = required(env, "IOT_ENDPOINT");
   const credentials = fromEnv();
+  let firstInvocation = true;
 
   const connect = createTransportCache(
     () =>
@@ -50,6 +51,13 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
       }),
     systemScheduler,
   );
+
+  const pages = createPageStore(
+    createBucketPageLoader(new S3Client({ region }), required(env, "PAGES_BUCKET")),
+  );
+  // The store loads every page on first use; starting that here keeps the S3 round trips out of the first
+  // error page's response time. The load never rejects.
+  void pages.get("error");
 
   return {
     secretHeader: (env.INGRESS_HEADER ?? DEFAULT_INGRESS_HEADER).toLowerCase(),
@@ -68,13 +76,16 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
       }),
       required(env, "TABLE_NAME"),
     ),
-    pages: createPageStore(
-      createBucketPageLoader(new S3Client({ region }), required(env, "PAGES_BUCKET")),
-    ),
+    pages,
     connect,
     scheduler: systemScheduler,
     randomBytes: (length) => randomBytes(length),
     log: (line) => console.log(JSON.stringify(line)),
     ownerEmail: required(env, "OWNER_EMAIL"),
+    coldStart() {
+      const cold = firstInvocation;
+      firstInvocation = false;
+      return cold;
+    },
   };
 }
