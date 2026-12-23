@@ -30,6 +30,9 @@ const authored = [
   ...filesUnder(deployCheck),
   join(repo, "docs", "runbooks.md"),
   join(repo, "docs", "release-checklist.md"),
+  join(repo, "docs", "deploy.md"),
+  join(repo, "docs", "cli.md"),
+  join(repo, "docs", "known-limits.md"),
   join(repo, "README.md"),
 ].filter((path) => existsSync(path) && !path.includes(`${join("deploy-check", "test")}`));
 

@@ -1,6 +1,6 @@
 # Tunnel
 
-A personal authenticated tunnel on AWS (Rust CLI + CDK). See `GLOSSARY.md` for vocabulary.
+A personal authenticated tunnel on AWS (Rust CLI + CDK). See `GLOSSARY.md` for vocabulary. Build, gate and doc-ownership steps are in the README section "Instructions for agents".
 
 ## Agent skills
 
