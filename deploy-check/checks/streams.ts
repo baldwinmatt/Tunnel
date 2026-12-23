@@ -1,10 +1,22 @@
-import { drain } from "../lib/streams.ts";
+import type { Fixture } from "../fixture/origin.ts";
 import { fail, pass } from "../lib/runner.ts";
-import { allOf, poll, sleep, type DeployCheck } from "./support.ts";
+import { drain, patternDigest } from "../lib/streams.ts";
+import { allOf, poll, untilSlotsFree, type DeployCheck } from "./support.ts";
 
 const MIB = 1024 * 1024;
 const SSE = { accept: "text/event-stream" };
-const MAX_SIZE_BYTES = 180 * MIB;
+/** A Visitor may see a truncated transfer as complete (a platform limit), so it is only printed. */
+const SIZE_CAP_BYTES = 50 * MIB;
+const UNDER_CAP_BYTES = 49_000_000;
+const OVER_CAP_BYTES = 60 * MIB;
+/** The Bridge's idle ceiling (120 s) plus 30 s for the CLI and the edge to notice. */
+const ABANDONED_STREAM_ENDS_WITHIN_MS = 150_000;
+const SLOT_RELEASE_MS = 30_000;
+const WINDOW_SECONDS = ABANDONED_STREAM_ENDS_WITHIN_MS / 1000;
+
+/** When the fixture saw `path` end early after `before` entries existed, so another check's leftovers do not count. */
+const closedEarlyAt = (fixture: Fixture, before: number, path: string): number | undefined =>
+  fixture.state.closedEarly.slice(before).find((entry) => entry.path === path)?.atMs;
 
 export const streams: DeployCheck[] = [
   {
@@ -34,7 +46,7 @@ export const streams: DeployCheck[] = [
   {
     id: "streams.tab-close",
     area: "streams",
-    title: "Closing the tab cancels the Origin request",
+    title: `Closing the tab cancels the Origin request and frees the slot within ${WINDOW_SECONDS} s`,
     needs: ["ownerSession"],
     async run(ctx) {
       const { fixture } = await ctx.serving();
@@ -44,63 +56,74 @@ export const streams: DeployCheck[] = [
       const closedAt = Date.now();
       live.request.destroy();
       const seen = await poll(
-        async () => (fixture.state.closedEarly.length > before ? Date.now() : undefined),
-        60_000,
+        async () => closedEarlyAt(fixture, before, "/sse"),
+        ABANDONED_STREAM_ENDS_WITHIN_MS,
         500,
       );
-      return seen
-        ? pass(
-            `the Origin request was cancelled ${Math.round((seen - closedAt) / 1000)} s after the tab closed`,
-          )
-        : fail("the Origin request was still open 60 s after the Visitor left");
+      if (!seen)
+        return fail(`the Origin request was still open ${WINDOW_SECONDS} s after the Visitor left`);
+      const held = await untilSlotsFree(ctx, SLOT_RELEASE_MS);
+      return held
+        ? fail(`the stream's slot was not released: ${held}`)
+        : pass(
+            `the Origin request was cancelled ${Math.round((seen - closedAt) / 1000)} s after the tab closed and the slot is free`,
+          );
     },
   },
   {
     id: "streams.mid-body-interruption",
     area: "streams",
-    title: "An Origin dying mid-body fails the transfer",
+    title: "An Origin dying mid-body leaves no stream holding a Bridge slot",
     needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
       const live = await ctx.stream("/cut");
       const result = await drain(live.stream, live.startedAt);
-      return result.completed
-        ? fail(`the transfer looked complete after ${result.bytes} of 5242880 bytes`)
+      const held = await untilSlotsFree(ctx, SLOT_RELEASE_MS);
+      return held
+        ? fail(`the stream's slot was not released: ${held}`)
         : pass(
-            `the transfer failed after ${result.bytes} bytes: ${result.error ?? "closed early"}`,
+            `the slot is free; the Visitor saw ${result.completed ? "a transfer that looked complete" : `a failed transfer (${result.error ?? "closed early"})`} after ${result.bytes} of 5242880 bytes`,
           );
     },
   },
   {
     id: "streams.slow-viewer",
     area: "streams",
-    title: "A viewer that stops reading is aborted after 30 s",
+    title: `A viewer that stops reading has its Origin request cancelled within ${WINDOW_SECONDS} s`,
     needs: ["ownerSession"],
     async run(ctx) {
       const { fixture } = await ctx.serving();
       const before = fixture.state.closedEarly.length;
-      const live = await ctx.stream(`/bytes/${120 * MIB}`);
+      const path = `/bytes/${40 * MIB}`;
+      // The viewer is idle for the whole window, so the socket's own idle timeout must outlast it.
+      const live = await ctx.stream(path, { timeoutMs: ABANDONED_STREAM_ENDS_WITHIN_MS + 60_000 });
       await new Promise((resolve) => live.stream.once("data", resolve));
       live.stream.pause();
-      await sleep(50_000);
-      const originCancelled = fixture.state.closedEarly.length > before;
+      const pausedAt = Date.now();
+      const cancelled = await poll(
+        async () => closedEarlyAt(fixture, before, path),
+        ABANDONED_STREAM_ENDS_WITHIN_MS,
+        1_000,
+      );
       live.stream.resume();
       const result = await drain(live.stream, live.startedAt);
-      return allOf(
-        [
-          result.completed
-            ? "the whole 120 MiB was delivered to a viewer that had stopped reading"
-            : undefined,
-          originCancelled ? undefined : "the Origin request was not cancelled",
-        ],
-        `aborted; the Origin request was cancelled (${result.bytes} bytes reached the viewer)`,
-      );
+      if (!cancelled)
+        return fail(
+          `the Origin request was not cancelled ${WINDOW_SECONDS} s after the viewer stopped reading`,
+        );
+      const held = await untilSlotsFree(ctx, SLOT_RELEASE_MS);
+      return held
+        ? fail(`the stream's slot was not released: ${held}`)
+        : pass(
+            `the Origin request was cancelled ${Math.round((cancelled - pausedAt) / 1000)} s after the viewer stopped reading and the slot is free; the Visitor saw ${result.completed ? "a transfer that looked complete" : "a failed transfer"} after ${result.bytes} bytes`,
+          );
     },
   },
   {
     id: "streams.size-declared",
     area: "streams",
-    title: "A declared length over 180 MB is refused before headers",
+    title: "A declared length over 50 MB is refused before headers",
     needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
@@ -114,19 +137,33 @@ export const streams: DeployCheck[] = [
   {
     id: "streams.size-streamed",
     area: "streams",
-    title: "A streamed response over 180 MB is aborted, not silently cut",
+    title: "A streamed response just under 50 MB arrives intact and one over it is cut",
     needs: ["ownerSession"],
-    slowMinutes: 12,
+    slowMinutes: 3,
     async run(ctx) {
       await ctx.serving();
-      const live = await ctx.stream(`/bytes-chunked/${200 * MIB}`, { timeoutMs: 1_200_000 });
-      const result = await drain(live.stream, live.startedAt);
-      if (result.completed && result.bytes < 200 * MIB)
-        return fail(`silently truncated: a clean end after ${result.bytes} bytes`);
-      if (result.completed) return fail("all 200 MiB arrived; the 180 MB limit is not enforced");
-      return result.bytes <= MAX_SIZE_BYTES + MIB
-        ? pass(`aborted after ${result.bytes} bytes`)
-        : fail(`${result.bytes} bytes arrived before the abort, past the limit`);
+      const under = await ctx.stream(`/bytes-chunked/${UNDER_CAP_BYTES}`, {
+        timeoutMs: 600_000,
+      });
+      const intact = await drain(under.stream, under.startedAt);
+      const over = await ctx.stream(`/bytes-chunked/${OVER_CAP_BYTES}`, { timeoutMs: 600_000 });
+      const cutResult = await drain(over.stream, over.startedAt);
+      return allOf(
+        [
+          intact.completed &&
+          intact.bytes === UNDER_CAP_BYTES &&
+          intact.sha256 === patternDigest(UNDER_CAP_BYTES)
+            ? undefined
+            : `a response under the cap did not arrive intact: ${intact.bytes} bytes, ${intact.completed ? "digest or length differs" : (intact.error ?? "closed early")}`,
+          cutResult.bytes >= MIB && cutResult.bytes <= SIZE_CAP_BYTES + MIB
+            ? undefined
+            : `${cutResult.bytes} bytes of a ${OVER_CAP_BYTES}-byte response arrived, expected between 1 MiB and the cap`,
+          cutResult.completed && cutResult.bytes >= OVER_CAP_BYTES
+            ? "all of a response over the cap arrived; the cap is not enforced"
+            : undefined,
+        ],
+        `${intact.bytes} bytes under the cap arrived intact; the response over it stopped after ${cutResult.bytes} bytes (the Visitor saw ${cutResult.completed ? "a clean end" : "an error"})`,
+      );
     },
   },
   {

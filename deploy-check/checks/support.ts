@@ -91,6 +91,63 @@ export async function untilReachable(
   return answered ? undefined : lastSeen;
 }
 
+/** The CLI's concurrent-stream cap (`MAX_STREAMS` in `tunnel-proto`). */
+export const CLI_STREAM_SLOTS = 8;
+
+/**
+ * Sends `CLI_STREAM_SLOTS` overlapping short requests; a 503 among them means a slot is still held by
+ * a stream someone abandoned. Resolves to `undefined` once a whole burst is served, else to what the
+ * last burst saw, so a caller can bound how long an abandoned stream keeps its slot.
+ */
+export async function untilSlotsFree(
+  ctx: Ctx,
+  timeoutMs: number,
+  options: { holdMs?: number; everyMs?: number } = {},
+): Promise<string | undefined> {
+  const { holdMs = 300, everyMs = 5_000 } = options;
+  let lastSeen = "was never tried";
+  const free = await poll(
+    async () => {
+      const burst = await Promise.all(
+        Array.from({ length: CLI_STREAM_SLOTS }, () =>
+          ctx.http(`/sleep/${holdMs}`).catch((error: Error) => error),
+        ),
+      );
+      const statuses = burst.map((reply) =>
+        reply instanceof Error ? reply.message : reply.status,
+      );
+      lastSeen = `burst answered ${statuses.join(", ")}`;
+      return statuses.every((status) => status === 200) ? true : undefined;
+    },
+    timeoutMs,
+    everyMs,
+  );
+  return free ? undefined : lastSeen;
+}
+
+/**
+ * Every in-flight request occupies its own Bridge execution environment, so a request that is
+ * judged on time must find warm environments. Sends `CLI_STREAM_SLOTS + 1` overlapping requests; the
+ * extra one is busy-rejected, which is expected, and is the cold busy-page measurement.
+ */
+export async function warmUpBridge(
+  ctx: Ctx,
+  holdMs = 1_500,
+): Promise<{ failure?: string; coldBusyMs?: number }> {
+  const results = await Promise.all(
+    Array.from({ length: CLI_STREAM_SLOTS + 1 }, () =>
+      ctx.http(`/sleep/${holdMs}`).catch((error: Error) => error),
+    ),
+  );
+  const failed = results.filter((result) => result instanceof Error);
+  if (failed.length === results.length)
+    return { failure: `every warm-up request failed: ${failed[0]!.message}` };
+  const cold = results[CLI_STREAM_SLOTS];
+  return cold && !(cold instanceof Error) && cold.status === 503
+    ? { coldBusyMs: cold.elapsedMs }
+    : {};
+}
+
 const scenarios = new WeakMap<Ctx, Map<string, Promise<unknown>>>();
 
 /** Runs a multi-check scenario once per run; every check that shares it reads the same facts. */
