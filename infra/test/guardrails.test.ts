@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Template, Match } from "aws-cdk-lib/assertions";
 import { describe, expect, it } from "vitest";
+import { ResponseAborted } from "../../lambdas/bridge/src/lambda-sink.ts";
 import { TunnelApp } from "../lib/app.ts";
 import { parseDeployConfig } from "../lib/config.ts";
 
@@ -144,7 +145,6 @@ describe("guardrails: alarms", () => {
 
   it.each([
     ["bridge throttles", "Throttles", /^Bridge[0-9A-F]{8}$/],
-    ["bridge errors", "Errors", /^Bridge[0-9A-F]{8}$/],
     ["Auth errors", "Errors", /^Auth[0-9A-F]{8}$/],
     ["lifecycle errors", "Errors", /^Lifecycle[0-9A-F]{8}$/],
   ])("alarms on %s, at one or more over 5 minutes", (_label, metricName, pattern) => {
@@ -158,6 +158,41 @@ describe("guardrails: alarms", () => {
       Threshold: 1,
       ComparisonOperator: "GreaterThanOrEqualToThreshold",
       TreatMissingData: "notBreaching",
+    });
+  });
+
+  describe("bridge errors", () => {
+    const bridgeId = functionId(/^Bridge[0-9A-F]{8}$/);
+    const alarm = resourcesOf(tunnel, "AWS::CloudWatch::Alarm")
+      .map(([, properties]) => properties)
+      .find(
+        (properties) =>
+          JSON.stringify(properties.Metrics ?? []).includes(
+            `"FunctionName","Value":{"Ref":"${bridgeId}"}`,
+          ) && JSON.stringify(properties.Metrics).includes("errors - FILL(aborts, 0)"),
+      );
+
+    it("alarms on Lambda errors minus the responses the bridge aborted on purpose", () => {
+      expect(alarm).toMatchObject({
+        EvaluationPeriods: 1,
+        Threshold: 1,
+        ComparisonOperator: "GreaterThanOrEqualToThreshold",
+        TreatMissingData: "notBreaching",
+      });
+      const used = JSON.stringify(alarm!.Metrics);
+      expect(used).toContain('"Period":600');
+      expect(used).not.toContain('"Period":300');
+      expect(used).toContain('"MetricName":"Errors"');
+      expect(used).toContain('"MetricName":"AbortedResponses"');
+      expect(used).toContain('"Namespace":"AWS/Lambda"');
+      expect(used).toContain('"Namespace":"Tunnel/Bridge"');
+    });
+
+    it("counts only the bridge's own abort, as the runtime logs it", () => {
+      const [, filter] = resourcesOf(tunnel, "AWS::Logs::MetricFilter")[0]!;
+      expect(resourcesOf(tunnel, "AWS::Logs::MetricFilter")).toHaveLength(1);
+      expect(filter.FilterPattern).toBe(`"Invoke Error" "${new ResponseAborted().name}"`);
+      expect(filter.LogGroupName).toBeDefined();
     });
   });
 

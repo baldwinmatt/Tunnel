@@ -1,25 +1,36 @@
 import { FrameType } from "@tunnel/codec";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { visitorEvent } from "./support/events.ts";
 import { OWNER, World, readyTunnel } from "./support/world.ts";
 
 const RECHECK_MS = 30_000;
 const PING_STEP_MS = 10_000;
 
-/** Opens a stream with headers committed and the CLI idle but alive. */
+/** Set once a stream's head is committed; DATA before that is a protocol error. */
+let nextSeq: number | undefined;
+
+beforeEach(() => {
+  nextSeq = undefined;
+});
+
+/** Opens a stream with headers committed and the CLI quiet but alive. */
 async function openStream(world: World, visitor?: string) {
   const headers: Record<string, string> = visitor ? { "x-tunnel-user": visitor } : {};
   const request = world.request(visitorEvent({ headers }));
   await world.settle();
   world.cli.head(200, [["content-type", "text/event-stream"]]);
   await world.settle();
+  nextSeq = 1;
   return request;
 }
 
-/** Passes `ms` with the CLI pinging, so only the re-check can end the stream. */
+/** Passes `ms` with the CLI pinging and sending an event every step, so only the re-check can end the stream. */
 async function pass(world: World, ms: number): Promise<void> {
   for (let elapsed = 0; elapsed < ms; elapsed += PING_STEP_MS) {
     world.cli.send(FrameType.PING, 0);
+    if (nextSeq !== undefined) {
+      world.cli.send(FrameType.DATA, nextSeq++, new TextEncoder().encode("data: e\n\n"));
+    }
     await world.advance(Math.min(PING_STEP_MS, ms - elapsed));
   }
 }
@@ -237,7 +248,7 @@ describe("re-check of an open stream", () => {
     const { done } = await openStream(world);
     world.registryHangs = 1;
     await pass(world, RECHECK_MS);
-    world.cli.send(FrameType.END, 1);
+    world.cli.send(FrameType.END, nextSeq!);
     await world.advanceUntilDone(done);
     world.killed = true;
     world.hungReads.splice(0).forEach((release) => release());

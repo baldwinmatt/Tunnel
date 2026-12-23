@@ -6,7 +6,7 @@ Fill the tables in a copy of this file kept outside the repository (or in the re
 
 ## 1. Scripted checks
 
-1. `deploy-check/run.sh`. It runs every scripted check unattended (add `--fast` to leave out the 880 s cut, the streamed 180 MB case, the 15 minute ingress secret rotation and the capacity gate). Run without `--fast` for a release. Checks that change the stack (kill switch, rotation, `names release --force`, throttling, `tunnel revoke`) run without asking and restore what they changed.
+1. `deploy-check/run.sh`. It runs every scripted check unattended (add `--fast` to leave out the 880 s cut, the streamed over-cap case, the 15 minute ingress secret rotation and the capacity gate). Run without `--fast` for a release. Checks that change the stack (kill switch, rotation, `names release --force`, throttling, `tunnel revoke`) run without asking and restore what they changed.
 2. If any check FAILs the run stops before the manual checks. Fix it and run again. Attach `deploy-check/results/<timestamp>.md`: every FAIL is resolved or recorded as a docs limit and every SKIP has a reason you accept (a SKIP means a prerequisite such as `SIGNING_KEY_STORE_ARN` was missing, so that part was not covered).
 3. The capacity gate runs as the last scripted check and writes `deploy-check/results/capacity-<timestamp>.md`; a failed scenario sends you down the on-failure ladder it prints. `deploy-check/capacity.sh` runs it alone.
 4. Only when all of that passed, `run.sh` asks the manual checks (sections 2 and 3) together at the end. Without a terminal they are left MANUAL and the script says so.
@@ -65,7 +65,7 @@ These cannot be checked offline. `deploy-check/run.sh` asserts the ones marked S
 | Budgets | Scripted: `first-deploy.budget-alerts`. Otherwise: `aws budgets describe-budgets --account-id <account-id>` shows the monthly budget with 50% and 100% alerts | |
 | IoT presence event shape | Scripted: `first-deploy.lifecycle-rule-enabled`. By hand: after `kill -9` of a CLI the lifecycle rule clears presence within the lease; the rule is enabled (`aws iot get-topic-rule`); a stale disconnect leaves a newer generation | |
 | Real 23 h refresh | Manual (section 3): leave a CLI running 24 hours; it reconnects between 23 h and 23.5 h at an idle moment and a Visitor request works afterwards | |
-| Function URL streaming: write drains, keepalive passes through unbuffered, a departing Visitor fires `close` | Scripted: `baseline.sse`, `streams.quiet-sse`, `streams.tab-close` and `streams.slow-viewer` pass | |
+| Function URL streaming: write drains, keepalive passes through unbuffered, a departing Visitor may fire `close` (best effort: the Origin request stops and the slot frees within the 120 s idle ceiling plus margin either way) | Scripted: `baseline.sse`, `streams.quiet-sse`, `streams.tab-close` and `streams.slow-viewer` pass | |
 | `HEAD https://<TUNNEL_DOMAIN>/` result that `tunnel status` expects | Scripted: `first-deploy.cli-status`. Otherwise: `tunnel status` shows the stack reachable | |
 | CloudFront normalisation of `//` and `..` before behaviour match | Scripted: `first-deploy.path-normalisation` (odd paths without a Session never reach the Origin). Otherwise: `curl -s -o /dev/null -w '%{http_code}\n' --path-as-is 'https://<TUNNEL_DOMAIN>//_tunnel/grant'` and a `..` variant never reach the bridge | |
 

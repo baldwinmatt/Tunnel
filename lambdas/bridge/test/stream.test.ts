@@ -1,5 +1,6 @@
 import { FrameType, decodeAck } from "@tunnel/codec";
 import { describe, expect, it } from "vitest";
+import { IDLE_CEILING_MS, MAX_RESPONSE_BYTES } from "../src/limits.ts";
 import { visitorEvent } from "./support/events.ts";
 import { RecordingSink } from "./support/sink.ts";
 import { World } from "./support/world.ts";
@@ -284,12 +285,13 @@ describe("deadlines and liveness", () => {
     const world = new World();
     const { sink, done } = await start(world);
     world.cli.head(200);
-    for (let ping = 0; ping < 10; ping++) {
+    for (let ping = 1; ping <= 10; ping++) {
       await world.advance(15_000);
       world.cli.send(FrameType.PING, 0);
+      if (ping % 4 === 0) world.cli.send(FrameType.DATA, ping / 4, text("."));
     }
     expect(sink.destroyed).toBe(false);
-    world.cli.send(FrameType.END, 1);
+    world.cli.send(FrameType.END, 3);
     await world.advanceUntilDone(done);
     expect(sink.ended).toBe(true);
   });
@@ -309,9 +311,11 @@ describe("deadlines and liveness", () => {
     const { sink, done } = await start(world);
     world.cli.head(200);
     const begun = world.scheduler.now();
+    let seq = 1;
     while (world.scheduler.now() - begun + 15_000 < 880_000) {
       await world.advance(15_000);
       world.cli.send(FrameType.PING, 0);
+      world.cli.send(FrameType.DATA, seq++, text("."));
     }
     expect(sink.ended).toBe(false);
     await world.advanceUntilDone(done);
@@ -322,18 +326,71 @@ describe("deadlines and liveness", () => {
   });
 });
 
-describe("response size", () => {
-  it("answers an error page, not headers, for a declared length over 180 MB", async () => {
+describe("the idle ceiling", () => {
+  it("aborts a started response that gets no DATA for 120 s although PINGs keep arriving", async () => {
     const world = new World();
     const { sink, done } = await start(world);
-    world.cli.head(200, [["content-length", String(181 * 1024 * 1024)]]);
+    world.cli.head(200);
+    world.cli.send(FrameType.DATA, 1, text("a"));
+    await world.settle();
+    const lastData = world.scheduler.now();
+    while (!sink.destroyed && world.scheduler.now() - lastData < 2 * IDLE_CEILING_MS) {
+      await world.advance(15_000);
+      world.cli.send(FrameType.PING, 0);
+    }
+    await world.advanceUntilDone(done);
+
+    expect(world.scheduler.now() - lastData).toBe(IDLE_CEILING_MS);
+    expect(sink.destroyed).toBe(true);
+    expect(world.logs[0]!.closeReason).toBe("idle_ceiling");
+    expect(world.cli.framesOfType(FrameType.CANCEL)).toHaveLength(1);
+  });
+
+  it("is measured from the head when no DATA follows it", async () => {
+    const world = new World();
+    const { sink, done } = await start(world);
+    world.cli.head(200);
+    await world.settle();
+    const headAt = world.scheduler.now();
+    while (!sink.destroyed) {
+      await world.advance(15_000);
+      world.cli.send(FrameType.PING, 0);
+    }
+    await world.advanceUntilDone(done);
+
+    expect(world.scheduler.now() - headAt).toBe(IDLE_CEILING_MS);
+  });
+
+  it("starts over with every DATA frame", async () => {
+    const world = new World();
+    const { sink } = await start(world);
+    world.cli.head(200);
+    for (let seq = 1; seq <= 4; seq++) {
+      for (let ping = 0; ping < 7; ping++) {
+        await world.advance(15_000);
+        world.cli.send(FrameType.PING, 0);
+      }
+      world.cli.send(FrameType.DATA, seq, text("a"));
+    }
+    await world.settle();
+
+    expect(sink.destroyed).toBe(false);
+    expect(sink.ended).toBe(false);
+  });
+});
+
+describe("response size", () => {
+  it("answers an error page, not headers, for a declared length over the response cap", async () => {
+    const world = new World();
+    const { sink, done } = await start(world);
+    world.cli.head(200, [["content-length", String(MAX_RESPONSE_BYTES + 1)]]);
     await world.advanceUntilDone(done);
     expect(sink.head?.status).toBe(502);
     expect(sink.text()).toBe("PAGE:error");
     expect(world.cli.framesOfType(FrameType.CANCEL)).toHaveLength(1);
   });
 
-  it("aborts a streamed response that passes 180 MB", async () => {
+  it("aborts a streamed response that passes the response cap", async () => {
     const world = new World({
       broker: { limits: { maxPublishesPerSec: Infinity, maxBytesPerSec: Infinity } },
     });
@@ -347,7 +404,7 @@ describe("response size", () => {
     }
     await world.advanceUntilDone(done);
     expect(sink.destroyed).toBe(true);
-    expect(sink.body().length).toBeLessThanOrEqual(180 * 1024 * 1024);
+    expect(sink.body().length).toBeLessThanOrEqual(MAX_RESPONSE_BYTES);
     expect(world.logs[0]!.closeReason).toBe("size_limit");
   });
 });
