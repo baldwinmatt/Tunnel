@@ -91,7 +91,7 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
   let killed = false;
   const scheduler = acceleratedScheduler(options.speedup);
   const opened: BridgeTransport[] = [];
-  const connect = createTransportCache(async () => {
+  const transports = createTransportCache(async () => {
     const transport = withFaults(
       await createMqttTransport({
         endpoint: "iot.example.test",
@@ -117,7 +117,8 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
       read: async (name) => ({ tunnel: name === options.name ? tunnel : undefined, killed }),
     },
     pages: createPageStore(async () => ({}), scheduler),
-    connect,
+    connect: transports.connect,
+    release: transports.release,
     scheduler,
     randomBytes: (length) => randomBytes(length),
     log: (line) => logs.push(line),

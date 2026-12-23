@@ -32,6 +32,11 @@ export const RECHECK_READ_TIMEOUT_MS = 5_000;
 export const RECHECK_MAX_CONSECUTIVE_FAILURES = 3;
 export const MAX_STREAM_DURATION_MS = 880_000;
 /**
+ * How long past the 880 s clean cut an invocation may run. The stream's own deadline normally ends it
+ * first; this bounds an invocation whose cause of hanging nobody foresaw, well inside the 900 s timeout.
+ */
+export const HANDLER_CEILING_GRACE_MS = 5_000;
+/**
  * A started response with no DATA from the CLI for this long is aborted. PING and ACK do not count: a CLI
  * whose Origin request is still open sends them forever, so only DATA shows the response is going anywhere.
  */

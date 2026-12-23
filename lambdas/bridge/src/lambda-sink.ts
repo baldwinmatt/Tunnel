@@ -1,9 +1,13 @@
 import type { Writable } from "node:stream";
 import type { ResponseSink, ResponseStart } from "./ports.ts";
 
+export interface InvocationContext {
+  callbackWaitsForEmptyEventLoop: boolean;
+}
+
 interface AwsLambdaGlobal {
   streamifyResponse<Event>(
-    handler: (event: Event, responseStream: Writable) => Promise<void>,
+    handler: (event: Event, responseStream: Writable, context: InvocationContext) => Promise<void>,
   ): unknown;
   HttpResponseStream: {
     from(stream: Writable, metadata: Record<string, unknown>): Writable;
@@ -49,6 +53,7 @@ export function createLambdaSink(responseStream: Writable): LambdaSink {
   let started = false;
   let viewerGone = false;
   let aborted = false;
+  let ended = false;
   // A Visitor or CloudFront dropping mid-stream surfaces as 'error' (`socket hang up`); an 'error' event
   // with no listener is an uncaught exception that kills the execution environment. This listener exists
   // from creation so the event is never fatal, even before anyone calls `onClose`; `onClose` also listens
@@ -61,6 +66,7 @@ export function createLambdaSink(responseStream: Writable): LambdaSink {
   });
   return {
     start(head: ResponseStart) {
+      if (ended) return;
       started = true;
       stream = awslambda.HttpResponseStream.from(responseStream, {
         statusCode: head.status,
@@ -68,12 +74,16 @@ export function createLambdaSink(responseStream: Writable): LambdaSink {
         cookies: head.cookies,
       });
     },
+    // After `end` nothing more may reach the runtime; the handler ends a response whose request is
+    // still running, and that request's late writes must neither throw nor reject.
     write(chunk) {
+      if (ended) return Promise.resolve();
       return new Promise((resolve, reject) => {
         stream.write(chunk, (error) => (error ? reject(error) : resolve()));
       });
     },
     end() {
+      ended = true;
       stream.end();
     },
     // The runtime's stream must never be destroyed on a failure: that rejects its internal response
