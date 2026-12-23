@@ -4,14 +4,16 @@ A personal authenticated tunnel on AWS. A Rust CLI serves a local Origin as a na
 
 ## Quick start
 
-```
-npm ci
-cp deploy.config.example.json infra/deploy.config.json   # your own values; gitignored
-npm run format:check && npm run typecheck && npm test
-cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-```
+1. Install and run the gates:
 
-Deploying is a local, hand-run procedure: [docs/runbooks.md](docs/runbooks.md#first-deploy). Then `tunnel init --outputs <file>`, `tunnel login`, `tunnel <port>`.
+   ```
+   npm ci
+   npm run format:check && npm run typecheck && npm test
+   cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+   ```
+
+2. Deploy from your own machine. Copy `deploy.config.example.json` to `infra/deploy.config.json` (your own values; gitignored), then follow [docs/runbooks.md](docs/runbooks.md#first-deploy).
+3. Run `tunnel init --outputs <file>`, `tunnel login`, then `tunnel <port>`.
 
 Downloads are capped at 10 MB: [docs/known-limits.md](docs/known-limits.md).
 

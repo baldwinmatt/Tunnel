@@ -11,7 +11,7 @@ Deploys are local only; CI has no AWS credentials. The ordered procedure (prereq
 
 ## Guardrails
 
-Deployed with the `Tunnel` stack: the monthly Budget (default $20, alerts at 50% and 100%), one SNS topic with an email subscription to `budgetRecipient` that **does nothing until you confirm it**, alarms for bridge throttles and errors, and the IoT lifecycle-event rule (enabled). CloudFront standard logging v2 goes to a private bucket with a 30-day lifecycle in the `TunnelEdgeLogs` stack. Nothing acts on its own; every guardrail only notifies. See [docs/runbooks.md](docs/runbooks.md).
+Deployed with the `Tunnel` stack: the monthly Budget (default $20, alerts at 50% and 100%), one SNS topic with an email subscription to `budgetRecipient` that **does nothing until you confirm it**, alarms for bridge throttles and errors, and the IoT lifecycle-event rule (enabled). CloudFront standard logging v2 goes to a private bucket with a 30-day lifecycle in the `TunnelEdgeLogs` stack. Nothing acts on its own; every guardrail only notifies. See [docs/runbooks.md](runbooks.md).
 
 ## Bridge ingress
 
