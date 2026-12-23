@@ -58,14 +58,14 @@ describe("evaluateScenario", () => {
     expect(verdict.failures[0]).toMatch(/stall of 5100 ms/);
   });
 
-  it("fails on any seq gap", () => {
+  it("fails on any short, corrupted or failed transfer", () => {
     const verdict = evaluateScenario({
       traces: [healthy],
       seqGaps: 1,
       ninth: { rejectedAfterMs: 10 },
       shortRequestMs: undefined,
     });
-    expect(verdict.failures.join()).toMatch(/seq gap/);
+    expect(verdict.failures.join()).toMatch(/1 transfer\(s\) arrived short/);
   });
 
   it("fails when the 9th request was admitted or rejected too slowly", () => {

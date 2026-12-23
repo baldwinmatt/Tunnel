@@ -18,6 +18,8 @@ export interface Fixture {
     requests: number;
     /** Requests whose client went away before the response finished. */
     closedEarly: { path: string; atMs: number }[];
+    /** Every request that is over, whether the response finished or the client went away first. */
+    ended: { path: string; atMs: number; early: boolean }[];
   };
   stop(): Promise<void>;
 }
@@ -26,15 +28,16 @@ const CHUNK_BYTES = 64 * 1024;
 const page = readFileSync(fileURLToPath(new URL("./page.html", import.meta.url)));
 
 export async function startFixture(options: { id: string; port: number }): Promise<Fixture> {
-  const state: Fixture["state"] = { requests: 0, closedEarly: [] };
+  const state: Fixture["state"] = { requests: 0, closedEarly: [], ended: [] };
   const sockets = new Set<import("node:net").Socket>();
   const server = createServer((request, response) => {
     state.requests++;
     const url = new URL(request.url ?? "/", "http://fixture.invalid");
     response.on("close", () => {
-      if (!response.writableFinished) {
-        state.closedEarly.push({ path: url.pathname, atMs: Date.now() });
-      }
+      const early = !response.writableFinished;
+      const atMs = Date.now();
+      if (early) state.closedEarly.push({ path: url.pathname, atMs });
+      state.ended.push({ path: url.pathname, atMs, early });
     });
     route(options.id, request, response, url).catch(() => response.destroy());
   });
@@ -179,7 +182,10 @@ async function cut(response: ServerResponse): Promise<void> {
   response.destroy();
 }
 
-/** `first` ms to the first event, then one every `interval` ms; `count=0` never ends. */
+/**
+ * `first` ms to the first event, then one every `interval` ms; `count=0` never ends. With `hold=1`
+ * the response stays open and silent after the last event until the client goes away.
+ */
 async function events(response: ServerResponse, url: URL): Promise<void> {
   const interval = Number(url.searchParams.get("interval") ?? 1000);
   const first = Number(url.searchParams.get("first") ?? 0);
@@ -191,6 +197,7 @@ async function events(response: ServerResponse, url: URL): Promise<void> {
     if (response.destroyed) return;
     response.write(`id: ${sent}\ndata: tick ${sent}\n\n`);
   }
+  if (url.searchParams.get("hold") === "1") return;
   response.end();
 }
 

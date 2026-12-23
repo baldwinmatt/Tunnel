@@ -55,7 +55,10 @@ export function evaluateScenario(measured: ScenarioMeasurements): Verdict {
       failures.push(`stream ${index + 1}: stall of ${longestGapMs} ms (limit ${MAX_STALL_MS} ms)`);
     }
   });
-  if (measured.seqGaps > 0) failures.push(`${measured.seqGaps} seq gap(s) or silent drop(s)`);
+  if (measured.seqGaps > 0)
+    failures.push(
+      `${measured.seqGaps} transfer(s) arrived short, corrupted or failed, or a stream ended early, or the CLI printed a warning`,
+    );
 
   if (measured.ninth) {
     const { rejectedAfterMs } = measured.ninth;

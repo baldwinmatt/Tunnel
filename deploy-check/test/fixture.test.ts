@@ -75,6 +75,28 @@ describe("fixture Origin", () => {
     expect(fixture.state.closedEarly.map((entry) => entry.path)).toContain("/sse");
   });
 
+  it("holds a quiet SSE response open after its last event until the client leaves", async () => {
+    const before = fixture.state.ended.length;
+    const controller = new AbortController();
+    const response = await fetch(url("/sse?count=1&hold=1"), { signal: controller.signal });
+    const reader = response.body!.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 1");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fixture.state.ended.length).toBe(before);
+    controller.abort();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fixture.state.ended.slice(before)).toMatchObject([{ path: "/sse", early: true }]);
+  });
+
+  it("records a finished response as ended, not early", async () => {
+    const before = fixture.state.ended.length;
+    await (await fetch(url("/status/200"))).text();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(fixture.state.ended.slice(before)).toMatchObject([
+      { path: "/status/200", early: false },
+    ]);
+  });
+
   it("serves the browser fidelity page", async () => {
     const page = await (await fetch(url("/"))).text();
     expect(page).toContain("multipart/form-data");
