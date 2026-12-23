@@ -13,24 +13,11 @@ export const handler = awslambda.streamifyResponse<FunctionUrlEvent>(
     // handle would then pin the invocation to the function timeout.
     context.callbackWaitsForEmptyEventLoop = false;
     const sink = createLambdaSink(responseStream);
-    try {
-      await withinCeiling(handleVisitorRequest(event, sink, deps), () => sink.end());
-    } finally {
-      await releaseQuietly();
-    }
+    await withinCeiling(handleVisitorRequest(event, sink, deps), () => sink.end());
     // After the bridge has logged and cancelled the CLI: the throw hands the invocation to the runtime.
     sink.throwIfAborted();
   },
 );
-
-/** The release is cleanup: its failure must not replace the request's own outcome. */
-async function releaseQuietly(): Promise<void> {
-  try {
-    await deps.release();
-  } catch {
-    // Nothing is left to do for a connection that cannot be closed.
-  }
-}
 
 /**
  * Settles with `work`, or runs `onCeiling` and resolves when the ceiling passes first. Before the head was

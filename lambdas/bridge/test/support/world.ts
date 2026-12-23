@@ -248,7 +248,6 @@ export class World {
   registryHangs = 0;
   readonly hungReads: (() => void)[] = [];
   connects = 0;
-  releases = 0;
   /** One entry per `connect` call: whether a fresh connection was demanded. */
   readonly connectCalls: boolean[] = [];
   connectDelayMs = 0;
@@ -339,10 +338,6 @@ export class World {
           throw new Error("connect failed");
         }
         return transport;
-      },
-      release: () => {
-        this.releases += 1;
-        return Promise.resolve();
       },
       scheduler: this.scheduler,
       randomBytes: (length) => {

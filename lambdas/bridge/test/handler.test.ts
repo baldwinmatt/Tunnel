@@ -110,52 +110,6 @@ describe("the Lambda handler", () => {
     expect(context.callbackWaitsForEmptyEventLoop).toBe(false);
   });
 
-  describe("releases the broker connection before the invocation settles", () => {
-    it("after a response that completed", async () => {
-      const world = new World();
-      const { outcome } = await serveUntilHead(world, new ResponseStream());
-      world.cli.send(FrameType.END, 1);
-      await world.advance(1_000);
-
-      await expect(outcome).resolves.toBe("resolved");
-      expect(world.releases).toBe(1);
-    });
-
-    it("after a response that aborted", async () => {
-      const world = new World();
-      const { outcome } = await serveUntilHead(world, new ResponseStream());
-      world.cli.error("internal");
-      await world.advance(1_000);
-
-      await expect(outcome).resolves.toBe("response aborted");
-      expect(world.releases).toBe(1);
-    });
-
-    it("after the Visitor left mid-stream", async () => {
-      const world = new World();
-      const responseStream = new ResponseStream();
-      const { outcome } = await serveUntilHead(world, responseStream);
-      responseStream.destroy(new Error("socket hang up"));
-      await world.advance(1_000);
-
-      await expect(outcome).resolves.toBe("resolved");
-      expect(world.releases).toBe(1);
-    });
-
-    it("after the head deadline passed with no response head", async () => {
-      const world = new World();
-      const handler = await loadHandler(world);
-      const outcome = handler(visitorEvent(), new ResponseStream(), invocationContext()).then(
-        () => "resolved",
-        (error: Error) => error.message,
-      );
-      await world.advance(60_000);
-
-      await expect(outcome).resolves.toBe("resolved");
-      expect(world.releases).toBe(1);
-    });
-  });
-
   describe("the handler ceiling", () => {
     it("ends an invocation whose request never settles, a few seconds after the 880 s cut", async () => {
       const world = new World();
@@ -173,7 +127,6 @@ describe("the Lambda handler", () => {
 
       await outcome;
       expect(responseStream.writableEnded).toBe(true);
-      expect(world.releases).toBe(1);
     });
 
     it("drops what the abandoned request writes after the ceiling", async () => {
