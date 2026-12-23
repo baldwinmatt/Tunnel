@@ -12,7 +12,7 @@ import {
   type StreamTrace,
 } from "./lib/stats.ts";
 import type { LiveResponse } from "./lib/http.ts";
-import { untilSlotsFree, warmUpBridge } from "./checks/support.ts";
+import { untilSlotsFree, untilStable, warmUpBridge } from "./checks/support.ts";
 
 const MIB = 1024 * 1024;
 const SSE = { accept: "text/event-stream" };
@@ -23,6 +23,8 @@ const SSE_EVENTS = QUIET_SSE_MS / SSE_INTERVAL_MS + 2;
 const DOWNLOAD_TIMEOUT_MS = 360_000;
 /** How long (d) waits for every Bridge slot to be free before it starts. */
 const SLOTS_FREE_WAIT_MS = 120_000;
+/** How long (a) waits for the freshly minted Session to be accepted everywhere before it starts. */
+const STABLE_WAIT_MS = 120_000;
 const SLOW_VIEWER_BYTES_PER_SECOND = 50 * 1024;
 
 interface Outcome {
@@ -240,9 +242,9 @@ async function scenarioD(ctx: Ctx, slotsFreeWaitMs: number): Promise<Outcome> {
 
 export async function runCapacity(
   ctx: Ctx,
-  options: { slotsFreeWaitMs?: number } = {},
+  options: { slotsFreeWaitMs?: number; stableWaitMs?: number } = {},
 ): Promise<ScenarioReport[]> {
-  const { slotsFreeWaitMs = SLOTS_FREE_WAIT_MS } = options;
+  const { slotsFreeWaitMs = SLOTS_FREE_WAIT_MS, stableWaitMs = STABLE_WAIT_MS } = options;
   const serving = await ctx.serving();
   // The 1 s short-request bound is the warm-path guarantee; the cold busy page's time is information.
   await warmUp(ctx, "the scenarios");
@@ -253,13 +255,23 @@ export async function runCapacity(
     ["(d) 1 slow viewer plus 7 healthy streams", (ctx) => scenarioD(ctx, slotsFreeWaitMs)],
   ];
   const reports: ScenarioReport[] = [];
-  for (const [name, scenario] of scenarios) {
+  for (const [index, [name, scenario]] of scenarios.entries()) {
     ctx.say(`running ${name}`);
     const warningsBefore = cliWarnings(serving.cli.lines);
     let report: ScenarioReport;
     try {
       // Earlier checks (revoke, secret rotation) replace the signing key, so a Session cached from before them is refused.
       ctx.forgetSessions();
+      if (index === 0) {
+        const unstable = await untilStable(ctx, {
+          timeoutMs: stableWaitMs,
+          everyMs: Math.min(500, stableWaitMs),
+        });
+        if (unstable)
+          throw new Error(
+            `requests were not accepted consistently before the scenario: ${unstable}`,
+          );
+      }
       const outcome = await scenario(ctx);
       outcome.measured.seqGaps += cliWarnings(serving.cli.lines) - warningsBefore;
       report = { name, verdict: evaluateScenario(outcome.measured), detail: outcome.detail };

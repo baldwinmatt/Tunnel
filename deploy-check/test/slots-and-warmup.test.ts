@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { untilSlotsFree, warmUpBridge } from "../checks/support.ts";
+import { untilSlotsFree, untilStable, warmUpBridge } from "../checks/support.ts";
 import type { Ctx } from "../lib/ctx.ts";
 
 const reply = (status: number, elapsedMs = 10) => ({ status, elapsedMs });
@@ -22,7 +22,30 @@ describe("untilSlotsFree", () => {
     const ctx = ctxWith(async () => reply(503));
     const outcome = untilSlotsFree(ctx, 10_000);
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(await outcome).toMatch(/503/);
+    expect(await outcome).toMatch(/503.*\d+ of \d+ bursts were refused/);
+  });
+});
+
+describe("untilStable", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("restarts the count at a refusal and succeeds after enough 200s in a row", async () => {
+    vi.useFakeTimers();
+    const statuses = [200, 200, 401, 200, 200, 200];
+    const ctx = ctxWith(async () => reply(statuses.shift() ?? 200));
+    const outcome = untilStable(ctx, { consecutive: 3, timeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await outcome).toBeUndefined();
+    expect(statuses).toEqual([]);
+  });
+
+  it("names the last answer when requests never settle", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const ctx = ctxWith(async () => reply(calls++ % 2 === 0 ? 200 : 401));
+    const outcome = untilStable(ctx, { consecutive: 3, timeoutMs: 5_000 });
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(await outcome).toMatch(/401; never saw 3 consecutive 200s/);
   });
 });
 
