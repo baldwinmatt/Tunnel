@@ -2,6 +2,7 @@
 name = "tunnel-proto"
 version = "0.1.0"
 edition.workspace = true
+license.workspace = true
 description = "Tunnel wire protocol: frames, CBOR heads, sequencing, send scheduling and admission caps. No I/O."
 publish.workspace = true
 

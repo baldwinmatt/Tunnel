@@ -17,6 +17,10 @@ A personal authenticated tunnel on AWS. A Rust CLI serves a local Origin as a na
 
 Downloads are capped at 10 MB: [docs/known-limits.md](docs/known-limits.md).
 
+## License
+
+Apache-2.0; see [LICENSE](LICENSE).
+
 ## Layout
 
 ```
