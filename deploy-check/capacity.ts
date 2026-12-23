@@ -198,18 +198,26 @@ async function readSlowly(live: LiveResponse, isDone: () => boolean): Promise<nu
  * A write completes when the Lambda runtime accepts the chunk, so a slow viewer is not noticed: what
  * it received is printed, not judged, and its pace is bounded by the CLI's per-connection pacing.
  */
+async function warmUp(ctx: Ctx, before: string): Promise<void> {
+  const warm = await warmUpBridge(ctx);
+  if (warm.failure) ctx.say(`warm-up failed, ${before} will show why: ${warm.failure}`);
+  if (warm.coldBusyMs !== undefined)
+    ctx.say(`cold busy page before ${before}: ${warm.coldBusyMs} ms (not judged)`);
+}
+
 async function scenarioD(ctx: Ctx, slotsFreeWaitMs: number): Promise<Outcome> {
   const held = await untilSlotsFree(ctx, slotsFreeWaitMs, {
     everyMs: Math.min(5_000, slotsFreeWaitMs),
   });
   if (held) throw new Error(`the Bridge slots were not all free before the scenario: ${held}`);
-  const slow = await ctx.stream(`/bytes/${40 * MIB}`, { timeoutMs: DOWNLOAD_TIMEOUT_MS });
+  await warmUp(ctx, "the 9th request");
+  const slow = await ctx.stream(`/bytes/${9 * MIB}`, { timeoutMs: DOWNLOAD_TIMEOUT_MS });
   let healthyDone = false;
   const slowRead = readSlowly(slow, () => healthyDone).then(
     (bytes) => `read ${bytes} bytes`,
     (error: Error) => `failed: ${error.message}`,
   );
-  const healthy = Array.from({ length: 7 }, () => download(ctx, 10 * MIB));
+  const healthy = Array.from({ length: 7 }, () => download(ctx, 9 * MIB));
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   const ninth = await ctx.http("/echo").catch((error: Error) => error);
   const results = await Promise.all(healthy);
@@ -237,10 +245,7 @@ export async function runCapacity(
   const { slotsFreeWaitMs = SLOTS_FREE_WAIT_MS } = options;
   const serving = await ctx.serving();
   // The 1 s short-request bound is the warm-path guarantee; the cold busy page's time is information.
-  const warm = await warmUpBridge(ctx);
-  if (warm.failure) ctx.say(`warm-up failed, the scenarios will show why: ${warm.failure}`);
-  if (warm.coldBusyMs !== undefined)
-    ctx.say(`cold busy page before the scenarios: ${warm.coldBusyMs} ms (not judged)`);
+  await warmUp(ctx, "the scenarios");
   const scenarios: [string, (ctx: Ctx) => Promise<Outcome>][] = [
     ["(a) 2 uploads of 4 MB plus short requests", scenarioA],
     ["(b) 6 simultaneous 5 MB downloads", scenarioB],
@@ -253,6 +258,8 @@ export async function runCapacity(
     const warningsBefore = cliWarnings(serving.cli.lines);
     let report: ScenarioReport;
     try {
+      // Earlier checks (revoke, secret rotation) replace the signing key, so a Session cached from before them is refused.
+      ctx.forgetSessions();
       const outcome = await scenario(ctx);
       outcome.measured.seqGaps += cliWarnings(serving.cli.lines) - warningsBefore;
       report = { name, verdict: evaluateScenario(outcome.measured), detail: outcome.detail };

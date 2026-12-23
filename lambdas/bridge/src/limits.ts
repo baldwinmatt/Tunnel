@@ -4,7 +4,7 @@ export const SUPPORTED_PROTOCOL_VERSION = 1;
 
 export const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
 /** Long downloads are best-effort: Function URLs truncate a streamed response silently past their quota. */
-export const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
+export const MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 
 /** Content frames the bridge may have unacknowledged while uploading. */
 export const SEND_WINDOW = 4;

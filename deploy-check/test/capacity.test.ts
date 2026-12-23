@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { runCapacity } from "../capacity.ts";
 import type { Ctx } from "../lib/ctx.ts";
 
+const forgetSessions = vi.fn();
+
 function brokenCtx(): Ctx {
   const failure = () => Promise.reject(new Error("connection refused"));
   return {
@@ -9,6 +11,7 @@ function brokenCtx(): Ctx {
     stream: failure,
     http: failure,
     say: vi.fn(),
+    forgetSessions,
   } as unknown as Ctx;
 }
 
@@ -16,6 +19,7 @@ describe("runCapacity when every request fails", () => {
   it("reports each scenario as failed with the error, and does not throw or leave a rejection behind", async () => {
     const reports = await runCapacity(brokenCtx(), { slotsFreeWaitMs: 1 });
     expect(reports).toHaveLength(4);
+    expect(forgetSessions).toHaveBeenCalledTimes(4);
     for (const report of reports) {
       expect(report.verdict.pass).toBe(false);
       expect(report.verdict.failures.join(" ")).toMatch(
