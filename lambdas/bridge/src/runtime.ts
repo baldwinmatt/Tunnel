@@ -33,8 +33,8 @@ function required(env: NodeJS.ProcessEnv, name: string): string {
 }
 
 /**
- * Wires the real AWS clients. One MQTT connection serves every invocation of an execution environment
- * (Lambda runs one at a time) and is replaced when it drops.
+ * Wires the real AWS clients. The MQTT connection is opened on demand and released when the invocation
+ * ends, because an open socket keeps the runtime from completing the invocation.
  */
 export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
   const region = required(env, "AWS_REGION");
@@ -42,7 +42,7 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
   const credentials = fromEnv();
   let firstInvocation = true;
 
-  const connect = createTransportCache(
+  const transports = createTransportCache(
     () =>
       createMqttTransport({
         endpoint: iotEndpoint,
@@ -80,7 +80,8 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
       required(env, "TABLE_NAME"),
     ),
     pages,
-    connect,
+    connect: transports.connect,
+    release: transports.release,
     scheduler: systemScheduler,
     randomBytes: (length) => randomBytes(length),
     log: (line) => console.log(JSON.stringify(line)),

@@ -29,7 +29,10 @@ describe("a half-dead connection cannot hold up the Visitor", () => {
     const healthy = await wrap(world, {});
     const opened = [stale, healthy];
     const deps = world.deps();
-    deps.connect = createTransportCache(() => Promise.resolve(opened.shift()!), world.scheduler);
+    deps.connect = createTransportCache(
+      () => Promise.resolve(opened.shift()!),
+      world.scheduler,
+    ).connect;
 
     const sink = new RecordingSink();
     const done = handleVisitorRequest(visitorEvent(), sink, deps);

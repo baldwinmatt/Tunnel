@@ -1,9 +1,13 @@
 import type { Writable } from "node:stream";
 import type { ResponseSink, ResponseStart } from "./ports.ts";
 
+export interface InvocationContext {
+  callbackWaitsForEmptyEventLoop: boolean;
+}
+
 interface AwsLambdaGlobal {
   streamifyResponse<Event>(
-    handler: (event: Event, responseStream: Writable) => Promise<void>,
+    handler: (event: Event, responseStream: Writable, context: InvocationContext) => Promise<void>,
   ): unknown;
   HttpResponseStream: {
     from(stream: Writable, metadata: Record<string, unknown>): Writable;

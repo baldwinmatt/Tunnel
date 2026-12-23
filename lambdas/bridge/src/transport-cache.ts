@@ -2,17 +2,23 @@ import { CLEANUP_TIMEOUT_MS } from "./limits.ts";
 import type { BridgeTransport, Scheduler } from "./ports.ts";
 import { settleWithin } from "./timers.ts";
 
+export interface TransportCache {
+  connect(fresh?: boolean): Promise<BridgeTransport>;
+  /** Closes and forgets the cached connection, waiting no longer than the cleanup budget. */
+  release(): Promise<void>;
+}
+
 /**
- * One MQTT connection per execution environment. A thawed environment may hold a connection IoT Core
- * dropped while it was frozen, so the cache is checked for liveness on every use, not only on `close`.
+ * One MQTT connection, shared by whoever calls `connect` until `release`. A thawed environment may hold a
+ * connection IoT Core dropped while it was frozen, so the cache is checked for liveness on every use.
  */
 export function createTransportCache(
   open: () => Promise<BridgeTransport>,
   scheduler: Scheduler,
-): (fresh?: boolean) => Promise<BridgeTransport> {
+): TransportCache {
   let cached: Promise<BridgeTransport> | undefined;
 
-  return async (fresh = false) => {
+  const connect = async (fresh = false) => {
     if (cached) {
       const previous = await cached.catch(() => undefined);
       if (!fresh && previous?.isConnected()) return previous;
@@ -27,4 +33,12 @@ export function createTransportCache(
     });
     return opening;
   };
+
+  const release = async () => {
+    const previous = await cached?.catch(() => undefined);
+    cached = undefined;
+    if (previous) await settleWithin(scheduler, CLEANUP_TIMEOUT_MS, previous.close());
+  };
+
+  return { connect, release };
 }
