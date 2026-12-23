@@ -14,6 +14,7 @@ import {
   ACK_EVERY_FRAMES,
   ACK_WAIT_MS,
   CLEANUP_TIMEOUT_MS,
+  IDLE_CEILING_MS,
   MAX_RESPONSE_BYTES,
   MAX_STREAM_DURATION_MS,
   MIN_PUBLISH_INTERVAL_MS,
@@ -66,6 +67,7 @@ export type CloseReason =
   | "head_timeout"
   | "request_body_timeout"
   | "silence"
+  | "idle_ceiling"
   | "gap_timeout"
   | "lost_frame"
   | "bad_frame"
@@ -288,6 +290,14 @@ export class BridgeStream {
     );
   }
 
+  private restartIdleTimer(): void {
+    this.timers.start(
+      "idle",
+      IDLE_CEILING_MS,
+      () => void this.finish("idle_ceiling", RESPONSES.timeout),
+    );
+  }
+
   private schedulePing(): void {
     this.timers.start("ping", PING_INTERVAL_MS, () => {
       // A lost PING only risks the CLI's lease; the next one is 15 s away and the lease is 45 s.
@@ -377,6 +387,7 @@ export class BridgeStream {
       case FrameType.DATA:
       case FrameType.END:
         this.timers.stop("ack");
+        if (frame.type === FrameType.DATA && this.committed) this.restartIdleTimer();
         this.onContent({ type: frame.type, seq: frame.seq, payload: frame.payload.slice() });
         break;
     }
@@ -501,6 +512,7 @@ export class BridgeStream {
     this.outcome.status = head.status;
     this.keepaliveEligible = isKeepaliveEligible(toResponseStart(head).headers);
     this.armKeepalive();
+    this.restartIdleTimer();
     await this.countDrained(item.seq);
   }
 

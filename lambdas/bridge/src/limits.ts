@@ -3,8 +3,8 @@
 export const SUPPORTED_PROTOCOL_VERSION = 1;
 
 export const MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024;
-/** Function URLs truncate silently past about 190 MB. */
-export const MAX_RESPONSE_BYTES = 180 * 1024 * 1024;
+/** Long downloads are best-effort: Function URLs truncate a streamed response silently past their quota. */
+export const MAX_RESPONSE_BYTES = 50 * 1024 * 1024;
 
 /** Content frames the bridge may have unacknowledged while uploading. */
 export const SEND_WINDOW = 4;
@@ -31,6 +31,11 @@ export const RECHECK_INTERVAL_MS = 30_000;
 export const RECHECK_READ_TIMEOUT_MS = 5_000;
 export const RECHECK_MAX_CONSECUTIVE_FAILURES = 3;
 export const MAX_STREAM_DURATION_MS = 880_000;
+/**
+ * A started response with no DATA from the CLI for this long is aborted. PING and ACK do not count: a CLI
+ * whose Origin request is still open sends them forever, so only DATA shows the response is going anywhere.
+ */
+export const IDLE_CEILING_MS = 120_000;
 
 export const BUSY_RETRY_AFTER_SECONDS = 2;
 /** Cleanup on a connection that may be half-dead must never hold up the Visitor's request for longer. */

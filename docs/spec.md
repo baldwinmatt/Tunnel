@@ -14,7 +14,7 @@ This spec is self-contained and build-ready. Where a later decision refined an e
 - HTTP and HTTPS to Visitors, plus SSE. Origin side is plain HTTP.
 - One Owner, an Allow-list of Visitors, and a per-Tunnel visitor list.
 - macOS and Ubuntu CLI, foreground only.
-- Request bodies up to 4 MB, enough for forms and JSON. Responses are streamed up to about 180 MB.
+- Request bodies up to 4 MB, enough for forms and JSON. Responses are streamed up to 50 MB, best effort.
 
 **Not in v1** (see [Beyond v1](#12-beyond-v1))
 - Visitor-side WebSocket (returns 501).
@@ -60,7 +60,7 @@ CloudFront "Auth" distribution (auth.t.<parent-domain>) ── Auth Lambda ─�
 **Why this shape (measured in the prototype)**
 - IoT Core QoS 1 delivers out of order; exceeding about 100 publishes/s per connection silently drops frames. The protocol therefore sequences frames, coalesces, paces and detects loss.
 - One Lambda invocation is held open per streaming Visitor request, so Lambda duration is the cost driver: about $0.008 to $0.03 per open-stream hour depending on memory. Idle cost is zero.
-- Lambda caps a response at 900 s, so long streams are cut cleanly at about 880 s and clients reconnect.
+- Lambda caps a response at 900 s, so long streams are cut cleanly at about 880 s and clients reconnect. An abandoned or idle stream is freed sooner, by the 120 s idle ceiling.
 - Time to first byte is about 190 to 440 ms warm and 1.7 s cold; SSE event latency p50 is about 125 to 180 ms.
 - Origin Access Control rejects every POST and PUT body, so the bridge is a Function URL with auth NONE and a secret header from CloudFront (prototype `prototype/browser-http-ingress`).
 
@@ -133,12 +133,14 @@ Per request:
 6. Wait up to 3 s for the CLI's `ACK` or `ERROR`. No `ACK` sends `CANCEL` and returns the "Not Active" 504. A CLI `ERROR` maps to its status and page.
 7. Reassemble response frames by seq and stream them to the Visitor. The `ACK` is sent only after bytes drain to the response stream.
 8. While the stream is open, re-read the Tunnel item and the kill flag every 30 s (one strongly consistent `BatchGetItem`). Send `CANCEL` and close the stream if the Visitor was removed, the Tunnel was released, the generation changed, or the kill flag is set.
-9. Deadlines: 50 s from request start to `RES_HEAD`, after which the bridge returns its own 504; 30 s for a request body to complete; 2 s for a missing seq; 45 s of silence.
+9. Deadlines: 50 s from request start to `RES_HEAD`, after which the bridge returns its own 504; 30 s for a request body to complete; 2 s for a missing seq; 45 s of silence; 120 s without `DATA` after the head (the idle ceiling, below).
 10. At about 880 s send `CANCEL` and end the response cleanly. A non-SSE response that outlasts the cap is truncated. The bridge never rewrites bodies except for the SSE keepalive, so Origins should honour `Last-Event-ID`.
 
-**Response failures.** A failure before `RES_HEAD` returns a specific bridge error page; an Origin's own 5xx passes through untouched. A failure after headers commit (silence, lost frame, Origin death, slow viewer, size limit) aborts the response by destroying the stream, so the browser sees a failed transfer. Only the 880 s cut ends cleanly.
+**Response failures.** A failure before `RES_HEAD` returns a specific bridge error page; an Origin's own 5xx passes through untouched. Content frames that arrive before the head are held for the 2 s gap timeout. A failure after headers commit (silence, idle ceiling, lost frame, Origin death, slow viewer, size limit) aborts the response by failing the invocation: the handler throws once the bridge has finished, and the runtime ends the response with an error trailer. The runtime's stream is never destroyed, because that crashes the execution environment. A Visitor who already left is not reported. The platform may still show a truncated transfer to the Visitor as a clean end, so a failed transfer is best effort. Only the 880 s cut ends cleanly.
 
-**Response size.** Function URLs truncate silently past about 190 MB. A response that declares a length over 180 MB gets an error page before headers commit; a streamed one is aborted at 180 MB.
+**Idle ceiling.** A started response with no `DATA` from the CLI for 120 s is aborted and the CLI is sent `CANCEL`. `PING`, `ACK` and the bridge's own SSE keepalive do not count, since they continue while an Origin request stays open. This bounds an abandoned stream (tab closed, stalled viewer, quiet SSE) to 120 s of Lambda time instead of 880 s. Lambda does not tell the bridge that a Visitor left, so tab close, mid-body interruption and slow viewer are best effort; the ceiling is the backstop. Origins of quiet event streams should send an event at least every 120 s or accept a reconnect.
+
+**Response size.** Function URLs truncate a streamed response silently past their quota, so long downloads are best effort and there is no retransmit. A response that declares a length over 50 MB gets an error page before headers commit; a streamed one is aborted at 50 MB.
 
 **SSE.** For `text/event-stream` only, the bridge writes `: keepalive\n\n` after 15 s with no body bytes, and only when the last bytes ended on a blank-line boundary or none were sent. The same write is the disconnect probe: a write error or response `close` makes the bridge send `CANCEL`, and the CLI aborts the Origin request (the 45 s `ACK` lease is the backstop). Non-SSE streams notice a departed Visitor only on the next body write, and before headers commit they run out their deadline; both are documented.
 
@@ -232,7 +234,7 @@ Defined independently of the transport. MQTT is the only v1 binding.
 
 **Liveness**
 - The CLI sends `PING` on every open stream every 15 s; the bridge fails the stream after 45 s of silence.
-- The bridge sends cumulative `ACK` every 4 frames and only after those frames have drained to the response stream, so a slow Visitor withholds `ACK`s and the CLI slows. The bridge also sends `PING` on every open stream every 15 s. The lease is any of `ACK`, `PING` or `CANCEL`: the CLI aborts the Origin request after 45 s with none of them. A stalled Visitor ends through the 30 s slow-viewer rule.
+- The bridge sends cumulative `ACK` every 4 frames and only after those frames have drained to the response stream, so a slow Visitor withholds `ACK`s and the CLI slows. The bridge also sends `PING` on every open stream every 15 s. The lease is any of `ACK`, `PING` or `CANCEL`: the CLI aborts the Origin request after 45 s with none of them. A stalled Visitor ends through the 30 s slow-viewer rule, or at the latest the 120 s idle ceiling.
 - Gap timeout: 2 s for a missing seq, then the stream fails.
 - The bridge reads presence before its first publish, so an offline Tunnel gets the offline page immediately.
 
@@ -291,7 +293,7 @@ spec/      golden vectors shared by the Rust and TypeScript codecs
 
 - No WAF in v1. Unauthenticated requests end at the Function's cookie check and never reach a Lambda.
 - Reserved concurrency on the bridge (parameter, default 50). Excess requests are throttled and the Visitor sees AWS's native error response.
-- Caps from the protocol: 4 MB request body, 8 streams and 2 uploads per CLI, about 180 MB response. This is a deliberate omission of any other rate limiter: there is no cheap place for per-Visitor counters.
+- Caps from the protocol: 4 MB request body, 8 streams and 2 uploads per CLI, 50 MB response. This is a deliberate omission of any other rate limiter: there is no cheap place for per-Visitor counters.
 - AWS Budgets alert by email, notify only: monthly amount default $20, alerts at 50% and 100%. No automatic action.
 - **Kill switch.** A documented pair of AWS CLI commands sets the bridge's reserved concurrency to 0 and writes the kill flag item; a second pair reverses it. New requests are rejected at once (throttled, and the Edge still rejects strangers). Open streams see the flag at their next 30 s re-check and are cancelled, so they end within about 30 s. No CLI command is added.
 - **Accepted tradeoffs.**
@@ -304,7 +306,7 @@ spec/      golden vectors shared by the Rust and TypeScript codecs
 - The bridge writes one structured JSON log line per stream (tunnel name, Visitor, status, bytes, frames lost, close reason) to CloudWatch Logs, retained 14 days.
 - CloudFront standard logging v2 goes to a private S3 bucket with a 30-day lifecycle rule, with an explicit field list: timestamp, host, method, URI stem, status, bytes sent, edge result type, time taken and the edge request id. Query string, `Referer`, `Cookie` and `User-Agent` are not selected. CloudFront Function logs are off.
 - Logs never contain bodies, query strings or cookies, including the Auth Lambda's logs, since the Grant rides in a query string. The URI stem is logged, so Origins must not put secrets in paths.
-- Default AWS metrics only. CDK creates alarms for bridge throttles and bridge errors, publishing to the same SNS topic as the Budgets alert, so one email address hears every guardrail.
+- Default AWS metrics only. CDK creates alarms for bridge throttles and bridge errors (not counting responses the bridge aborts on purpose), publishing to the same SNS topic as the Budgets alert, so one email address hears every guardrail.
 - No request inspection and no `tunnel logs`. The Owner reads the CLI log, then CloudWatch Logs Insights with saved queries shipped in the docs.
 - `X-Tunnel-Request-Id` correlates the CLI line, the Lambda log and the bridge's own dynamic error responses. Static Edge pages and the generic page carry no id.
 

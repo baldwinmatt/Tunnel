@@ -6,7 +6,7 @@ Fill the tables in a copy of this file kept outside the repository (or in the re
 
 ## 1. Scripted checks
 
-1. `deploy-check/run.sh`. It runs every scripted check unattended (add `--fast` to leave out the 880 s cut, the streamed 180 MB case, the 15 minute ingress secret rotation and the capacity gate). Run without `--fast` for a release. Checks that change the stack (kill switch, rotation, `names release --force`, throttling, `tunnel revoke`) run without asking and restore what they changed.
+1. `deploy-check/run.sh`. It runs every scripted check unattended (add `--fast` to leave out the 880 s cut, the streamed over-cap case, the 15 minute ingress secret rotation and the capacity gate). Run without `--fast` for a release. Checks that change the stack (kill switch, rotation, `names release --force`, throttling, `tunnel revoke`) run without asking and restore what they changed.
 2. If any check FAILs the run stops before the manual checks. Fix it and run again. Attach `deploy-check/results/<timestamp>.md`: every FAIL is resolved or recorded as a docs limit and every SKIP has a reason you accept (a SKIP means a prerequisite such as `SIGNING_KEY_STORE_ARN` was missing, so that part was not covered).
 3. The capacity gate runs as the last scripted check and writes `deploy-check/results/capacity-<timestamp>.md`; a failed scenario sends you down the on-failure ladder it prints. `deploy-check/capacity.sh` runs it alone.
 4. Only when all of that passed, `run.sh` asks the manual checks (sections 2 and 3) together at the end. Without a terminal they are left MANUAL and the script says so.

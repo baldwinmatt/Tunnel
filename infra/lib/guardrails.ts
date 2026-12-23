@@ -11,6 +11,12 @@ import { Construct } from "constructs";
 import type { DeployConfig } from "./config.ts";
 
 const ALARM_PERIOD = Duration.minutes(5);
+/**
+ * The error name the bridge gives a response it aborts after headers (`ResponseAborted` in
+ * `lambdas/bridge/src/lambda-sink.ts`). The runtime logs it with `Invoke Error`, and Lambda counts the
+ * invocation as an error, so the bridge's errors alarm subtracts these.
+ */
+const ABORT_ERROR_NAME = "ResponseAborted";
 const BUDGET_ALERTS = [
   { notificationType: "ACTUAL", threshold: 50 },
   { notificationType: "ACTUAL", threshold: 100 },
@@ -80,24 +86,49 @@ export class Guardrails extends Construct {
   }
 
   private addAlarms(topic: sns.Topic, props: GuardrailsProps): void {
-    const alarms: Array<[string, cloudwatch.Metric]> = [
+    const alarms: Array<[string, cloudwatch.Metric | cloudwatch.MathExpression]> = [
       ["BridgeThrottles", props.bridge.metricThrottles()],
-      ["BridgeErrors", props.bridge.metricErrors()],
+      ["BridgeErrors", this.bridgeErrorsExceptAborts(props.bridge)],
       ["AuthErrors", props.auth.metricErrors()],
       ["LifecycleErrors", props.lifecycle.metricErrors()],
     ];
     for (const [alarmId, metric] of alarms) {
-      const alarm = metric
-        .with({ period: ALARM_PERIOD, statistic: "Sum" })
-        .createAlarm(this, alarmId, {
-          threshold: 1,
-          evaluationPeriods: 1,
-          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-          // An idle Lambda emits no datapoints, which is the normal state of a personal Tunnel.
-          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-        });
+      const alarm = (
+        metric instanceof cloudwatch.Metric
+          ? metric.with({ period: ALARM_PERIOD, statistic: "Sum" })
+          : metric
+      ).createAlarm(this, alarmId, {
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        // An idle Lambda emits no datapoints, which is the normal state of a personal Tunnel.
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
       alarm.addAlarmAction(new cloudwatchActions.SnsAction(topic));
     }
+  }
+
+  /**
+   * A response aborted after headers fails the invocation on purpose, so the Visitor sees a broken
+   * transfer; that is an expected outcome, not a fault. Crashes (`Runtime.ExitError`, unhandled
+   * rejections, init failures) leave no such log line and stay in the count.
+   */
+  private bridgeErrorsExceptAborts(bridge: lambda.Function): cloudwatch.MathExpression {
+    const aborts = new logs.MetricFilter(this, "BridgeAbortedResponses", {
+      logGroup: bridge.logGroup,
+      filterPattern: logs.FilterPattern.allTerms("Invoke Error", ABORT_ERROR_NAME),
+      metricNamespace: "Tunnel/Bridge",
+      metricName: "AbortedResponses",
+      metricValue: "1",
+    });
+    return new cloudwatch.MathExpression({
+      expression: "errors - FILL(aborts, 0)",
+      usingMetrics: {
+        errors: bridge.metricErrors({ period: ALARM_PERIOD, statistic: "Sum" }),
+        aborts: aborts.metric({ period: ALARM_PERIOD, statistic: "Sum" }),
+      },
+      period: ALARM_PERIOD,
+    });
   }
 
   private addSavedQueries(bridge: lambda.Function): void {

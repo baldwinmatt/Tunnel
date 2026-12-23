@@ -231,16 +231,18 @@ describe("SSE lease and liveness", () => {
   it("stays alive through a long quiet period while the bridge pings and keepalives drain", async () => {
     const world = new World();
     const { sink } = await startSse(world, new RecordingSink({ manualDrain: true }));
+    let eventSeq = 1;
     const begun = world.scheduler.now();
     for (let tick = 0; tick < 20; tick++) {
       world.cli.send(FrameType.PING, 0);
+      if (tick % 6 === 0) world.cli.send(FrameType.DATA, eventSeq++, text("data: e\n\n"));
       await world.advance(15_000);
       sink.drainOne();
       await world.settle();
     }
     expect(world.scheduler.now() - begun).toBe(300_000);
     expect(sink.destroyed).toBe(false);
-    expect(keepalives(sink)).toBeGreaterThanOrEqual(19);
+    expect(keepalives(sink)).toBeGreaterThanOrEqual(15);
     expect(world.cli.framesOfType(FrameType.PING)).toHaveLength(20);
     expect(world.logs).toHaveLength(0);
   });
@@ -248,8 +250,15 @@ describe("SSE lease and liveness", () => {
   it("ends cleanly at 880 s with CANCEL and no keepalive afterwards", async () => {
     const world = new World();
     const { sink, done } = await startSse(world);
+    let eventSeq = 1;
     const begun = world.scheduler.now();
-    while (world.scheduler.now() - begun + 10_000 < 880_000) await quietFor(world, 10_000);
+    while (world.scheduler.now() - begun + 10_000 < 880_000) {
+      // 120 s without DATA ends a response, so an event arrives every 100 s.
+      if ((world.scheduler.now() - begun) % 100_000 === 0) {
+        world.cli.send(FrameType.DATA, eventSeq++, text("data: e\n\n"));
+      }
+      await quietFor(world, 10_000);
+    }
     expect(sink.ended).toBe(false);
     await world.advanceUntilDone(done);
     expect(sink.ended).toBe(true);

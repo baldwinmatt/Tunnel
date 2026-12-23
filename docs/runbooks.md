@@ -160,7 +160,7 @@ CDK creates alarms for bridge throttles and bridge errors, and the Budget (defau
 
 1. Open the "AWS Notification - Subscription Confirmation" email and follow the link.
 2. Check: `aws sns list-subscriptions-by-topic --topic-arn <AlarmTopicArn output>` must show a real `SubscriptionArn`, not `PendingConfirmation`.
-3. Alarms and Budgets take no automatic action. A throttle alarm means the reserved concurrency ran out; an error alarm means read the bridge log; a budget alert means consider the [kill switch](#kill-switch).
+3. Alarms and Budgets take no automatic action. A throttle alarm means the reserved concurrency ran out; an error alarm means read the bridge log (an aborted response, such as a CLI error mid-body, does not count; a crash does); a budget alert means consider the [kill switch](#kill-switch).
 
 ## Teardown and retained resources
 

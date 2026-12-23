@@ -21,6 +21,18 @@ declare global {
  */
 export const ABORT_FLUSH_TIMEOUT_MS = 5_000;
 
+/**
+ * The failure the runtime reports for an aborted response. Its name is what the bridge's errors alarm
+ * subtracts, so it must stay in step with `ABORT_ERROR_NAME` in `infra/lib/guardrails.ts`.
+ */
+export class ResponseAborted extends Error {
+  override readonly name = "ResponseAborted";
+
+  constructor() {
+    super("response aborted");
+  }
+}
+
 export interface LambdaSink extends ResponseSink {
   /**
    * Throws if a failure aborted a started response; the handler's last step. The runtime then ends the
@@ -78,7 +90,7 @@ export function createLambdaSink(responseStream: Writable): LambdaSink {
       watchdog.unref();
       responseStream.once("close", () => clearTimeout(watchdog));
       responseStream.once("finish", () => clearTimeout(watchdog));
-      throw new Error("response aborted");
+      throw new ResponseAborted();
     },
     onClose(listener) {
       responseStream.on("close", listener);
