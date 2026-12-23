@@ -14,16 +14,28 @@ export const handler = awslambda.streamifyResponse<FunctionUrlEvent>(
     context.callbackWaitsForEmptyEventLoop = false;
     const sink = createLambdaSink(responseStream);
     try {
-      await withinCeiling(handleVisitorRequest(event, sink, deps), () => responseStream.end());
+      await withinCeiling(handleVisitorRequest(event, sink, deps), () => sink.end());
     } finally {
-      await deps.release();
+      await releaseQuietly();
     }
     // After the bridge has logged and cancelled the CLI: the throw hands the invocation to the runtime.
     sink.throwIfAborted();
   },
 );
 
-/** Settles with `work`, or ends the response and resolves when the ceiling passes first. */
+/** The release is cleanup: its failure must not replace the request's own outcome. */
+async function releaseQuietly(): Promise<void> {
+  try {
+    await deps.release();
+  } catch {
+    // Nothing is left to do for a connection that cannot be closed.
+  }
+}
+
+/**
+ * Settles with `work`, or runs `onCeiling` and resolves when the ceiling passes first. Before the head was
+ * sent the response ends as the runtime's default, an empty 200.
+ */
 function withinCeiling(work: Promise<void>, onCeiling: () => void): Promise<void> {
   return new Promise((resolve, reject) => {
     const cancel = deps.scheduler.after(MAX_STREAM_DURATION_MS + HANDLER_CEILING_GRACE_MS, () => {

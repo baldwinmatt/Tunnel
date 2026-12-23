@@ -61,7 +61,7 @@ CloudFront "Auth" distribution (auth.t.<parent-domain>) ── Auth Lambda ─�
 - IoT Core QoS 1 delivers out of order; exceeding about 100 publishes/s per connection silently drops frames. The protocol therefore sequences frames, coalesces, paces and detects loss.
 - One Lambda invocation is held open per streaming Visitor request, so Lambda duration is the cost driver: about $0.008 to $0.03 per open-stream hour depending on memory. Idle cost is zero.
 - Lambda caps a response at 900 s, so long streams are cut cleanly at about 880 s and clients reconnect. An abandoned or idle stream is freed sooner, by the 120 s idle ceiling.
-- Time to first byte is about 190 to 440 ms warm and 1.7 s cold; SSE event latency p50 is about 125 to 180 ms.
+- Time to first byte is about 1.7 s cold. A warm invocation still opens a fresh MQTT connection, which adds about 0.6 to 0.9 s as measured on the deployed bridge. SSE event latency p50 is about 125 to 180 ms.
 - Origin Access Control rejects every POST and PUT body, so the bridge is a Function URL with auth NONE and a secret header from CloudFront (prototype `prototype/browser-http-ingress`).
 
 ## 3. Components

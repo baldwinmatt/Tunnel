@@ -35,9 +35,15 @@ export function createTransportCache(
   };
 
   const release = async () => {
-    const previous = await cached?.catch(() => undefined);
+    const releasing = cached;
+    if (!releasing) return;
     cached = undefined;
-    if (previous) await settleWithin(scheduler, CLEANUP_TIMEOUT_MS, previous.close());
+    // A connection still opening is closed when it arrives, but the invocation does not wait for it.
+    const closing = releasing.then(
+      (transport) => transport.close(),
+      () => undefined,
+    );
+    await settleWithin(scheduler, CLEANUP_TIMEOUT_MS, closing);
   };
 
   return { connect, release };

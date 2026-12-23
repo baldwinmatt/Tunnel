@@ -54,7 +54,7 @@ describe("transport cache", () => {
 
   it("gives up waiting for a release that never settles", async () => {
     const scheduler = new ManualScheduler();
-    const stuck = { ...fakeTransport(), close: () => new Promise<void>(() => undefined) };
+    const stuck = { ...fakeTransport(), close: vi.fn(() => new Promise<void>(() => undefined)) };
     const { connect, release } = createTransportCache(() => Promise.resolve(stuck), scheduler);
     await connect();
     const released = release();
@@ -62,6 +62,44 @@ describe("transport cache", () => {
     scheduler.advanceTo(scheduler.now() + CLEANUP_TIMEOUT_MS);
     scheduler.runDue();
     await released;
+    expect(stuck.close).toHaveBeenCalledOnce();
+  });
+
+  it("does not wait for a connection that is still opening, and closes it when it arrives", async () => {
+    const scheduler = new ManualScheduler();
+    const late = fakeTransport();
+    let arrive!: (transport: typeof late) => void;
+    const { connect, release } = createTransportCache(
+      () => new Promise<typeof late>((resolve) => (arrive = resolve)),
+      scheduler,
+    );
+    void connect();
+    const released = release();
+    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+    scheduler.advanceTo(scheduler.now() + CLEANUP_TIMEOUT_MS);
+    scheduler.runDue();
+    await released;
+
+    arrive(late);
+    await Promise.resolve();
+    expect(late.close).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a connection opened while a release was waiting", async () => {
+    const first = fakeTransport();
+    const second = fakeTransport();
+    const opened = [first, second];
+    const { connect, release } = createTransportCache(
+      () => Promise.resolve(opened.shift()!),
+      new ManualScheduler(),
+    );
+    await connect();
+    const released = release();
+    const next = await connect();
+    await released;
+    expect(next).toBe(second);
+    expect(await connect()).toBe(second);
+    expect(second.close).not.toHaveBeenCalled();
   });
 
   it("opens a new connection when asked for a fresh one", async () => {

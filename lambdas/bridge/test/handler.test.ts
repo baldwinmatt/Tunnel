@@ -18,8 +18,15 @@ type StreamingHandler = (
 ) => Promise<void>;
 
 class ResponseStream extends Writable {
+  written = 0;
+
   constructor() {
-    super({ write: (_chunk, _encoding, callback) => callback() });
+    super({
+      write: (chunk: Buffer, _encoding, callback) => {
+        this.written += chunk.length;
+        callback();
+      },
+    });
     this.on("error", () => undefined);
   }
 }
@@ -167,6 +174,21 @@ describe("the Lambda handler", () => {
       await outcome;
       expect(responseStream.writableEnded).toBe(true);
       expect(world.releases).toBe(1);
+    });
+
+    it("drops what the abandoned request writes after the ceiling", async () => {
+      const world = new World();
+      world.registryHangs = 1;
+      const handler = await loadHandler(world);
+      const responseStream = new ResponseStream();
+      const outcome = handler(visitorEvent(), responseStream, invocationContext());
+
+      await world.advance(MAX_STREAM_DURATION_MS + HANDLER_CEILING_GRACE_MS);
+      await outcome;
+      world.hungReads.splice(0).forEach((release) => release());
+      await world.advance(60_000);
+
+      expect(responseStream.written).toBe(0);
     });
   });
 });
