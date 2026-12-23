@@ -180,6 +180,8 @@ describe("guardrails: alarms", () => {
         TreatMissingData: "notBreaching",
       });
       const used = JSON.stringify(alarm!.Metrics);
+      expect(used).toContain('"Period":600');
+      expect(used).not.toContain('"Period":300');
       expect(used).toContain('"MetricName":"Errors"');
       expect(used).toContain('"MetricName":"AbortedResponses"');
       expect(used).toContain('"Namespace":"AWS/Lambda"');

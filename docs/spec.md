@@ -144,7 +144,7 @@ Per request:
 
 **SSE.** For `text/event-stream` only, the bridge writes `: keepalive\n\n` after 15 s with no body bytes, and only when the last bytes ended on a blank-line boundary or none were sent. The same write is the disconnect probe: a write error or response `close` makes the bridge send `CANCEL`, and the CLI aborts the Origin request (the 45 s `ACK` lease is the backstop). Non-SSE streams notice a departed Visitor only on the next body write, and before headers commit they run out their deadline; both are documented.
 
-**Slow viewers.** A write blocked for 30 s with no drain aborts the stream (hard abort after headers) and sends `CANCEL`. SSE streams are exempt while the keepalive write succeeds.
+**Slow viewers.** A write blocked for 30 s with no drain aborts the stream (hard abort after headers) and sends `CANCEL`. SSE streams are exempt while the keepalive write succeeds. A write completes when the runtime takes the chunk, not when the Visitor reads it, so a stalled Visitor may go unnoticed until the idle ceiling.
 
 **Response cookies.** The bridge drops Origin `Set-Cookie` headers that carry a `Domain` attribute or a name starting `__Host-tunnel`. Other Origin cookies pass through, host-only.
 
@@ -342,7 +342,7 @@ Scripted unless marked manual.
 | Hostile sibling Origins | An Origin that sends `Set-Cookie` with `Domain` or a `__Host-tunnel` name has it dropped; cookie tossing against a sibling host has no effect; an Origin cannot read another host's Session; a forged `X-Tunnel-User` is overwritten; a cross-site POST and a same-site POST from a sibling Tunnel are rejected |
 | Authorization changes | `visitors rm`, `allow rm` and `names release` stop new requests as soon as they commit, and cancel open streams within about 30 s; an interrupted `allow rm` is re-runnable |
 | Takeover | A late disconnect event from the displaced CLI does not clear the new presence; the displaced CLI exits naming the cause; it receives no new requests; force-release, reclaim of the same name, then a delayed disconnect from the old CLI leaves the new claim's presence intact |
-| Streams | Quiet SSE past 60 s; closing the tab cancels the Origin request; interruption mid-body through CloudFront; a slow viewer is aborted after 30 s without drain; the 880 s clean cut; a response over the size limit is not silently truncated |
+| Streams | Quiet SSE past 60 s; the 880 s clean cut; the Origin request stops and the Lambda slot frees within the 120 s idle ceiling plus margin after the Visitor leaves, a viewer stops draining, or the response is cut mid-body; a streamed response past the 50 MB cap is aborted by the bridge. Best effort, not asserted: what the Visitor sees in those cases (a failed transfer or a clean end) and whether a slow viewer is noticed at 30 s |
 | Kill switch | New requests are rejected, strangers are still rejected, and open streams end within about 30 s; resume restores service |
 | Logs | A request with a query string leaves no query in the CloudFront log, the bridge log or the Auth Lambda log |
 | Browser fidelity | **Manual**, with a fixed fixture page: form post, multipart upload up to 4 MB, redirects, multiple `Set-Cookie`, duplicate and ordered headers, `Content-Encoding`. The result is recorded and any fidelity limit is added to the docs |

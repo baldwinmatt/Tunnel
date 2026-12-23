@@ -12,6 +12,11 @@ import type { DeployConfig } from "./config.ts";
 
 const ALARM_PERIOD = Duration.minutes(5);
 /**
+ * Lambda's `Errors` and the log-derived abort count are stamped independently, so an abort can land in the
+ * next bucket from its error. A longer period makes that boundary case rarer for this alarm only.
+ */
+const BRIDGE_ERRORS_PERIOD = Duration.minutes(10);
+/**
  * The error name the bridge gives a response it aborts after headers (`ResponseAborted` in
  * `lambdas/bridge/src/lambda-sink.ts`). The runtime logs it with `Invoke Error`, and Lambda counts the
  * invocation as an error, so the bridge's errors alarm subtracts these.
@@ -124,10 +129,10 @@ export class Guardrails extends Construct {
     return new cloudwatch.MathExpression({
       expression: "errors - FILL(aborts, 0)",
       usingMetrics: {
-        errors: bridge.metricErrors({ period: ALARM_PERIOD, statistic: "Sum" }),
-        aborts: aborts.metric({ period: ALARM_PERIOD, statistic: "Sum" }),
+        errors: bridge.metricErrors({ period: BRIDGE_ERRORS_PERIOD, statistic: "Sum" }),
+        aborts: aborts.metric({ period: BRIDGE_ERRORS_PERIOD, statistic: "Sum" }),
       },
-      period: ALARM_PERIOD,
+      period: BRIDGE_ERRORS_PERIOD,
     });
   }
 
