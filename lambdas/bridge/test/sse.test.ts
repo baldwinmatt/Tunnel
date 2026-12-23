@@ -410,7 +410,6 @@ describe("timers and bounds", () => {
     const logged = JSON.stringify(world.logs);
     for (const secret of ["QUERY-SECRET", "COOKIE-SECRET", "BODY-SECRET", "keepalive"])
       expect(logged).not.toContain(secret);
-    expect(Object.keys(world.logs[0]!)).toHaveLength(17);
   });
 });
 

@@ -19,6 +19,7 @@ const DEFAULT_INGRESS_HEADER = "x-tunnel-ingress";
 
 const systemScheduler: Scheduler = {
   now: () => Date.now(),
+  monotonic: () => performance.now(),
   after(delayMs, callback) {
     const timer = setTimeout(callback, delayMs);
     return () => clearTimeout(timer);
@@ -54,9 +55,11 @@ export function createRuntimeDeps(env: NodeJS.ProcessEnv): BridgeDeps {
 
   const pages = createPageStore(
     createBucketPageLoader(new S3Client({ region }), required(env, "PAGES_BUCKET")),
+    systemScheduler,
   );
-  // The store loads every page on first use; starting that here keeps the S3 round trips out of the first
-  // error page's response time. The load never rejects.
+  // The store loads every page together on first use; starting that here keeps the S3 round trips out of
+  // the first error page's response time. The load never rejects. It is deliberately not tied to a request:
+  // it runs once per environment whoever calls.
   void pages.get("error");
 
   return {

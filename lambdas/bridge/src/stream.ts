@@ -200,13 +200,13 @@ export class BridgeStream {
    * the broker may have delivered it.
    */
   async run(): Promise<StreamOutcome | undefined> {
-    const subscribeStartedAt = this.params.scheduler.now();
+    const subscribeStartedAt = this.params.scheduler.monotonic();
     try {
       this.unsubscribe = await this.subscribeWithTimeout();
     } catch {
       return undefined;
     }
-    this.timings.subscribeMs = this.params.scheduler.now() - subscribeStartedAt;
+    this.timings.subscribeMs = this.params.scheduler.monotonic() - subscribeStartedAt;
     this.begin();
     await this.settled;
     this.timers.stopAll();
@@ -359,7 +359,7 @@ export class BridgeStream {
     if (!frame || toHex(frame.streamId) !== toHex(this.params.streamId)) return;
 
     if (this.timings.firstFrameMs === undefined && this.firstPublishStartedAt !== undefined) {
-      this.timings.firstFrameMs = this.params.scheduler.now() - this.firstPublishStartedAt;
+      this.timings.firstFrameMs = this.params.scheduler.monotonic() - this.firstPublishStartedAt;
     }
 
     if (!this.writing) this.startSilenceTimer();
@@ -594,7 +594,7 @@ export class BridgeStream {
 
   private async publishRequestFrame(): Promise<void> {
     const frame = this.params.requestFrames[this.nextRequestSeq]!;
-    const publishStartedAt = this.params.scheduler.now();
+    const publishStartedAt = this.params.scheduler.monotonic();
     if (this.nextRequestSeq === 0) this.firstPublishStartedAt = publishStartedAt;
     try {
       await this.params.transport.publish(this.requestTopic, frame);
@@ -604,7 +604,7 @@ export class BridgeStream {
     }
     if (this.finished) return;
     if (this.nextRequestSeq === 0) {
-      this.timings.publishMs = this.params.scheduler.now() - publishStartedAt;
+      this.timings.publishMs = this.params.scheduler.monotonic() - publishStartedAt;
     }
     this.nextRequestSeq += 1;
     this.publishingRequestFrame = false;

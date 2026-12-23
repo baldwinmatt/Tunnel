@@ -116,7 +116,7 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
     registry: {
       read: async (name) => ({ tunnel: name === options.name ? tunnel : undefined, killed }),
     },
-    pages: createPageStore(async () => ({})),
+    pages: createPageStore(async () => ({}), scheduler),
     connect,
     scheduler,
     randomBytes: (length) => randomBytes(length),

@@ -35,3 +35,5 @@ export const MAX_STREAM_DURATION_MS = 880_000;
 export const BUSY_RETRY_AFTER_SECONDS = 2;
 /** Cleanup on a connection that may be half-dead must never hold up the Visitor's request for longer. */
 export const CLEANUP_TIMEOUT_MS = 2_000;
+/** A pages bucket read that has not answered by now is given up on, so an error page is never held hostage. */
+export const PAGE_LOAD_TIMEOUT_MS = 3_000;

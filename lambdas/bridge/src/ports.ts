@@ -69,6 +69,8 @@ export interface ResponseSink {
 export interface Scheduler {
   /** Epoch milliseconds. */
   now(): number;
+  /** Milliseconds on a clock that never steps; for measuring durations, not for comparing with stored times. */
+  monotonic(): number;
   /** Returns a function that cancels the timer. */
   after(delayMs: number, callback: () => void): () => void;
 }
