@@ -7,9 +7,16 @@ import {
   renderShell,
   reservedConcurrencyCommand,
 } from "../lib/runbook-commands.ts";
-import { allOf, poll, sleep, untilReachable, warmUpBridge, type DeployCheck } from "./support.ts";
+import {
+  allOf,
+  CLI_STREAM_SLOTS,
+  poll,
+  sleep,
+  untilReachable,
+  warmUpBridge,
+  type DeployCheck,
+} from "./support.ts";
 
-const MAX_STREAMS = 8;
 const HOLD_MS = 12_000;
 /** The limit takes effect while earlier invocations may still be counted; a 429 on the first request is retried this long. */
 const FIRST_REQUEST_ADMITTED_MS = 30_000;
@@ -63,7 +70,7 @@ export const edgeErrors: DeployCheck[] = [
         warm.coldBusyMs === undefined ? "" : `; cold busy page ${warm.coldBusyMs} ms`;
       await sleep(WARM_UP_SETTLE_MS);
       // Each holder's error is captured at creation, so one failing early cannot go unobserved.
-      const holders = Array.from({ length: MAX_STREAMS }, () =>
+      const holders = Array.from({ length: CLI_STREAM_SLOTS }, () =>
         ctx.http(`/sleep/${HOLD_MS}`).then(
           () => undefined,
           (error: Error) => error.message,

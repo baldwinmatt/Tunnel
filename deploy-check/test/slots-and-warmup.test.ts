@@ -26,6 +26,23 @@ describe("untilSlotsFree", () => {
   });
 });
 
+describe("untilSlotsFree with failing requests", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("does not count a thrown request as free", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const ctx = ctxWith(async () => {
+      if (calls++ === 0) throw new Error("socket hang up");
+      return reply(200);
+    });
+    const outcome = untilSlotsFree(ctx, 10_000);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await outcome).toBeUndefined();
+    expect(calls).toBeGreaterThan(8);
+  });
+});
+
 describe("warmUpBridge", () => {
   it("reports the cold busy page of the extra request", async () => {
     let calls = 0;
