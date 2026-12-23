@@ -30,9 +30,14 @@ export async function handleVisitorRequest(
   sink: ResponseSink,
   deps: BridgeDeps,
 ): Promise<void> {
+  // Consumed before the origin check, so a request that is turned away still counts as this
+  // environment's first invocation.
+  const coldStart = deps.coldStart();
+  const arrivedAt = deps.scheduler.monotonic();
   if (!(await isFromEdge(event, sink, deps))) return;
 
   const startedAt = deps.scheduler.now();
+  const phases: PhaseTimings = { secretsMs: deps.scheduler.monotonic() - arrivedAt };
   const requestId = toHex(deps.randomBytes(REQUEST_ID_BYTES));
   const tunnelHost = event.headers["x-tunnel-host"] ?? "";
   const tunnelName = tunnelNameFromHost(tunnelHost);
@@ -47,6 +52,7 @@ export async function handleVisitorRequest(
       tunnelHost,
       visitor,
       startedAt,
+      phases,
     });
   } catch {
     outcome = await recoverFromFailure(tracked, deps, requestId);
@@ -62,6 +68,9 @@ export async function handleVisitorRequest(
     framesLost: outcome.framesLost,
     duplicatesDropped: outcome.duplicatesDropped,
     closeReason: outcome.closeReason,
+    coldStart,
+    ...phases,
+    ...outcome.timings,
     durationMs: deps.scheduler.now() - startedAt,
   });
 }
@@ -87,12 +96,20 @@ async function plainResponse(sink: ResponseSink, status: number, body: string): 
   sink.end();
 }
 
+/** Setup phases the bridge itself runs before it hands over to the stream, in ms. `secretsMs` precedes `durationMs`'s start. */
+interface PhaseTimings {
+  secretsMs: number;
+  registryMs?: number;
+  connectMs?: number;
+}
+
 interface RequestContext {
   requestId: string;
   tunnelName: string | undefined;
   tunnelHost: string;
   visitor: string | undefined;
   startedAt: number;
+  phases: PhaseTimings;
 }
 
 async function serve(
@@ -113,7 +130,9 @@ async function serve(
   }
   if (tunnelName === undefined) return answer(RESPONSES.offline, "offline");
 
+  const registryStartedAt = deps.scheduler.monotonic();
   const { tunnel, killed } = await deps.registry.read(tunnelName);
+  context.phases.registryMs = deps.scheduler.monotonic() - registryStartedAt;
   const isOwner = visitor === deps.ownerEmail.toLowerCase();
   const verdict = judge({ tunnel, killed, visitor, isOwner }, deps.scheduler.now());
   if (!verdict.serve) return answer(verdict.response, verdict.reason);
@@ -137,7 +156,10 @@ async function serve(
     const requestFrames = buildRequestFrames(streamId, head, body);
     if (!requestFrames) return answer(RESPONSES.headTooLarge, "head_too_large");
 
+    const connectStartedAt = deps.scheduler.monotonic();
     const transport = await deps.connect(fresh).catch(() => undefined);
+    context.phases.connectMs =
+      (context.phases.connectMs ?? 0) + (deps.scheduler.monotonic() - connectStartedAt);
     if (sink.closed()) return viewerGone();
     if (!transport) continue;
 

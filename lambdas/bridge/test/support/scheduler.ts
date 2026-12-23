@@ -18,6 +18,10 @@ export class ManualScheduler implements Scheduler {
     return this.current;
   }
 
+  monotonic(): number {
+    return this.current;
+  }
+
   after(delayMs: number, callback: () => void): () => void {
     const timer: Timer = {
       at: this.current + Math.max(0, delayMs - this.earlyByMs),

@@ -9,6 +9,7 @@ export function acceleratedScheduler(speedup: number): Scheduler {
   const startedMonotonic = performance.now();
   return {
     now: () => startedAt + (performance.now() - startedMonotonic) * speedup,
+    monotonic: () => performance.now() * speedup,
     after(delayMs, callback) {
       const timer = setTimeout(callback, delayMs / speedup);
       return () => clearTimeout(timer);

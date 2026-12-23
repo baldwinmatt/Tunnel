@@ -1,5 +1,5 @@
-import { BUSY_RETRY_AFTER_SECONDS } from "./limits.ts";
-import type { PageKey, PageStore, ResponseSink } from "./ports.ts";
+import { BUSY_RETRY_AFTER_SECONDS, PAGE_LOAD_TIMEOUT_MS } from "./limits.ts";
+import type { PageKey, PageStore, ResponseSink, Scheduler } from "./ports.ts";
 
 /** What the Visitor sees when the bridge itself answers: the page body from `key` with this status. */
 export interface PageResponse {
@@ -30,17 +30,28 @@ const PLACEHOLDER_PAGES: Record<PageKey, string> = {
 };
 
 /**
- * Pages come from the pages bucket once per cold start. A missing or unreadable page falls back to a
- * placeholder, so a bucket problem never turns a handled error into a crash.
+ * Pages come from the pages bucket once per cold start. A missing, unreadable or slow page falls back to a
+ * placeholder, so a bucket problem never turns a handled error into a crash or a hung response.
  */
 export function createPageStore(
   loadPages: () => Promise<Partial<Record<PageKey, string>>>,
+  scheduler: Scheduler,
 ): PageStore {
   let loaded: Promise<Record<PageKey, string>> | undefined;
-  const load = async (): Promise<Record<PageKey, string>> => {
-    const fetched = await loadPages().catch(() => ({}));
-    return { ...PLACEHOLDER_PAGES, ...fetched };
-  };
+  const load = (): Promise<Record<PageKey, string>> =>
+    new Promise((resolve) => {
+      const cancel = scheduler.after(PAGE_LOAD_TIMEOUT_MS, () => resolve({ ...PLACEHOLDER_PAGES }));
+      loadPages().then(
+        (fetched) => {
+          cancel();
+          resolve({ ...PLACEHOLDER_PAGES, ...fetched });
+        },
+        () => {
+          cancel();
+          resolve({ ...PLACEHOLDER_PAGES });
+        },
+      );
+    });
   return {
     async get(key) {
       loaded ??= load();

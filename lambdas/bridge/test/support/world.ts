@@ -53,7 +53,8 @@ class BrokerTransport implements BridgeTransport {
     private readonly connection: ConnectionId,
   ) {}
 
-  publish(topic: string, payload: Uint8Array): Promise<void> {
+  async publish(topic: string, payload: Uint8Array): Promise<void> {
+    await this.world.sleep(this.world.publishDelayMs);
     this.world.publishAttempts.push(payload);
     if (this.world.publishFailures > 0) {
       this.world.publishFailures -= 1;
@@ -67,12 +68,12 @@ class BrokerTransport implements BridgeTransport {
       this.world.scheduler.now() * MICROS_PER_MS,
     );
     if (outcome === "too_large" || outcome === "not_connected") {
-      return Promise.reject(new Error(outcome));
+      throw new Error(outcome);
     }
-    return Promise.resolve();
   }
 
-  subscribe(topic: string, listener: MessageListener): Promise<() => Promise<void>> {
+  async subscribe(topic: string, listener: MessageListener): Promise<() => Promise<void>> {
+    await this.world.sleep(this.world.subscribeDelayMs);
     if (this.world.subscribeFailures > 0) {
       this.world.subscribeFailures -= 1;
       return Promise.reject(new Error("subscribe failed"));
@@ -250,6 +251,10 @@ export class World {
   /** One entry per `connect` call: whether a fresh connection was demanded. */
   readonly connectCalls: boolean[] = [];
   connectDelayMs = 0;
+  connectFailures = 0;
+  registryDelayMs = 0;
+  subscribeDelayMs = 0;
+  publishDelayMs = 0;
   subscribeFailures = 0;
   /** Subscribes that never answer until `releaseHungSubscribes`. */
   subscribeHangs = 0;
@@ -258,6 +263,7 @@ export class World {
   readonly publishAttempts: Uint8Array[] = [];
   transportConnected = true;
   pageReads: string[] = [];
+  coldStart = false;
   secretLoads = 0;
   private idCounter = 0;
 
@@ -292,7 +298,8 @@ export class World {
         });
       },
       registry: {
-        read: (name) => {
+        read: async (name) => {
+          await this.sleep(this.registryDelayMs);
           this.registryReads.push(name);
           this.renewLiveLease(name);
           if (this.registryHangs > 0) {
@@ -319,12 +326,16 @@ export class World {
           update: "PAGE:update",
           error: "PAGE:error",
         });
-      }),
+      }, this.scheduler),
       connect: async (fresh = false) => {
         this.connects += 1;
         this.connectCalls.push(fresh);
         if (this.connectDelayMs > 0) {
-          await new Promise<void>((resolve) => this.scheduler.after(this.connectDelayMs, resolve));
+          await this.sleep(this.connectDelayMs);
+        }
+        if (this.connectFailures > 0) {
+          this.connectFailures -= 1;
+          throw new Error("connect failed");
         }
         return transport;
       },
@@ -335,7 +346,17 @@ export class World {
       },
       log: (line) => this.logs.push(line),
       ownerEmail: OWNER,
+      coldStart: () => {
+        const cold = this.coldStart;
+        this.coldStart = false;
+        return cold;
+      },
     };
+  }
+
+  sleep(delayMs: number): Promise<void> {
+    if (delayMs <= 0) return Promise.resolve();
+    return new Promise((resolve) => this.scheduler.after(delayMs, resolve));
   }
 
   /** Starts a request; drive it with `settle` or `advance`. */

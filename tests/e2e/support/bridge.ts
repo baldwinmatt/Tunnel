@@ -111,11 +111,12 @@ export async function startBridge(options: BridgeOptions): Promise<Bridge> {
 
   const deps: BridgeDeps = {
     secretHeader: INGRESS_HEADER,
+    coldStart: () => false,
     loadSecrets: async () => ({ current: INGRESS_SECRET }),
     registry: {
       read: async (name) => ({ tunnel: name === options.name ? tunnel : undefined, killed }),
     },
-    pages: createPageStore(async () => ({})),
+    pages: createPageStore(async () => ({}), scheduler),
     connect,
     scheduler,
     randomBytes: (length) => randomBytes(length),

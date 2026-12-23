@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamoRegistry } from "../src/dynamo-registry.ts";
 import { createLambdaSink } from "../src/lambda-sink.ts";
 import { createMqttTransport, presignIotUrl, type MqttClientLike } from "../src/mqtt-transport.ts";
+import { PAGE_LOAD_TIMEOUT_MS } from "../src/limits.ts";
 import { createPageStore } from "../src/pages.ts";
 import { createBucketPageLoader } from "../src/s3-pages.ts";
 import { createSecretsLoader } from "../src/secrets-manager.ts";
@@ -120,12 +121,39 @@ describe("page loading", () => {
       }
       throw new Error("NoSuchKey");
     });
-    const pages = createPageStore(createBucketPageLoader({ send } as never, "pages-bucket"));
+    const pages = createPageStore(
+      createBucketPageLoader({ send } as never, "pages-bucket"),
+      new ManualScheduler(),
+    );
     expect(await pages.get("offline")).toBe("<p>real offline</p>");
     expect(await pages.get("busy")).toContain("Busy");
     await pages.get("offline");
     expect(send).toHaveBeenCalledTimes(5);
     expect((send.mock.calls[0]![0] as GetObjectCommand).input.Bucket).toBe("pages-bucket");
+  });
+});
+
+describe("a pages bucket that does not answer", () => {
+  it("serves the placeholder once the load times out, and does not retry", async () => {
+    const scheduler = new ManualScheduler();
+    const loadPages = vi.fn(() => new Promise<never>(() => undefined));
+    const pages = createPageStore(loadPages, scheduler);
+
+    const busy = pages.get("busy");
+    scheduler.advanceTo(scheduler.now() + PAGE_LOAD_TIMEOUT_MS);
+    scheduler.runDue();
+
+    expect(await busy).toContain("Busy");
+    expect(await pages.get("offline")).toContain("Not Active");
+    expect(loadPages).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves no timer behind once the load answers", async () => {
+    const scheduler = new ManualScheduler();
+    const pages = createPageStore(() => Promise.resolve({ busy: "real" }), scheduler);
+
+    expect(await pages.get("busy")).toBe("real");
+    expect(scheduler.pendingTimers()).toBe(0);
   });
 });
 
@@ -137,7 +165,10 @@ describe("missing page objects", () => {
     const send = vi.fn(async (_command: GetObjectCommand) => {
       throw Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } });
     });
-    const pages = createPageStore(createBucketPageLoader({ send } as never, "b"));
+    const pages = createPageStore(
+      createBucketPageLoader({ send } as never, "b"),
+      new ManualScheduler(),
+    );
     expect(await pages.get("offline")).toContain("Not Active");
     expect(await pages.get("busy")).toContain("Busy");
   });

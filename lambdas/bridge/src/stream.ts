@@ -82,6 +82,15 @@ export type CloseReason =
   | "publish_failed"
   | "internal_error";
 
+/** Where a stream's setup time went, in ms; a phase that never ran is absent. */
+export interface StreamTimings {
+  subscribeMs?: number;
+  /** The first request frame's publish, acknowledged by the broker. */
+  publishMs?: number;
+  /** From the start of that publish to the first frame from the CLI. */
+  firstFrameMs?: number;
+}
+
 export interface StreamOutcome {
   /** The status the Visitor saw: the Origin's, or the bridge's own page. */
   status: number;
@@ -89,6 +98,7 @@ export interface StreamOutcome {
   framesLost: number;
   duplicatesDropped: number;
   closeReason: CloseReason;
+  timings?: StreamTimings;
 }
 
 export interface StreamParams {
@@ -154,6 +164,8 @@ export class BridgeStream {
     duplicatesDropped: 0,
     closeReason: "complete",
   };
+  private readonly timings: StreamTimings = {};
+  private firstPublishStartedAt: number | undefined;
   private settle!: () => void;
   private readonly settled = new Promise<void>((resolve) => (this.settle = resolve));
 
@@ -188,11 +200,13 @@ export class BridgeStream {
    * the broker may have delivered it.
    */
   async run(): Promise<StreamOutcome | undefined> {
+    const subscribeStartedAt = this.params.scheduler.monotonic();
     try {
       this.unsubscribe = await this.subscribeWithTimeout();
     } catch {
       return undefined;
     }
+    this.timings.subscribeMs = this.params.scheduler.monotonic() - subscribeStartedAt;
     this.begin();
     await this.settled;
     this.timers.stopAll();
@@ -201,7 +215,7 @@ export class BridgeStream {
     if (this.unsubscribe) {
       await settleWithin(this.params.scheduler, CLEANUP_TIMEOUT_MS, this.unsubscribe());
     }
-    return this.outcome;
+    return { ...this.outcome, timings: this.timings };
   }
 
   /** A half-dead cached connection can accept a subscribe and never answer; that must not hang the Visitor. */
@@ -343,6 +357,10 @@ export class BridgeStream {
       return;
     }
     if (!frame || toHex(frame.streamId) !== toHex(this.params.streamId)) return;
+
+    if (this.timings.firstFrameMs === undefined && this.firstPublishStartedAt !== undefined) {
+      this.timings.firstFrameMs = this.params.scheduler.monotonic() - this.firstPublishStartedAt;
+    }
 
     if (!this.writing) this.startSilenceTimer();
     switch (frame.type) {
@@ -576,6 +594,8 @@ export class BridgeStream {
 
   private async publishRequestFrame(): Promise<void> {
     const frame = this.params.requestFrames[this.nextRequestSeq]!;
+    const publishStartedAt = this.params.scheduler.monotonic();
+    if (this.nextRequestSeq === 0) this.firstPublishStartedAt = publishStartedAt;
     try {
       await this.params.transport.publish(this.requestTopic, frame);
     } catch {
@@ -583,6 +603,9 @@ export class BridgeStream {
       return;
     }
     if (this.finished) return;
+    if (this.nextRequestSeq === 0) {
+      this.timings.publishMs = this.params.scheduler.monotonic() - publishStartedAt;
+    }
     this.nextRequestSeq += 1;
     this.publishingRequestFrame = false;
     const transferMs = Math.ceil((frame.length * 1000) / PACING_BYTES_PER_SEC);
