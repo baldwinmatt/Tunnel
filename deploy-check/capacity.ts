@@ -192,12 +192,6 @@ async function readSlowly(live: LiveResponse, isDone: () => boolean): Promise<nu
   return bytes;
 }
 
-/**
- * (d) 1 slow viewer plus 7 healthy streams; the 9th request must be refused. Slots abandoned by an
- * earlier scenario would leave fewer than 8 free, so it starts only once a burst of 8 is admitted.
- * A write completes when the Lambda runtime accepts the chunk, so a slow viewer is not noticed: what
- * it received is printed, not judged, and its pace is bounded by the CLI's per-connection pacing.
- */
 async function warmUp(ctx: Ctx, before: string): Promise<void> {
   const warm = await warmUpBridge(ctx);
   if (warm.failure) ctx.say(`warm-up failed, ${before} will show why: ${warm.failure}`);
@@ -205,6 +199,12 @@ async function warmUp(ctx: Ctx, before: string): Promise<void> {
     ctx.say(`cold busy page before ${before}: ${warm.coldBusyMs} ms (not judged)`);
 }
 
+/**
+ * (d) 1 slow viewer plus 7 healthy streams; the 9th request must be refused. Slots abandoned by an
+ * earlier scenario would leave fewer than 8 free, so it starts only once a burst of 8 is admitted.
+ * A write completes when the Lambda runtime accepts the chunk, so a slow viewer is not noticed: what
+ * it received is printed, not judged, and its pace is bounded by the CLI's per-connection pacing.
+ */
 async function scenarioD(ctx: Ctx, slotsFreeWaitMs: number): Promise<Outcome> {
   const held = await untilSlotsFree(ctx, slotsFreeWaitMs, {
     everyMs: Math.min(5_000, slotsFreeWaitMs),
