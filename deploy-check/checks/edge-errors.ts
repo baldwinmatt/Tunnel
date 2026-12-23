@@ -7,7 +7,7 @@ import {
   renderShell,
   reservedConcurrencyCommand,
 } from "../lib/runbook-commands.ts";
-import { allOf, poll, sleep, untilReachable, type DeployCheck } from "./support.ts";
+import { allOf, poll, sleep, untilReachable, warmUpBridge, type DeployCheck } from "./support.ts";
 
 const MAX_STREAMS = 8;
 const HOLD_MS = 12_000;
@@ -56,23 +56,11 @@ export const edgeErrors: DeployCheck[] = [
     needs: ["ownerSession"],
     async run(ctx) {
       await ctx.serving();
-      // Every in-flight request occupies its own Bridge execution environment, so without a
-      // warm-up the 9th request would start a cold one. The 1 s bound below is therefore the warm-path
-      // guarantee; the cold busy page's time is only reported. The warm-up's own 9th request is
-      // busy-rejected, which is expected, and it is the cold measurement.
-      const warmUp = await Promise.all(
-        Array.from({ length: MAX_STREAMS + 1 }, () =>
-          ctx.http(`/sleep/${WARM_UP_HOLD_MS}`).catch((error: Error) => error),
-        ),
-      );
-      const failedWarmUps = warmUp.filter((result) => result instanceof Error);
-      if (failedWarmUps.length === warmUp.length)
-        return fail(`every warm-up request failed: ${failedWarmUps[0]!.message}`);
-      const cold = warmUp[MAX_STREAMS];
+      // The 1 s bound below is the warm-path guarantee; the cold busy page's time is only reported.
+      const warm = await warmUpBridge(ctx, WARM_UP_HOLD_MS);
+      if (warm.failure) return fail(warm.failure);
       const coldNote =
-        cold && !(cold instanceof Error) && cold.status === 503
-          ? `; cold busy page ${cold.elapsedMs} ms`
-          : "";
+        warm.coldBusyMs === undefined ? "" : `; cold busy page ${warm.coldBusyMs} ms`;
       await sleep(WARM_UP_SETTLE_MS);
       // Each holder's error is captured at creation, so one failing early cannot go unobserved.
       const holders = Array.from({ length: MAX_STREAMS }, () =>

@@ -12,6 +12,7 @@ import {
   type StreamTrace,
 } from "./lib/stats.ts";
 import type { LiveResponse } from "./lib/http.ts";
+import { warmUpBridge } from "./checks/support.ts";
 
 const MIB = 1024 * 1024;
 const SSE = { accept: "text/event-stream" };
@@ -208,6 +209,11 @@ async function scenarioD(ctx: Ctx): Promise<Outcome> {
 
 export async function runCapacity(ctx: Ctx): Promise<ScenarioReport[]> {
   const serving = await ctx.serving();
+  // The 1 s short-request bound is the warm-path guarantee; the cold busy page's time is information.
+  const warm = await warmUpBridge(ctx);
+  if (warm.failure) ctx.say(`warm-up failed, the scenarios will show why: ${warm.failure}`);
+  if (warm.coldBusyMs !== undefined)
+    ctx.say(`cold busy page before the scenarios: ${warm.coldBusyMs} ms (not judged)`);
   const scenarios: [string, (ctx: Ctx) => Promise<Outcome>][] = [
     ["(a) 2 uploads of 4 MB plus short requests", scenarioA],
     ["(b) 6 simultaneous 5 MB downloads", scenarioB],
