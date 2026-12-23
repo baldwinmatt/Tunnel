@@ -1,7 +1,6 @@
 import { FrameType, decodeFrame } from "@tunnel/codec";
 import { describe, expect, it, vi } from "vitest";
 import { handleVisitorRequest } from "../src/bridge.ts";
-import { CLEANUP_TIMEOUT_MS } from "../src/limits.ts";
 import type { BridgeTransport } from "../src/ports.ts";
 import { createTransportCache } from "../src/transport-cache.ts";
 import { visitorEvent } from "./support/events.ts";
@@ -25,7 +24,7 @@ function fakeTransport(connected = true) {
 describe("transport cache", () => {
   it("reuses a connected transport", async () => {
     const open = vi.fn(async () => fakeTransport());
-    const { connect } = createTransportCache(open, new ManualScheduler());
+    const connect = createTransportCache(open, new ManualScheduler());
     const first = await connect();
     expect(await connect()).toBe(first);
     expect(open).toHaveBeenCalledTimes(1);
@@ -34,7 +33,7 @@ describe("transport cache", () => {
   it("replaces a transport that is no longer connected and closes the old one", async () => {
     const stale = fakeTransport();
     const open = vi.fn().mockResolvedValueOnce(stale).mockResolvedValueOnce(fakeTransport());
-    const { connect } = createTransportCache(open, new ManualScheduler());
+    const connect = createTransportCache(open, new ManualScheduler());
     await connect();
     stale.connected = false;
     const next = await connect();
@@ -43,68 +42,9 @@ describe("transport cache", () => {
     expect(stale.close).toHaveBeenCalled();
   });
 
-  it("closes the cached connection on release and opens a new one afterwards", async () => {
-    const open = vi.fn(() => Promise.resolve(fakeTransport()));
-    const { connect, release } = createTransportCache(open, new ManualScheduler());
-    const first = await connect();
-    await release();
-    expect(first.close).toHaveBeenCalledOnce();
-    expect(await connect()).not.toBe(first);
-  });
-
-  it("gives up waiting for a release that never settles", async () => {
-    const scheduler = new ManualScheduler();
-    const stuck = { ...fakeTransport(), close: vi.fn(() => new Promise<void>(() => undefined)) };
-    const { connect, release } = createTransportCache(() => Promise.resolve(stuck), scheduler);
-    await connect();
-    const released = release();
-    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
-    scheduler.advanceTo(scheduler.now() + CLEANUP_TIMEOUT_MS);
-    scheduler.runDue();
-    await released;
-    expect(stuck.close).toHaveBeenCalledOnce();
-  });
-
-  it("does not wait for a connection that is still opening, and closes it when it arrives", async () => {
-    const scheduler = new ManualScheduler();
-    const late = fakeTransport();
-    let arrive!: (transport: typeof late) => void;
-    const { connect, release } = createTransportCache(
-      () => new Promise<typeof late>((resolve) => (arrive = resolve)),
-      scheduler,
-    );
-    void connect();
-    const released = release();
-    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
-    scheduler.advanceTo(scheduler.now() + CLEANUP_TIMEOUT_MS);
-    scheduler.runDue();
-    await released;
-
-    arrive(late);
-    await Promise.resolve();
-    expect(late.close).toHaveBeenCalledOnce();
-  });
-
-  it("keeps a connection opened while a release was waiting", async () => {
-    const first = fakeTransport();
-    const second = fakeTransport();
-    const opened = [first, second];
-    const { connect, release } = createTransportCache(
-      () => Promise.resolve(opened.shift()!),
-      new ManualScheduler(),
-    );
-    await connect();
-    const released = release();
-    const next = await connect();
-    await released;
-    expect(next).toBe(second);
-    expect(await connect()).toBe(second);
-    expect(second.close).not.toHaveBeenCalled();
-  });
-
   it("opens a new connection when asked for a fresh one", async () => {
     const open = vi.fn(async () => fakeTransport());
-    const { connect } = createTransportCache(open, new ManualScheduler());
+    const connect = createTransportCache(open, new ManualScheduler());
     const first = await connect();
     expect(await connect(true)).not.toBe(first);
     expect(open).toHaveBeenCalledTimes(2);
@@ -115,7 +55,7 @@ describe("transport cache", () => {
       .fn()
       .mockRejectedValueOnce(new Error("no"))
       .mockResolvedValueOnce(fakeTransport());
-    const { connect } = createTransportCache(open, new ManualScheduler());
+    const connect = createTransportCache(open, new ManualScheduler());
     await expect(connect()).rejects.toThrow("no");
     await expect(connect()).resolves.toBeDefined();
   });

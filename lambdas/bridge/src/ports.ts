@@ -85,8 +85,6 @@ export interface BridgeDeps {
   pages: PageStore;
   /** `fresh` discards any cached connection first, for a retry after one proved unusable. */
   connect(fresh?: boolean): Promise<BridgeTransport>;
-  /** Closes the connection `connect` cached, so no socket or keepalive timer outlives the invocation. */
-  release(): Promise<void>;
   scheduler: Scheduler;
   randomBytes(length: number): Uint8Array;
   log(line: LogLine): void;
