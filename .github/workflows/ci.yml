@@ -11,10 +11,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
-# Steps marked "SKIP-UNTIL-Pn" are conditional on files owned by a package that
-# may not have merged yet. Each prints an explicit notice from its Detect step
-# when skipped; delete the Detect step and its `if:` guards together once the
-# owning package is on main.
 jobs:
   rust:
     runs-on: ubuntu-latest
@@ -24,17 +20,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Detect Rust crates
-        id: crates
-        run: |
-          if compgen -G "crates/*/Cargo.toml" > /dev/null; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=SKIP-UNTIL-P1::No crates under crates/; fmt, clippy and test skipped."
-          fi
       - name: Crates inherit workspace lints
-        if: steps.crates.outputs.present == 'true'
         run: |
           status=0
           for manifest in crates/*/Cargo.toml; do
@@ -45,13 +31,10 @@ jobs:
           done
           exit $status
       - name: cargo fmt
-        if: steps.crates.outputs.present == 'true'
         run: cargo fmt --check
       - name: cargo clippy
-        if: steps.crates.outputs.present == 'true'
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
-        if: steps.crates.outputs.present == 'true'
         run: cargo test --workspace
 
   node:
@@ -70,17 +53,7 @@ jobs:
       - name: Unit tests (vitest)
         run: npm test
 
-      - name: Detect golden-vector drift check
-        id: drift
-        run: |
-          if [ -f spec/check-drift.mjs ]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=SKIP-UNTIL-P2::spec/check-drift.mjs absent; golden-vector drift check skipped."
-          fi
       - name: Golden-vector drift check
-        if: steps.drift.outputs.present == 'true'
         run: node spec/check-drift.mjs
 
       - name: cdk synth (example config, no AWS credentials)

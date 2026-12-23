@@ -101,7 +101,7 @@ The bridge Function URL has auth NONE, so the only gate is the `x-tunnel-ingress
 
 5. Verify with `deploy-check/run.sh --only ingress` (a direct request to the Function URL without the header is refused) and one Visitor request.
 
-Unverified until the first deploy: whether CloudFormation accepts the Secrets Manager dynamic reference in a CloudFront origin header. The fallback is in the README under "Bridge ingress".
+Unverified until the first deploy: whether CloudFormation accepts the Secrets Manager dynamic reference in a CloudFront origin header. The fallback is in [deploy.md](deploy.md#bridge-ingress).
 
 ## Revoking Sessions
 

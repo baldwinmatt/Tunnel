@@ -2,7 +2,7 @@
 
 A personal authenticated tunnel on AWS. A Rust CLI serves a local Origin as a named Tunnel; allow-listed, signed-in Visitors reach it over the internet. Infrastructure is AWS CDK (TypeScript). Vocabulary is in `GLOSSARY.md`.
 
-This spec is self-contained and build-ready. Where a later decision refined an earlier one, only the final answer is stated. The decision tickets and research under `.scratch/tunnel/` are the evidence (see [Appendix](#13-appendix-sources)). Behaviour that only a deployed run can confirm is listed in [section 10](#10-release-gate), and the build is not done until those checks pass.
+This spec is self-contained and build-ready. Where a later decision refined an earlier one, only the final answer is stated. Behaviour that only a deployed run can confirm is listed in [section 10](#10-release-gate), and the build is not done until those checks pass.
 
 **Personal values** (parent domain, parent zone name, home region, Owner email, budget recipient) are CDK parameters supplied at deploy time and never committed. This spec and the repo refer to them as `<parent-domain>`, `<home-region>` and so on.
 
@@ -274,7 +274,7 @@ spec/      golden vectors shared by the Rust and TypeScript codecs
 
 **Secrets.** The Google OAuth client id and secret live in a Secrets Manager secret the Owner creates once; the stack references it. The bridge ingress secrets (current and previous) are in Secrets Manager too.
 
-**Deploy.** Local only: `cdk bootstrap` in both regions, create the secret, then `cdk deploy --all` with the Owner's AWS profile. No CI deploy. The README carries a short deploy section and the secret-rotation runbook.
+**Deploy.** Local only: `cdk bootstrap` in both regions, create the secret, then `cdk deploy --all` with the Owner's AWS profile. No CI deploy. [deploy.md](deploy.md) holds the deploy facts and [runbooks.md](runbooks.md) the secret-rotation runbook.
 
 **Stack outputs read by `tunnel init`.** `tunnel init` calls `DescribeStacks` on stack `Tunnel` in the configured region. Outputs: tunnel domain, home region, user pool id, CLI app client id, Cognito login domain, identity pool id, IoT data endpoint, registry table name, stack schema version. The CLI refuses an unknown schema version with a redeploy-or-upgrade message. No export names.
 
@@ -299,7 +299,7 @@ spec/      golden vectors shared by the Rust and TypeScript codecs
 - **Accepted tradeoffs.**
   - The bridge Function URL is public, so a request without the secret header still starts a Lambda invocation before it is rejected. A flood of them consumes reserved concurrency and can throttle real Visitors. The rejection is cheap, and the concurrency cap and Budgets alert bound the cost.
   - The two slots reserved for short requests are guaranteed only against SSE admission (SSE is admitted only while fewer than 6 long streams are open). Ordinary requests that age past 15 s become long and can fill all 8 slots. Capacity scenario (c) measures the SSE case only.
-- `tunnel revoke --all` and the ingress-secret rotation are Owner runbook steps in the README.
+- `tunnel revoke --all` and the ingress-secret rotation are Owner runbook steps in [runbooks.md](runbooks.md).
 
 ## 9. Observability
 
@@ -392,7 +392,4 @@ Later milestones, in the order they are likely wanted:
 
 ## 13. Appendix: sources
 
-Decisions: `.scratch/tunnel/issues/04` to `17` (CLI UX, transport, auth, registry, wire protocol, domain, crates, CDK, guardrails, observability, testing, v1 cut) and `18` to `23` (browser ingress, trust boundary, presence fencing, wire contract, capacity, this release gate). Where `04` to `17` disagree with `18` to `23`, the later ticket wins.
-Review: `.scratch/tunnel/design-review.md`.
-Prototypes: ticket `11`, branch `prototype/sse-over-iot`; ticket `18`, branch `prototype/browser-http-ingress`.
-Research: `.scratch/tunnel/research/` (serverless streaming limits, edge auth and CLI login options, tunnel prior art, IoT Core as a channel).
+The decision tickets, design review, prototypes and research behind this spec were kept in untracked working notes and are not in this repository. Where they disagreed, the later decision won, and this spec states only the final answer.
