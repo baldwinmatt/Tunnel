@@ -174,6 +174,27 @@ describe("edge-errors.throttling", () => {
     expect(lambda.destroyed).toHaveBeenCalled();
   });
 
+  it("retries a first request that is throttled by invocations still ending", async () => {
+    const lambda = fakeLambda({});
+    const granted = lambda.ctx.stream.bind(lambda.ctx);
+    const statuses = [429, 429];
+    const attempts = vi.fn(async (...args: Parameters<Ctx["stream"]>) =>
+      statuses.length > 0
+        ? ({ status: statuses.shift()!, request: { destroy: vi.fn() } } as never)
+        : granted(...args),
+    );
+    lambda.ctx.stream = attempts as Ctx["stream"];
+    vi.useFakeTimers();
+    try {
+      const outcome = check.run(lambda.ctx);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await outcome).toMatchObject({ status: "PASS" });
+      expect(attempts).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("restores even when the scenario throws, and the dispose hook then does nothing", async () => {
     const lambda = fakeLambda({ streamThrows: true });
     await expect(check.run(lambda.ctx)).rejects.toThrow("socket hang up");

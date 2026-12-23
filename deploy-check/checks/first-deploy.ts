@@ -10,7 +10,7 @@ import { redact } from "../lib/redact.ts";
 import { secondsUntilRefused } from "../lib/propagation.ts";
 import { fail, pass } from "../lib/runner.ts";
 import { readLogObject } from "./logs.ts";
-import { allOf, poll, type DeployCheck } from "./support.ts";
+import { allOf, poll, untilReachable, type DeployCheck } from "./support.ts";
 
 /** `docs/runbooks.md`: the edge learns new keys "eventually"; a few minutes is the allowance. */
 const PROPAGATION_BOUND_MS = 5 * 60_000;
@@ -357,11 +357,7 @@ export const firstDeploy: DeployCheck[] = [
       const succeeded = runs.filter((run) => run.code === 0).length;
       const unexplained = runs.filter((run) => run.code !== 0 && !ROTATE_CONFLICT.test(run.stderr));
       // The edge learns the new keys eventually, so a Session signed with them is refused until then.
-      const answered = await poll(
-        async () => ((await ctx.http("/echo")).status === 200 ? true : undefined),
-        PROPAGATION_BOUND_MS,
-        PROPAGATION_PROBE_MS,
-      );
+      const unreachable = await untilReachable(ctx, PROPAGATION_BOUND_MS, { rereadKeys: true });
       return allOf(
         [
           elapsed >= REVOKE_HARD_TIMEOUT_MS ? "a run hit the hard timeout" : undefined,
@@ -369,9 +365,9 @@ export const firstDeploy: DeployCheck[] = [
           unexplained.length > 0
             ? `a run failed without reporting a conflict: ${redact(unexplained[0]!.stderr, ctx.secrets).trim().slice(0, 120)}`
             : undefined,
-          answered
-            ? undefined
-            : `after the rotations no request succeeded within ${PROPAGATION_BOUND_MS / 1000} s`,
+          unreachable
+            ? `after the rotations no request succeeded within ${PROPAGATION_BOUND_MS / 1000} s (last: ${unreachable})`
+            : undefined,
         ],
         `${succeeded} of 2 succeeded, a failure was a reported conflict, in ${Math.round(elapsed / 1000)} s; the Tunnel still answers`,
       );
@@ -384,10 +380,9 @@ export const firstDeploy: DeployCheck[] = [
     needs: ["signingKeyStoreArn", "ownerEmail"],
     async run(ctx) {
       await ctx.serving();
+      const unreachable = await untilReachable(ctx, PROPAGATION_BOUND_MS, { rereadKeys: true });
+      if (unreachable) return fail(`before revoking, /echo ${unreachable}`);
       const old = await ctx.session("owner");
-      const before = await ctx.http("/echo");
-      if (before.status !== 200)
-        return fail(`before revoking, the old Session got ${before.status}`);
 
       const revoked = await revoke(ctx, "--all");
       const startedAt = Date.now();
@@ -409,16 +404,12 @@ export const firstDeploy: DeployCheck[] = [
           `the old Session was still accepted ${PROPAGATION_BOUND_MS / 1000} s after revoking`,
         );
       }
-      const fresh = await poll(
-        async () => ((await ctx.http("/echo")).status === 200 ? true : undefined),
-        PROPAGATION_BOUND_MS,
-        PROPAGATION_PROBE_MS,
-      );
-      return fresh
-        ? pass(`the old Session was refused ${seconds} s after revoke returned; a new one works`)
-        : fail(
-            `a Session minted with the new key was refused after ${PROPAGATION_BOUND_MS / 1000} s`,
-          );
+      const refusedNew = await untilReachable(ctx, PROPAGATION_BOUND_MS, { rereadKeys: true });
+      return refusedNew
+        ? fail(
+            `a Session minted with the new key was refused after ${PROPAGATION_BOUND_MS / 1000} s (last: ${refusedNew})`,
+          )
+        : pass(`the old Session was refused ${seconds} s after revoke returned; a new one works`);
     },
   },
 ];

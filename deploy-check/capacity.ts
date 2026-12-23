@@ -46,7 +46,18 @@ async function download(ctx: Ctx, bytes: number): Promise<{ trace: StreamTrace; 
   }
 }
 
-async function upload(ctx: Ctx, bytes: number): Promise<boolean> {
+/** How a request ended, for a failure reason: its status, or the error that stopped it. */
+const describeReply = (reply: { status: number } | Error): string =>
+  reply instanceof Error ? reply.message : String(reply.status);
+
+/** Counts outcomes by label: `{"200": 11, "504": 2}` reads as "11x 200, 2x 504". */
+function tally(labels: readonly string[]): string {
+  const counts = new Map<string, number>();
+  for (const label of labels) counts.set(label, (counts.get(label) ?? 0) + 1);
+  return [...counts].map(([label, count]) => `${count}x ${label}`).join(", ") || "none";
+}
+
+async function upload(ctx: Ctx, bytes: number): Promise<{ intact: boolean; ended: string }> {
   const body = patternBytes(0, bytes);
   try {
     const reply = await ctx.http("/echo", {
@@ -55,22 +66,31 @@ async function upload(ctx: Ctx, bytes: number): Promise<boolean> {
       headers: { "content-type": "application/octet-stream" },
       timeoutMs: 180_000,
     });
-    return (
-      reply.status === 200 && reply.body.includes(createHash("sha256").update(body).digest("hex"))
-    );
-  } catch {
-    return false;
+    const intact =
+      reply.status === 200 && reply.body.includes(createHash("sha256").update(body).digest("hex"));
+    return {
+      intact,
+      ended: intact ? "intact" : `status ${reply.status}, digest mismatch or error`,
+    };
+  } catch (error) {
+    return { intact: false, ended: describeReply(error as Error) };
   }
 }
 
 /** Short GETs, one every 500 ms until `stop`, with each latency recorded. */
-function shortRequests(ctx: Ctx): { stop(): Promise<number[]> } {
+function shortRequests(ctx: Ctx): { stop(): Promise<{ latencies: number[]; statuses: string }> } {
   const latencies: number[] = [];
+  const outcomes: string[] = [];
   let running = true;
   const loop = (async () => {
     while (running) {
-      const reply = await ctx.http("/echo").catch(() => undefined);
-      latencies.push(reply?.status === 200 ? reply.elapsedMs : Number.POSITIVE_INFINITY);
+      const reply = await ctx.http("/echo").catch((error: Error) => error);
+      outcomes.push(describeReply(reply));
+      latencies.push(
+        !(reply instanceof Error) && reply.status === 200
+          ? reply.elapsedMs
+          : Number.POSITIVE_INFINITY,
+      );
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   })();
@@ -78,7 +98,7 @@ function shortRequests(ctx: Ctx): { stop(): Promise<number[]> } {
     async stop() {
       running = false;
       await loop;
-      return latencies;
+      return { latencies, statuses: tally(outcomes) };
     },
   };
 }
@@ -87,14 +107,14 @@ function shortRequests(ctx: Ctx): { stop(): Promise<number[]> } {
 async function scenarioA(ctx: Ctx): Promise<Outcome> {
   const shorts = shortRequests(ctx);
   const results = await Promise.all([upload(ctx, 4 * MIB), upload(ctx, 4 * MIB)]);
-  const latencies = await shorts.stop();
+  const { latencies, statuses } = await shorts.stop();
   return {
     measured: {
       traces: [],
-      seqGaps: results.filter((ok) => !ok).length,
+      seqGaps: results.filter((result) => !result.intact).length,
       shortRequestMs: latencies.length ? latencies : undefined,
     },
-    detail: `${results.filter(Boolean).length} of 2 uploads intact; ${latencies.length} short requests ran alongside`,
+    detail: `${results.filter((result) => result.intact).length} of 2 uploads intact (${results.map((result) => result.ended).join("; ")}); short requests ran alongside: ${statuses}`,
   };
 }
 
@@ -128,7 +148,7 @@ async function scenarioC(ctx: Ctx): Promise<Outcome> {
   const readers = lives.map((live) => drain(live.stream, live.startedAt));
   const shorts = shortRequests(ctx);
   await new Promise((resolve) => setTimeout(resolve, QUIET_SSE_MS));
-  const latencies = await shorts.stop();
+  const { latencies, statuses } = await shorts.stop();
   lives.forEach((live) => live.request.destroy());
   const results = await Promise.all(readers);
   const endedEarly = results.filter((result) => result.endedAtMs < QUIET_SSE_MS - 5_000).length;
@@ -142,7 +162,7 @@ async function scenarioC(ctx: Ctx): Promise<Outcome> {
       seqGaps: endedEarly,
       shortRequestMs: latencies,
     },
-    detail: `${endedEarly} of 6 streams ended before 5 minutes; ${latencies.length} short requests measured`,
+    detail: `${endedEarly} of 6 streams ended before 5 minutes; short requests: ${statuses}`,
   };
 }
 
@@ -168,7 +188,7 @@ async function scenarioD(ctx: Ctx): Promise<Outcome> {
   const slowRead = readSlowly(slow, 90_000).catch(() => 0);
   const healthy = Array.from({ length: 7 }, () => download(ctx, 10 * MIB));
   await new Promise((resolve) => setTimeout(resolve, 3_000));
-  const ninth = await ctx.http("/echo").catch(() => undefined);
+  const ninth = await ctx.http("/echo").catch((error: Error) => error);
   const results = await Promise.all(healthy);
   slow.request.destroy();
   const slowBytes = await slowRead;
@@ -176,10 +196,13 @@ async function scenarioD(ctx: Ctx): Promise<Outcome> {
     measured: {
       traces: results.map((r) => r.trace),
       seqGaps: results.filter((r) => !r.intact).length,
-      ninth: { rejectedAfterMs: ninth?.status === 503 ? ninth.elapsedMs : undefined },
+      ninth: {
+        rejectedAfterMs:
+          !(ninth instanceof Error) && ninth.status === 503 ? ninth.elapsedMs : undefined,
+      },
       shortRequestMs: undefined,
     },
-    detail: `${results.filter((r) => r.intact).length} of 7 healthy intact; slow viewer read ${slowBytes} bytes; 9th request answered ${ninth?.status ?? "with an error"}`,
+    detail: `${results.filter((r) => r.intact).length} of 7 healthy intact; slow viewer read ${slowBytes} bytes; 9th request ended: ${describeReply(ninth)}`,
   };
 }
 
