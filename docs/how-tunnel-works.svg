@@ -248,4 +248,5 @@ svg{color:#52656f}
 <text class="big" x="974" y="1750" style="text-anchor:start">501</text>
 <text class="p" x="974" y="1774" style="text-anchor:start">Visitor WebSockets are not</text>
 <text class="p" x="974" y="1791" style="text-anchor:start">supported. SSE is</text>
+<text class="p" x="974" y="1808" style="text-anchor:start">supported</text>
 </svg>
