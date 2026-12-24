@@ -1,0 +1,251 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 1838" width="1180" height="1838" role="img" aria-labelledby="title">
+<title id="title">How Tunnel works: the path of a visit, sign-in, frames, Name presence and limits</title>
+<style>.zone{fill:#e3eaee;stroke:#c9d5db;stroke-dasharray:5 4}.zone.home{fill:#fdf0e3;stroke:#b4530a}
+.node{fill:#fff;stroke:#c9d5db;stroke-width:1.5}.node.hot{stroke:#b4530a;stroke-width:2}
+.chip{fill:#fdf0e3;stroke:#c9d5db}
+.t{fill:#13242e;font-weight:700;font-size:15px;text-anchor:middle}
+.s{fill:#52656f;font-size:12.5px;text-anchor:middle}
+.l{fill:#13242e;font-size:12px}
+.z{fill:#52656f;font-size:11px;letter-spacing:.08em;font-weight:700}
+.wire{fill:none;stroke:currentColor;stroke-width:1.5}.wire.hot{stroke:#b4530a;stroke-width:2.5}
+.dash{stroke-dasharray:6 4}.life{stroke:#c9d5db;fill:none}
+
+text{font-family:system-ui,-apple-system,'Segoe UI',sans-serif}
+.mono,.monob{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;fill:#13242e}.monob{font-weight:700}
+.bg{fill:#eef2f4}.panel{fill:#fff;stroke:#c9d5db}.cell{fill:#e3eaee;stroke:#c9d5db}.chip.hot{stroke:#b4530a}.rule{fill:#b4530a}
+.h1{font-size:28px;font-weight:800;fill:#13242e}.h2{font-size:17px;font-weight:700;fill:#13242e}
+.p{font-size:13.5px;fill:#52656f}.dt{font-size:13.5px;font-weight:700;fill:#13242e}.big{font-size:24px;font-weight:700;fill:#13242e}
+svg{color:#52656f}
+@media (prefers-color-scheme:dark){.zone{fill:#101d24;stroke:#2c414c;stroke-dasharray:5 4}.zone.home{fill:#2b2117;stroke:#f4a259}.node{fill:#142229;stroke:#2c414c;stroke-width:1.5}.node.hot{stroke:#f4a259;stroke-width:2}.chip{fill:#2b2117;stroke:#2c414c}.t{fill:#e4eef2;font-weight:700;font-size:15px;text-anchor:middle}.s{fill:#93a8b3;font-size:12.5px;text-anchor:middle}.l{fill:#e4eef2;font-size:12px}.z{fill:#93a8b3;font-size:11px;letter-spacing:.08em;font-weight:700}.wire.hot{stroke:#f4a259;stroke-width:2.5}.life{stroke:#2c414c;fill:none}.mono,.monob{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;fill:#e4eef2}.bg{fill:#0d171d}.panel{fill:#142229;stroke:#2c414c}.cell{fill:#101d24;stroke:#2c414c}.chip.hot{stroke:#f4a259}.rule{fill:#f4a259}.h1{font-size:28px;font-weight:800;fill:#e4eef2}.h2{font-size:17px;font-weight:700;fill:#e4eef2}.p{font-size:13.5px;fill:#93a8b3}.dt{font-size:13.5px;font-weight:700;fill:#e4eef2}.big{font-size:24px;font-weight:700;fill:#e4eef2}svg{color:#93a8b3}}</style>
+<rect class="bg" width="1180" height="1838"/>
+<text class="h1" x="16" y="52" style="text-anchor:start">Tunnel puts a port on your laptop on the internet, for people you choose</text>
+<text class="p" x="16" y="82" style="text-anchor:start">A Rust CLI and your own AWS account. Your machine only dials out, so no inbound port is opened. Visitors sign in with</text>
+<text class="p" x="16" y="101" style="text-anchor:start">Google before anything reaches you, and it costs close to nothing while idle.</text>
+<rect class="chip hot" x="16" y="118" width="130" height="34" rx="6"/>
+<text class="mono" x="81.0" y="140" style="text-anchor:middle">tunnel 3000</text>
+<rect class="chip hot" x="184" y="118" width="350" height="34" rx="6"/>
+<text class="mono" x="359.0" y="140" style="text-anchor:middle">https://&lt;name&gt;.t.&lt;parent-domain&gt;</text>
+<text class="p" x="165" y="140" style="text-anchor:middle">→</text>
+<rect class="panel" x="16" y="170" width="1148" height="624" rx="10"/>
+<text class="h2" x="34" y="200" style="text-anchor:start">The path of a visit</text>
+<svg viewBox="0 0 1100 510" x="40" y="214" width="1100" height="510">
+<defs>
+<marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M0 0L10 5L0 10z" fill="currentColor"/>
+</marker>
+</defs>
+<rect class="zone" x="172" y="8" width="690" height="494" rx="10"/>
+<text class="z" x="850" y="28" text-anchor="end">YOUR AWS ACCOUNT</text>
+<rect class="zone home" x="884" y="96" width="212" height="336" rx="10"/>
+<text class="z" x="990" y="116" text-anchor="middle">YOUR MACHINE</text>
+<rect class="node" x="6" y="132" width="128" height="84" rx="6"/>
+<text class="t" x="70.0" y="171.5">Visitor</text>
+<text class="s" x="70.0" y="188.5">browser or phone</text>
+<rect class="node" x="206" y="132" width="178" height="84" rx="6"/>
+<text class="t" x="295.0" y="164.0">CloudFront</text>
+<text class="s" x="295.0" y="181.0">the Edge: checks the</text>
+<text class="s" x="295.0" y="196.0">Session cookie</text>
+<rect class="node" x="448" y="132" width="166" height="84" rx="6"/>
+<text class="t" x="531.0" y="164.0">Bridge Lambda</text>
+<text class="s" x="531.0" y="181.0">one run per</text>
+<text class="s" x="531.0" y="196.0">request</text>
+<rect class="node" x="678" y="132" width="140" height="84" rx="6"/>
+<text class="t" x="748.0" y="171.5">IoT Core</text>
+<text class="s" x="748.0" y="188.5">MQTT broker</text>
+<rect class="node hot" x="904" y="132" width="172" height="84" rx="6"/>
+<text class="t" x="990.0" y="171.5">tunnel CLI</text>
+<text class="s" x="990.0" y="188.5">Rust, foreground</text>
+<rect class="node hot" x="904" y="336" width="172" height="72" rx="6"/>
+<text class="t" x="990.0" y="369.5">Origin</text>
+<text class="s" x="990.0" y="386.5">127.0.0.1:&lt;port&gt;</text>
+<rect class="node" x="206" y="32" width="178" height="52" rx="6"/>
+<text class="t" x="295.0" y="55.5">S3</text>
+<text class="s" x="295.0" y="72.5">static error pages</text>
+<rect class="node" x="206" y="320" width="178" height="64" rx="6"/>
+<text class="t" x="295.0" y="349.5">Auth Lambda</text>
+<text class="s" x="295.0" y="366.5">the login host</text>
+<rect class="node" x="206" y="426" width="178" height="60" rx="6"/>
+<text class="t" x="295.0" y="453.5">Cognito + Google</text>
+<text class="s" x="295.0" y="470.5">proves the email</text>
+<rect class="node" x="448" y="320" width="166" height="84" rx="6"/>
+<text class="t" x="531.0" y="352.0">DynamoDB</text>
+<text class="s" x="531.0" y="369.0">Names, who may visit,</text>
+<text class="s" x="531.0" y="384.0">who is serving</text>
+<path class="wire" d="M134,174H206" marker-end="url(#a1)"/>
+<text class="l" x="170" y="164" text-anchor="middle">HTTPS</text>
+<path class="wire" d="M384,174H448" marker-end="url(#a1)"/>
+<text class="l" x="416" y="164" text-anchor="middle">+ secret</text>
+<path class="wire" d="M614,174H678" marker-end="url(#a1)" marker-start="url(#a1)"/>
+<text class="l" x="646" y="164" text-anchor="middle">frames</text>
+<path class="wire hot" d="M904,174H818" marker-end="url(#a1)" marker-start="url(#a1)"/>
+<text class="l" x="861" y="164" text-anchor="middle">frames</text>
+<text class="l" x="861" y="194" text-anchor="middle">dials out</text>
+<path class="wire hot" d="M990,216V336" marker-end="url(#a1)"/>
+<text class="l" x="998" y="280" text-anchor="start">plain HTTP</text>
+<path class="wire" d="M295,132V84" marker-end="url(#a1)"/>
+<text class="l" x="303" y="112" text-anchor="start">some pages</text>
+<path class="wire" d="M295,216V320" marker-end="url(#a1)"/>
+<text class="l" x="303" y="272" text-anchor="start">sign-in paths</text>
+<path class="wire" d="M295,384V426" marker-end="url(#a1)"/>
+<path class="wire" d="M70,216V352H206" marker-end="url(#a1)"/>
+<text class="l" x="76" y="342" text-anchor="start">sign in</text>
+<path class="wire" d="M531,216V320" marker-end="url(#a1)"/>
+<text class="l" x="539" y="272" text-anchor="start">may they? live?</text>
+<path class="wire" d="M930,216V362H614" marker-end="url(#a1)"/>
+<text class="l" x="740" y="352" text-anchor="middle">claim name + heartbeat</text>
+</svg>
+<text class="p" x="34" y="776" style="text-anchor:start">Orange is your machine and the connection it opens. TLS from the browser ends inside your AWS account, so this is not end-to-end encryption to the laptop.</text>
+<rect class="panel" x="16" y="810" width="678" height="496" rx="10"/>
+<text class="h2" x="34" y="840" style="text-anchor:start">Signing in, once per Tunnel</text>
+<svg viewBox="0 0 660 392" x="25" y="854" width="660" height="392">
+<defs>
+<marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M0 0L10 5L0 10z" fill="currentColor"/>
+</marker>
+</defs>
+<rect class="node" x="8" y="4" width="124" height="34" rx="6"/>
+<text class="t" x="70" y="26">Visitor</text>
+<path class="life" d="M70,38V388"/>
+<rect class="node" x="188" y="4" width="124" height="34" rx="6"/>
+<text class="t" x="250" y="26">Tunnel host</text>
+<path class="life" d="M250,38V388"/>
+<rect class="node" x="368" y="4" width="124" height="34" rx="6"/>
+<text class="t" x="430" y="26">Login host</text>
+<path class="life" d="M430,38V388"/>
+<rect class="node" x="528" y="4" width="124" height="34" rx="6"/>
+<text class="t" x="590" y="26">Google</text>
+<path class="life" d="M590,38V388"/>
+<path class="wire" d="M72,68H248" marker-end="url(#a2)"/>
+<text class="l" x="160.0" y="61" text-anchor="middle">1. open the URL</text>
+<path class="wire dash" d="M248,106H72" marker-end="url(#a2)"/>
+<text class="l" x="160.0" y="99" text-anchor="middle">2. redirect + nonce</text>
+<path class="wire" d="M72,144H428" marker-end="url(#a2)"/>
+<text class="l" x="250.0" y="137" text-anchor="middle">3. sign in</text>
+<path class="wire" d="M432,182H588" marker-end="url(#a2)"/>
+<text class="l" x="510.0" y="175" text-anchor="middle">4. via Cognito</text>
+<rect class="chip" x="354" y="208" width="152" height="24" rx="12"/>
+<text class="l" x="430" y="224" text-anchor="middle">5. email on Allow-list?</text>
+<path class="wire dash" d="M428,266H72" marker-end="url(#a2)"/>
+<text class="l" x="250.0" y="259" text-anchor="middle">6. Grant: 60 s, one use</text>
+<path class="wire" d="M72,308H248" marker-end="url(#a2)"/>
+<text class="l" x="160.0" y="301" text-anchor="middle">7. redeem Grant</text>
+<path class="wire dash" d="M248,346H72" marker-end="url(#a2)"/>
+<text class="l" x="160.0" y="339" text-anchor="middle">8. Session cookie: 12 h</text>
+</svg>
+<text class="p" x="34" y="1270" style="text-anchor:start">The nonce ties the Grant to the browser that asked. A Session works on one Tunnel host only.</text>
+<rect class="panel" x="710" y="810" width="454" height="496" rx="10"/>
+<text class="h2" x="728" y="840" style="text-anchor:start">One request, in frames</text>
+<svg viewBox="0 0 520 392" x="717" y="854" width="440" height="332">
+<defs>
+<marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M0 0L10 5L0 10z" fill="currentColor"/>
+</marker>
+</defs>
+<rect class="node" x="18" y="4" width="124" height="34" rx="6"/>
+<text class="t" x="80" y="26">Bridge</text>
+<path class="life" d="M80,38V388"/>
+<rect class="node" x="218" y="4" width="124" height="34" rx="6"/>
+<text class="t" x="280" y="26">CLI</text>
+<path class="life" d="M280,38V388"/>
+<rect class="node" x="378" y="4" width="124" height="34" rx="6"/>
+<text class="t" x="440" y="26">Origin</text>
+<path class="life" d="M440,38V388"/>
+<path class="wire" d="M82,68H278" marker-end="url(#a3)"/>
+<text class="l" x="180.0" y="61" text-anchor="middle">REQ_HEAD, DATA, END</text>
+<path class="wire dash" d="M278,106H82" marker-end="url(#a3)"/>
+<text class="l" x="180.0" y="99" text-anchor="middle">ACK within 3 s</text>
+<path class="wire" d="M282,148H438" marker-end="url(#a3)"/>
+<text class="l" x="360.0" y="141" text-anchor="middle">HTTP request</text>
+<path class="wire dash" d="M438,190H282" marker-end="url(#a3)"/>
+<text class="l" x="360.0" y="183" text-anchor="middle">response</text>
+<path class="wire dash" d="M278,228H82" marker-end="url(#a3)"/>
+<text class="l" x="180.0" y="221" text-anchor="middle">RES_HEAD</text>
+<path class="wire dash" d="M278,266H82" marker-end="url(#a3)"/>
+<text class="l" x="180.0" y="259" text-anchor="middle">DATA, DATA, DATA …</text>
+<path class="wire" d="M82,304H278" marker-end="url(#a3)"/>
+<text class="l" x="180.0" y="297" text-anchor="middle">ACK every 4 frames</text>
+<path class="wire dash" d="M278,342H82" marker-end="url(#a3)"/>
+<text class="l" x="180.0" y="335" text-anchor="middle">END</text>
+<rect class="chip" x="4" y="362" width="152" height="24" rx="12"/>
+<text class="l" x="80" y="378" text-anchor="middle">recheck every 30 s</text>
+</svg>
+<text class="p" x="728" y="1214" style="text-anchor:start">Frames travel through IoT Core. A lost frame fails the</text>
+<text class="p" x="728" y="1233" style="text-anchor:start">request; nothing is resent, because replaying a POST is</text>
+<text class="p" x="728" y="1252" style="text-anchor:start">unsafe.</text>
+<rect class="panel" x="16" y="1322" width="566" height="330" rx="10"/>
+<text class="h2" x="34" y="1352" style="text-anchor:start">Inside a frame</text>
+<rect class="cell" x="34" y="1372" width="62" height="54"/>
+<text class="monob" x="65.0" y="1394" style="text-anchor:middle">type</text>
+<text class="mono" x="65.0" y="1414" style="text-anchor:middle">1 B</text>
+<rect class="cell" x="96" y="1372" width="62" height="54"/>
+<text class="monob" x="127.0" y="1394" style="text-anchor:middle">flags</text>
+<text class="mono" x="127.0" y="1414" style="text-anchor:middle">1 B</text>
+<rect class="cell" x="158" y="1372" width="130" height="54"/>
+<text class="monob" x="223.0" y="1394" style="text-anchor:middle">stream id</text>
+<text class="mono" x="223.0" y="1414" style="text-anchor:middle">8 B</text>
+<rect class="cell" x="288" y="1372" width="84" height="54"/>
+<text class="monob" x="330.0" y="1394" style="text-anchor:middle">seq</text>
+<text class="mono" x="330.0" y="1414" style="text-anchor:middle">4 B</text>
+<rect class="chip" x="372" y="1372" width="192" height="54"/>
+<text class="monob" x="468.0" y="1394" style="text-anchor:middle">payload</text>
+<text class="mono" x="468.0" y="1414" style="text-anchor:middle">≤ 100 KB</text>
+<text class="mono" x="34" y="1456" style="text-anchor:start">REQ_HEAD RES_HEAD DATA END CANCEL ACK PING ERROR</text>
+<text class="dt" x="34" y="1494" style="text-anchor:start">To the CLI</text>
+<text class="p" x="146" y="1494" style="text-anchor:start">t/v1/{name}/g/{gen}/req</text>
+<text class="dt" x="34" y="1521" style="text-anchor:start">To the bridge</text>
+<text class="p" x="146" y="1521" style="text-anchor:start">t/v1/{name}/s/{stream_id}</text>
+<text class="dt" x="34" y="1548" style="text-anchor:start">Pacing</text>
+<text class="p" x="146" y="1548" style="text-anchor:start">About 400 KB/s, roughly 4 frames in flight, to stay</text>
+<text class="p" x="146" y="1566" style="text-anchor:start">under IoT Core limits</text>
+<rect class="panel" x="598" y="1322" width="566" height="330" rx="10"/>
+<text class="h2" x="616" y="1352" style="text-anchor:start">Who is serving a Name</text>
+<rect class="cell" x="616" y="1368" width="66" height="28" rx="14"/>
+<text class="mono" x="649.0" y="1387" style="text-anchor:middle">claim</text>
+<text class="p" x="695" y="1387" style="text-anchor:middle">→</text>
+<rect class="cell" x="708" y="1368" width="100" height="28" rx="14"/>
+<text class="mono" x="758.0" y="1387" style="text-anchor:middle">connecting</text>
+<text class="p" x="821" y="1387" style="text-anchor:middle">→</text>
+<rect class="chip hot" x="834" y="1368" width="66" height="28" rx="14"/>
+<text class="mono" x="867.0" y="1387" style="text-anchor:middle">ready</text>
+<text class="p" x="913" y="1387" style="text-anchor:middle">→</text>
+<rect class="cell" x="926" y="1368" width="80" height="28" rx="14"/>
+<text class="mono" x="966.0" y="1387" style="text-anchor:middle">offline</text>
+<text class="dt" x="616" y="1424" style="text-anchor:start">Heartbeat</text>
+<text class="p" x="716" y="1424" style="text-anchor:start">Every 30 s. The lease lasts 90 s, so a crashed CLI frees the</text>
+<text class="p" x="716" y="1442" style="text-anchor:start">Name</text>
+<text class="dt" x="616" y="1469" style="text-anchor:start">Generation</text>
+<text class="p" x="716" y="1469" style="text-anchor:start">A new random value on each connect. A displaced CLI gets no</text>
+<text class="p" x="716" y="1487" style="text-anchor:start">new requests</text>
+<text class="dt" x="616" y="1514" style="text-anchor:start">Takeover</text>
+<text class="p" x="716" y="1514" style="text-anchor:start">--takeover serves a Name another CLI holds; the old one</text>
+<text class="p" x="716" y="1532" style="text-anchor:start">exits and says why</text>
+<text class="dt" x="616" y="1559" style="text-anchor:start">Removal</text>
+<text class="p" x="716" y="1559" style="text-anchor:start">visitors rm or allow rm blocks new requests at once and ends</text>
+<text class="p" x="716" y="1577" style="text-anchor:start">open streams within about 30 s</text>
+<text class="dt" x="616" y="1604" style="text-anchor:start">Kill switch</text>
+<text class="p" x="716" y="1604" style="text-anchor:start">Two AWS CLI commands stop all traffic</text>
+<rect class="panel" x="16" y="1668" width="1148" height="154" rx="10"/>
+<text class="h2" x="34" y="1698" style="text-anchor:start">Limits to plan around</text>
+<rect class="rule" x="34" y="1716" width="172" height="3"/>
+<text class="big" x="34" y="1750" style="text-anchor:start">4 MB</text>
+<text class="p" x="34" y="1774" style="text-anchor:start">largest request body</text>
+<rect class="rule" x="222" y="1716" width="172" height="3"/>
+<text class="big" x="222" y="1750" style="text-anchor:start">10 MB</text>
+<text class="p" x="222" y="1774" style="text-anchor:start">largest response, best</text>
+<text class="p" x="222" y="1791" style="text-anchor:start">effort</text>
+<rect class="rule" x="410" y="1716" width="172" height="3"/>
+<text class="big" x="410" y="1750" style="text-anchor:start">8</text>
+<text class="p" x="410" y="1774" style="text-anchor:start">streams per CLI, 2 of them</text>
+<text class="p" x="410" y="1791" style="text-anchor:start">uploads</text>
+<rect class="rule" x="598" y="1716" width="172" height="3"/>
+<text class="big" x="598" y="1750" style="text-anchor:start">~880 s</text>
+<text class="p" x="598" y="1774" style="text-anchor:start">longest stream, then cut</text>
+<text class="p" x="598" y="1791" style="text-anchor:start">cleanly</text>
+<rect class="rule" x="786" y="1716" width="172" height="3"/>
+<text class="big" x="786" y="1750" style="text-anchor:start">120 s</text>
+<text class="p" x="786" y="1774" style="text-anchor:start">quiet stream is dropped</text>
+<rect class="rule" x="974" y="1716" width="172" height="3"/>
+<text class="big" x="974" y="1750" style="text-anchor:start">501</text>
+<text class="p" x="974" y="1774" style="text-anchor:start">Visitor WebSockets are not</text>
+<text class="p" x="974" y="1791" style="text-anchor:start">supported. SSE is</text>
+</svg>
