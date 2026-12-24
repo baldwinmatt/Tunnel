@@ -37,6 +37,7 @@ tests/         end-to-end and shared-broker tests
 
 | Document | Holds |
 | --- | --- |
+| [docs/how-tunnel-works.svg](docs/how-tunnel-works.svg) | one-page picture of how Tunnel works |
 | [GLOSSARY.md](GLOSSARY.md) | vocabulary |
 | [docs/spec.md](docs/spec.md) | the build spec |
 | [docs/deploy.md](docs/deploy.md) | configuration, guardrails, bridge ingress, edge Function and signing keys |
