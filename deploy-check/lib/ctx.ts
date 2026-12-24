@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { startFixture, type Fixture } from "../fixture/origin.ts";
 import { parseClaimedNames } from "./names.ts";
+import { cdkEnvironment } from "./cdk-credentials.ts";
 import { redact } from "./redact.ts";
 import type { DeployEnv } from "./envfile.ts";
 import type { Reply } from "./expect.ts";
@@ -272,7 +273,12 @@ export function createCtx(env: DeployEnv): Ctx {
       return child;
     },
     async cdk(args) {
-      const child = spawnLogged(cdkBinary, args, awsEnv, infraDirectory);
+      const cdk = await cdkEnvironment(awsEnv, () =>
+        exec("aws", ["configure", "export-credentials", "--format", "process"], { env: awsEnv }),
+      );
+      cdk.secrets.forEach(remember);
+      if (cdk.notice) console.log(`  cdk: ${cdk.notice}`);
+      const child = spawnLogged(cdkBinary, args, cdk.env, infraDirectory);
       cleanups.push(() => child.stop());
       let forwarded = 0;
       const forward = () => {

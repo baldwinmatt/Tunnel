@@ -43,6 +43,8 @@ Interrupting a run (Ctrl-C) restores what the checks changed; press it once and 
 
 Each check prints `PASS`, `FAIL`, `SKIP` or `MANUAL` with a one-line reason. A matrix is written to `deploy-check/results/<timestamp>.md` (gitignored). **SKIP** means a documented prerequisite is missing (the reason names it: an unset `env.local` value, `infra/deploy.config.json`, `--fast`); every SKIP is listed again in the summary because it means that part was not covered. Session cookies, tokens and keys are redacted from everything printed or recorded.
 
+Checks run one at a time and share the CLI's 8 stream slots, so a check must not leave a chatty stream abandoned: the Bridge cannot see a Visitor leave and only `DATA` resets its idle ceiling, so such a stream holds its slot for 880 s and fails every slot check after it (this is how the throttling check once starved `streams.mid-body-interruption` and `streams.slow-viewer`). A stream a check holds open either ends by itself (a finite `/sse?count=N`) or is ended by the change under test; `test/abandoned-streams.test.ts` pins the few endless ones.
+
 The scripts start a local fixture Origin (`fixture/origin.ts`) and the real CLI serving it on `TUNNEL_NAME`, once, and stop both at the end. Scenarios that need two hosts claim `SECOND_TUNNEL_NAME` (default `<TUNNEL_NAME>-b`) and release it when the run ends.
 
 ## Areas
@@ -76,6 +78,10 @@ The scripts start a local fixture Origin (`fixture/origin.ts`) and the real CLI 
 2. waits out the bridge's 5 minute secret cache (plus a margin), so every warm bridge holds the new pair before CloudFront sends the new value;
 3. runs `cdk deploy Tunnel -c ingressSecretVersion=<VersionId>` from `infra/`, printing CDK's progress, then checks that a Visitor request works, the old secret still reaches the bridge, and a wrong one gets 403;
 4. removes `previous`, waits out the cache again, and checks that the old secret now gets 403 while the new one and a Visitor request still work.
+
+If a run died mid-rotation, the secret still holds `current` and `previous`. The check starts by finishing that rotation: it waits out whatever remains of the 5 minute cache (from the secret version's creation time), redeploys with the stored version id, drops `previous`, and then rotates normally. If the redeploy fails, or the version id cannot be read, it fails with a precise message and leaves both values in place.
+
+`cdk deploy` runs with short-lived credentials from `aws configure export-credentials --format process` for the configured `AWS_PROFILE`, passed in the environment of the CDK process only (never in arguments, never to another child). CDK's own SDK can reject an SSO token that the AWS CLI still refreshes. The values are added to the redaction list and appear in no output or results file. When the export fails, or no profile is set, CDK runs with the profile as before and a line says so.
 
 The direct Function URL calls send a placeholder `x-tunnel-user` and no `x-tunnel-host`: an accepted secret gets the bridge's offline page (404) and a refused one the plain 403.
 

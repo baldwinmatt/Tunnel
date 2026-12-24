@@ -25,6 +25,12 @@ const WARM_UP_HOLD_MS = 1_500;
 const WARM_UP_SETTLE_MS = 1_000;
 const THROTTLED_TO = 1;
 const THROTTLE_TAKES_EFFECT_MS = 90_000;
+/**
+ * The held stream is abandoned at the end: the Bridge cannot see a Visitor leave and a chatty stream
+ * never trips its idle ceiling, so one that never ends would keep a CLI slot for 880 s and starve
+ * every slot check after it. The Origin ends this one, after the throttle window plus margin.
+ */
+const HELD_STREAM_EVENTS = THROTTLE_TAKES_EFFECT_MS / 1000 + 60;
 
 const SERVICE_RETURNS_WITHIN_MS = 180_000;
 /**
@@ -142,7 +148,7 @@ export const edgeErrors: DeployCheck[] = [
         const firstStatuses: number[] = [];
         held = await poll(
           async () => {
-            const stream = await ctx.stream("/sse?count=0&interval=1000", {
+            const stream = await ctx.stream(`/sse?count=${HELD_STREAM_EVENTS}&interval=1000`, {
               headers: { accept: "text/event-stream" },
               timeoutMs: 180_000,
             });

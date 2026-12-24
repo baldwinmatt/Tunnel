@@ -6,17 +6,20 @@ export interface SecretPair {
   previous?: string;
 }
 
-/** Failures carry fixed text only: a parse error from a secret's content could quote the secret. */
+/**
+ * An empty `previous` counts as absent: it never matches a header, and `withoutPrevious` removes it.
+ * Failures carry fixed text only: a parse error from a secret's content could quote the secret. */
 export function parsePair(secretString: string): SecretPair {
   let current: unknown;
+  let previous: unknown;
   try {
-    ({ current } = JSON.parse(secretString) as { current?: unknown });
+    ({ current, previous } = JSON.parse(secretString) as { current?: unknown; previous?: unknown });
   } catch {
     throw new Error("the secret is not JSON");
   }
   if (typeof current !== "string" || current === "")
     throw new Error("the secret has no current value");
-  return { current };
+  return typeof previous === "string" && previous !== "" ? { current, previous } : { current };
 }
 
 /** The old value becomes `previous`; it is never empty, because an empty value would match an empty header. */
