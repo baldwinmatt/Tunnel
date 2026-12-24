@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::{interval, sleep_until, timeout, Instant, MissedTickBehavior};
@@ -463,8 +464,18 @@ impl<T: Transport> Connection<T> {
             Some(live) => live.inbound.try_send(inbound),
             None => return,
         };
-        if queued.is_err() {
-            self.fail_stream(stream, ErrorCode::Busy, "inbound queue full");
+        match queued {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.fail_stream(stream, ErrorCode::Busy, "inbound queue full");
+            }
+            // The task returned and its `Finished` is still on the way, with the response
+            // possibly still queued: only the bridge giving up may discard that.
+            Err(TrySendError::Closed(Inbound::Cancel)) => {
+                self.remove_live(stream);
+                self.scheduler.close_stream(stream);
+            }
+            Err(TrySendError::Closed(_)) => {}
         }
     }
 
@@ -794,6 +805,76 @@ mod tests {
 
     fn stream_number(n: u64) -> StreamId {
         StreamId(n.to_be_bytes())
+    }
+
+    /// A live stream whose task has returned but whose `Finished` is not yet handled.
+    fn stream_with_returned_task(connection: &mut Connection<SilentTransport>, id: StreamId) {
+        let (inbound, _) = mpsc::channel(STREAM_QUEUE_FRAMES);
+        connection.scheduler.open_stream(id);
+        connection.scheduler.send_end(id).unwrap();
+        let live = LiveStream {
+            inbound,
+            writable: watch::channel(true).0,
+            backlog: Backlog::default(),
+            started: Instant::now(),
+            event_stream: false,
+            upload: false,
+            terminal: Some(FrameType::End),
+            terminal_published: false,
+            abort: connection.tasks.spawn(async {}),
+        };
+        connection.streams.insert(id, live);
+    }
+
+    fn from_bridge(stream_id: StreamId, kind: FrameType) -> Frame {
+        Frame {
+            kind,
+            direction: Role::Bridge.sends(),
+            stream_id,
+            seq: 0,
+            payload: Vec::new(),
+        }
+    }
+
+    async fn published_kinds(
+        connection: &mut Connection<SilentTransport>,
+        transport: &SilentTransport,
+    ) -> Vec<FrameType> {
+        while let Some(wake) = connection.drain_scheduler().await.unwrap() {
+            sleep_until(wake).await;
+        }
+        let published = transport.published.lock().unwrap();
+        published
+            .iter()
+            .map(|bytes| Frame::decode(bytes).unwrap().kind)
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_ping_for_a_returned_task_leaves_its_response_queued() {
+        let (mut connection, transport) = silent_connection();
+        let stream = stream_number(1);
+        stream_with_returned_task(&mut connection, stream);
+
+        connection.route_to_stream(from_bridge(stream, FrameType::Ping));
+        connection.on_stream_finished(stream);
+
+        assert_eq!(
+            published_kinds(&mut connection, &transport).await,
+            [FrameType::End]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_for_a_returned_task_drops_its_queued_response() {
+        let (mut connection, transport) = silent_connection();
+        let stream = stream_number(1);
+        stream_with_returned_task(&mut connection, stream);
+
+        connection.route_to_stream(from_bridge(stream, FrameType::Cancel));
+        connection.on_stream_finished(stream);
+
+        assert_eq!(published_kinds(&mut connection, &transport).await, []);
     }
 
     #[tokio::test(start_paused = true)]
