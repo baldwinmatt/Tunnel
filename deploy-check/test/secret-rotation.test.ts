@@ -6,6 +6,7 @@ import type { Reply } from "../lib/expect.ts";
 import { parsePair, rotatedPair, withoutPrevious } from "../lib/secret-pair.ts";
 
 const OLD = "old-secret-value-0123456789";
+const LEFT_OVER_PREVIOUS = "left-over-previous-0123456789";
 const [check] = secretRotation;
 
 const reply = (status: number): Reply => ({
@@ -22,9 +23,15 @@ function fakeStack(
     deployCode?: number;
     deployThrows?: boolean;
     putThrows?: boolean;
+    /** The secret starts with both values, written `leftAgoMs` ago by a run that died. */
+    interrupted?: { leftAgoMs: number; withVersionId?: boolean };
   } = {},
 ) {
-  let stored: { current: string; previous?: string } = { current: OLD };
+  let stored: { current: string; previous?: string } = options.interrupted
+    ? { current: OLD, previous: LEFT_OVER_PREVIOUS }
+    : { current: OLD };
+  let storedVersion = "version-0";
+  let storedAt = Date.now() - (options.interrupted?.leftAgoMs ?? 0);
   const events: string[] = [];
   const said: string[] = [];
   const argv: string[] = [];
@@ -42,7 +49,14 @@ function fakeStack(
     awsJson: async (args: string[]) => {
       argv.push(...args);
       if (args[0] === "lambda") return "arn:aws:secretsmanager:example-region-1:secret";
-      if (args[1] === "get-secret-value") return { SecretString: JSON.stringify(stored) };
+      if (args[1] === "get-secret-value")
+        return {
+          SecretString: JSON.stringify(stored),
+          ...(options.interrupted?.withVersionId === false || storedVersion === ""
+            ? {}
+            : { VersionId: storedVersion }),
+          CreatedDate: storedAt / 1000,
+        };
       if (options.putThrows) throw new Error("aws secretsmanager put-secret-value failed: timeout");
       const file = args[args.indexOf("--secret-string") + 1]!.replace("file://", "");
       secretFiles.push(file);
@@ -50,11 +64,14 @@ function fakeStack(
       const event = stored.previous === undefined ? "drop-previous" : "write-pair";
       events.push(event);
       clock[event] = Date.now();
-      return { VersionId: `version-${++versions}` };
+      storedVersion = `version-${++versions}`;
+      storedAt = Date.now();
+      return { VersionId: storedVersion };
     },
     cdk: async (args: string[]) => {
       argv.push(...args);
       events.push("deploy");
+      clock["first-deploy"] ??= Date.now();
       clock["deploy"] = Date.now();
       if (options.deployThrows) throw new Error("cdk could not start");
       return options.deployCode ?? 0;
@@ -183,5 +200,62 @@ describe("ingress.secret-rotation", () => {
     await expect(check!.run(stack.ctx)).rejects.toThrow("timeout");
 
     expect(stack.said.join("\n")).toContain("list-secret-version-ids");
+  });
+
+  describe("after a run that died mid-rotation", () => {
+    it("redeploys with the stored version before dropping previous, then rotates", async () => {
+      const stack = fakeStack({ interrupted: { leftAgoMs: 10 * 60_000 } });
+      const outcome = await runWithClock(stack.ctx);
+
+      expect(outcome).toMatchObject({ status: "PASS" });
+      expect(stack.events).toEqual([
+        "deploy",
+        "drop-previous",
+        "write-pair",
+        "deploy",
+        "drop-previous",
+      ]);
+      expect(stack.argv).toContain("ingressSecretVersion=version-0");
+    });
+
+    it("waits out the rest of the bridge cache measured from when the pair was written", async () => {
+      const stack = fakeStack({ interrupted: { leftAgoMs: 60_000 } });
+      const started = Date.now();
+      await runWithClock(stack.ctx);
+
+      const waited = stack.clock["first-deploy"]! - started;
+      expect(waited).toBeGreaterThanOrEqual(4 * 60_000 + 30_000 - 1_000);
+      expect(waited).toBeLessThan(5 * 60_000);
+    });
+
+    it("never drops previous when the redeploy fails, and names the stored version", async () => {
+      const stack = fakeStack({ interrupted: { leftAgoMs: 10 * 60_000 }, deployCode: 1 });
+      const outcome = await runWithClock(stack.ctx);
+
+      expect(outcome).toMatchObject({ status: "FAIL" });
+      expect(outcome.reason).toMatch(/interrupted rotation; the secret still holds both values/);
+      expect(stack.events).toEqual(["deploy"]);
+      expect(stack.stored().previous).toBe(LEFT_OVER_PREVIOUS);
+      expect(stack.said.join("\n")).toContain("ingressSecretVersion=version-0");
+    });
+
+    it("fails with a precise message and changes nothing when the version id is unknown", async () => {
+      const stack = fakeStack({ interrupted: { leftAgoMs: 0, withVersionId: false } });
+      const outcome = await runWithClock(stack.ctx);
+
+      expect(outcome).toMatchObject({ status: "FAIL" });
+      expect(outcome.reason).toMatch(/version id could not be read/);
+      expect(stack.events).toEqual([]);
+      expect(stack.stored().previous).toBe(LEFT_OVER_PREVIOUS);
+    });
+
+    it("keeps the left-over values out of say, argv and the outcome", async () => {
+      const stack = fakeStack({ interrupted: { leftAgoMs: 10 * 60_000 } });
+      const outcome = await runWithClock(stack.ctx);
+      const everything = [...stack.argv, ...stack.said, outcome.reason].join("\n");
+
+      expect(everything).not.toContain(LEFT_OVER_PREVIOUS);
+      expect(everything).not.toContain(OLD);
+    });
   });
 });

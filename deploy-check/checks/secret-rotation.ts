@@ -48,6 +48,18 @@ async function writePair(ctx: Ctx, secretArn: string, pair: SecretPair): Promise
   }
 }
 
+/** Redeploys so the CloudFront header re-resolves its secret reference to `versionId`. */
+async function redeploy(ctx: Ctx, versionId: string): Promise<number | null> {
+  return ctx.cdk(["deploy", TUNNEL_STACK_NAME, "-c", `ingressSecretVersion=${versionId}`]);
+}
+
+interface StoredSecret {
+  SecretString: string;
+  VersionId?: string;
+  /** Epoch seconds, as `aws secretsmanager get-secret-value --output json` prints it. */
+  CreatedDate?: number;
+}
+
 function finishByHand(stage: Stage, versionId: string | undefined): string {
   const minutes = BRIDGE_SECRET_CACHE_MS / 60_000;
   const dropPrevious = `Wait ${minutes} minutes, then drop \`previous\` as in step 4 of "Ingress secret rotation" in docs/runbooks.md.`;
@@ -105,13 +117,49 @@ export const secretRotation: DeployCheck[] = [
       ctx.onDispose(async () => explain());
 
       try {
-        const stored = (await ctx.awsJson([
-          "secretsmanager",
-          "get-secret-value",
-          "--secret-id",
-          secretArn,
-        ])) as { SecretString: string };
-        const old = parsePair(stored.SecretString);
+        const readSecret = async () =>
+          (await ctx.awsJson([
+            "secretsmanager",
+            "get-secret-value",
+            "--secret-id",
+            secretArn,
+          ])) as StoredSecret;
+        let stored = await readSecret();
+        let old = parsePair(stored.SecretString);
+        if (old.previous !== undefined) {
+          // A run that died mid-rotation: CloudFront may still send `previous`, which must stay valid
+          // until a deploy has finished with `current`.
+          ctx.secrets.push(old.current, old.previous);
+          if (stored.VersionId === undefined)
+            return fail(
+              "the secret holds both `current` and `previous` from an interrupted rotation, but its version id could not be read; finish it by hand as in docs/runbooks.md 'Ingress secret rotation'",
+            );
+          stage = "pair-written";
+          versionId = stored.VersionId;
+          ctx.say(`finishing an interrupted rotation first (secret version ${versionId})`);
+          const writtenAt =
+            stored.CreatedDate === undefined ? Date.now() : stored.CreatedDate * 1000;
+          const cacheAgeMs = Math.max(0, Date.now() - writtenAt);
+          const cacheLeftMs = BRIDGE_SECRET_CACHE_MS + CACHE_MARGIN_MS - cacheAgeMs;
+          if (cacheLeftMs > 0)
+            await wait(ctx, cacheLeftMs, "until every warm bridge has read the stored pair");
+          const finishing = await redeploy(ctx, versionId);
+          if (finishing !== 0)
+            return fail(
+              `cdk deploy exited ${finishing} while finishing an interrupted rotation; the secret still holds both values`,
+            );
+          stage = "redeployed";
+          await writePair(ctx, secretArn, withoutPrevious(old));
+          stage = "previous-dropped";
+          ctx.say("previous secret of the interrupted rotation dropped");
+          await wait(
+            ctx,
+            BRIDGE_SECRET_CACHE_MS + CACHE_MARGIN_MS,
+            "until every warm bridge has forgotten it",
+          );
+          stored = await readSecret();
+          old = parsePair(stored.SecretString);
+        }
         const rotated = rotatedPair(old);
         ctx.secrets.push(
           ...[old.current, old.previous, rotated.current].filter(
@@ -130,12 +178,7 @@ export const secretRotation: DeployCheck[] = [
         );
 
         ctx.say("redeploying so CloudFront sends the new value");
-        const code = await ctx.cdk([
-          "deploy",
-          TUNNEL_STACK_NAME,
-          "-c",
-          `ingressSecretVersion=${versionId}`,
-        ]);
+        const code = await redeploy(ctx, versionId);
         if (code !== 0)
           return fail(`cdk deploy exited ${code}; the secret still holds both values`);
         stage = "redeployed";
