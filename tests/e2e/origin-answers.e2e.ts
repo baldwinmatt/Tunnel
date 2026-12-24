@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { startRig, stopRigsAfterEachTest } from "./support/rig.ts";
+import { closed, open } from "./support/visitor.ts";
 
 stopRigsAfterEachTest();
 
@@ -37,17 +38,23 @@ describe("what the Origin answers", () => {
   });
 
   it("aborts the Visitor's transfer when the Origin dies after sending headers", async () => {
+    let die = (): void => undefined;
     const rig = await startRig({
       origin: (_request, response) => {
         response.writeHead(200, { "content-length": "1000" });
         response.write("only a little of it");
-        setTimeout(() => response.destroy(), 20);
+        die = () => response.destroy();
       },
     });
 
-    const answer = await rig.visit({ path: "/dies" });
+    const answer = await open(rig.bridge.url, { path: "/dies" }).response;
+    const ended = closed(answer);
+    answer.resume();
+    // Only now: an Origin that fails before the CLI has published RES_HEAD gets the error page instead.
+    die();
+    await ended;
 
-    expect(answer.status).toBe(200);
+    expect(answer.statusCode).toBe(200);
     expect(answer.complete).toBe(false);
     const logged = await rig.bridge.waitForLog("the stream log", (l) => l.event === "stream");
     expect(logged).toMatchObject({ status: 200, closeReason: "cli_error" });
