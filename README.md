@@ -46,6 +46,7 @@ tests/         end-to-end and shared-broker tests
 | [deploy-check/README.md](deploy-check/README.md) | the checks and capacity gate run against a deployed stack |
 | [docs/release-checklist.md](docs/release-checklist.md) | release gate and first-deploy items |
 | [docs/known-limits.md](docs/known-limits.md) | the 10 MB cap and other platform limits |
+| [SECURITY.md](SECURITY.md) | how to report a vulnerability |
 | [docs/auth-tokens.md](docs/auth-tokens.md), [docs/registry-schema.md](docs/registry-schema.md) | token and registry reference |
 | [spec/README.md](spec/README.md) | golden vectors and the drift rule |
 
