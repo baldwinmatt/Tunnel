@@ -173,21 +173,41 @@ impl Rig {
             limits: IotLimits::unlimited(),
             ..BrokerConfig::default()
         };
-        let mut rig = Self::start_offline_with(origin_port, config, Timing::default(), false).await;
+        let mut rig =
+            Self::start_offline_with(Origin::new(origin_port), config, Timing::default(), false)
+                .await;
+        rig.wait_until_ready().await;
+        rig
+    }
+
+    /// As `tunnel --rewrite-host` would run.
+    pub async fn start_rewriting_host(origin_port: u16) -> Self {
+        let mut rig = Self::start_offline_with(
+            Origin::new(origin_port).rewriting_host(),
+            BrokerConfig::default(),
+            Timing::default(),
+            false,
+        )
+        .await;
         rig.wait_until_ready().await;
         rig
     }
 
     pub async fn start_with_timing(origin_port: u16, timing: Timing) -> Self {
-        let mut rig =
-            Self::start_offline_with(origin_port, BrokerConfig::default(), timing, false).await;
+        let mut rig = Self::start_offline_with(
+            Origin::new(origin_port),
+            BrokerConfig::default(),
+            timing,
+            false,
+        )
+        .await;
         rig.wait_until_ready().await;
         rig
     }
 
     pub async fn start_offline(origin_port: u16) -> Self {
         Self::start_offline_with(
-            origin_port,
+            Origin::new(origin_port),
             BrokerConfig::default(),
             Timing::default(),
             false,
@@ -198,7 +218,7 @@ impl Rig {
     /// Like `start_offline`, as `tunnel --takeover` would run.
     pub async fn start_offline_takeover(origin_port: u16) -> Self {
         Self::start_offline_with(
-            origin_port,
+            Origin::new(origin_port),
             BrokerConfig::default(),
             Timing::default(),
             true,
@@ -207,7 +227,7 @@ impl Rig {
     }
 
     async fn start_offline_with(
-        origin_port: u16,
+        origin: Origin,
         config: BrokerConfig,
         timing: Timing,
         takeover: bool,
@@ -229,7 +249,7 @@ impl Rig {
             takeover,
             connector,
             registry: registry.clone(),
-            origin: Origin::new(origin_port),
+            origin,
             reporter,
             timing,
         };

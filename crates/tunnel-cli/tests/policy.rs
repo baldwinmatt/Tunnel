@@ -146,6 +146,35 @@ async fn identity_and_forwarding_headers_have_one_source_and_hop_headers_are_str
 }
 
 #[tokio::test]
+async fn rewriting_the_host_presents_the_tunnel_as_localhost() {
+    let mut origin = TestOrigin::start(|_| (200, vec![], Bytes::new())).await;
+    let mut rig = Rig::start_rewriting_host(origin.port).await;
+    let local_host = format!("localhost:{}", origin.port);
+    let local_origin = format!("http://{local_host}");
+
+    let cases = [
+        ("https://demo.t.example.test", local_origin.as_str()),
+        (
+            "https://other.t.example.test",
+            "https://other.t.example.test",
+        ),
+        ("http://demo.t.example.test", "http://demo.t.example.test"),
+        ("null", "null"),
+    ];
+    for (n, (sent, expected)) in cases.into_iter().enumerate() {
+        let id = stream(n as u8 + 1);
+        rig.bridge
+            .req_head(id, &get("/", None, &[HOST, ("origin", sent)]));
+        rig.bridge.end(id);
+
+        let seen = origin.requests.recv().await.unwrap();
+        assert_eq!(seen.header("origin"), Some(expected), "sent {sent}");
+        assert_eq!(seen.header("host"), Some(local_host.as_str()));
+        assert_eq!(seen.header("x-forwarded-host"), Some(HOST.1));
+    }
+}
+
+#[tokio::test]
 async fn response_hop_headers_and_connection_named_headers_are_stripped() {
     let origin = TestOrigin::start(|_| {
         (

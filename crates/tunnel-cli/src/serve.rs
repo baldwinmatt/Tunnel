@@ -100,12 +100,16 @@ pub async fn run(args: ServeArgs, config: Config) -> anyhow::Result<()> {
         std::process::exit(130);
     });
 
+    let mut origin = Origin::new(args.port);
+    if args.rewrite_host {
+        origin = origin.rewriting_host();
+    }
     let supervisor = Supervisor {
         name,
         takeover: args.takeover,
         connector: MqttConnector::new(iot_endpoint, region, credentials),
         registry: DynamoRegistry::new(table),
-        origin: Origin::new(args.port),
+        origin,
         reporter,
         timing: Timing::default(),
     };

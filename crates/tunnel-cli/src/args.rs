@@ -164,6 +164,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub takeover: bool,
 
+    /// Send the Origin `Host: localhost:<port>` and a matching `Origin`.
+    #[arg(long)]
+    pub rewrite_host: bool,
+
     /// Trace every frame on stderr.
     #[arg(short, long)]
     pub verbose: bool,
@@ -271,6 +275,9 @@ mod tests {
         let serve = cli.serve.unwrap();
         assert_eq!(serve.name.as_deref(), Some("demo"));
         assert!(serve.takeover && serve.verbose);
+        assert!(!serve.rewrite_host);
+        let rewriting = parse(&["8080", "--rewrite-host"]).unwrap();
+        assert!(rewriting.serve.unwrap().rewrite_host);
         assert!(parse(&["8080", "--random"]).unwrap().serve.unwrap().random);
         assert_eq!(
             usage_error(&["8080", "--name", "a", "--random"]),
