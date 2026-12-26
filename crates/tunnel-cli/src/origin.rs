@@ -46,6 +46,7 @@ pub enum OriginError {
 #[derive(Clone, Debug)]
 pub struct Origin {
     port: u16,
+    rewrite_host: bool,
 }
 
 pub struct OriginRequest {
@@ -74,7 +75,21 @@ pub struct OriginResponse {
 
 impl Origin {
     pub fn new(port: u16) -> Self {
-        Self { port }
+        Self {
+            port,
+            rewrite_host: false,
+        }
+    }
+
+    /// Presents each request as addressed to `localhost:<port>`, for Origins
+    /// that only answer to a loopback name. An `Origin` header naming the
+    /// Tunnel is rewritten to match; a foreign one is left for the Origin to
+    /// judge. `X-Forwarded-Host` keeps the public host.
+    pub fn rewriting_host(self) -> Self {
+        Self {
+            rewrite_host: true,
+            ..self
+        }
     }
 
     pub fn port(&self) -> u16 {
@@ -82,7 +97,10 @@ impl Origin {
     }
 
     pub async fn send(&self, request: OriginRequest) -> Result<OriginResponse, OriginError> {
-        let http_request = build_request(request)?;
+        let local_host = self
+            .rewrite_host
+            .then(|| format!("localhost:{}", self.port));
+        let http_request = build_request(request, local_host.as_deref())?;
         let stream = self.connect().await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -168,7 +186,10 @@ pub fn visitor_of(head: &RequestHead) -> Option<&str> {
         .map(|(_, value)| value.as_str())
 }
 
-fn build_request(request: OriginRequest) -> Result<Request<Full<Bytes>>, OriginError> {
+fn build_request(
+    request: OriginRequest,
+    local_host: Option<&str>,
+) -> Result<Request<Full<Bytes>>, OriginError> {
     let bad =
         |what: &str, why: &dyn std::fmt::Display| OriginError::BadRequest(format!("{what}: {why}"));
     let head = RequestHead {
@@ -191,7 +212,13 @@ fn build_request(request: OriginRequest) -> Result<Request<Full<Bytes>>, OriginE
             .map(|(name, value)| (name.as_str(), value.as_str())),
     );
     let mut builder = Request::builder().method(method).uri(uri);
-    let mut host = None;
+    let host = head
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.as_str());
+    let tunnel_origin = host.map(|host| format!("https://{host}"));
+    let local_origin = local_host.map(|host| format!("http://{host}"));
     for (name, value) in &head.headers {
         let lowered = name.to_ascii_lowercase();
         let replaced = lowered == "content-length"
@@ -200,9 +227,13 @@ fn build_request(request: OriginRequest) -> Result<Request<Full<Bytes>>, OriginE
         if replaced || !is_forwarded(name, &named) {
             continue;
         }
-        if lowered == "host" {
-            host = Some(value.clone());
-        }
+        let value = match (lowered.as_str(), local_host, &local_origin) {
+            ("host", Some(local_host), _) => local_host,
+            ("origin", _, Some(local_origin)) if tunnel_origin.as_ref() == Some(value) => {
+                local_origin
+            }
+            _ => value,
+        };
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(|e| bad("header name", &e))?;
         let value = HeaderValue::from_str(value).map_err(|e| bad("header value", &e))?;
         builder = builder.header(name, value);
@@ -212,7 +243,7 @@ fn build_request(request: OriginRequest) -> Result<Request<Full<Bytes>>, OriginE
         builder = builder.header("x-tunnel-user", value);
     }
     if let Some(host) = host {
-        let value = HeaderValue::from_str(&host).map_err(|e| bad("host", &e))?;
+        let value = HeaderValue::from_str(host).map_err(|e| bad("host", &e))?;
         builder = builder.header("x-forwarded-host", value);
     }
     builder = builder.header("x-forwarded-proto", "https");
