@@ -35,7 +35,7 @@ loopback-pkce = { version = "0.1.0", path = "../loopback-pkce" }
 open = "5"
 rand = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "form"] }
-rumqttc = { version = "0.24", features = ["websocket", "use-rustls"] }
+rumqttc = { version = "0.25", features = ["websocket", "use-rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2.0.21"
