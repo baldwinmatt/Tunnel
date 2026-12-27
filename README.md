@@ -19,15 +19,15 @@ Downloads are capped at 10 MB: [docs/known-limits.md](docs/known-limits.md).
 
 ## Agent skill
 
-[.claude/skills/tunnel](.claude/skills/tunnel/SKILL.md) teaches a coding agent to serve a port, manage who gets in and diagnose failures. It needs `tunnel` on your `PATH` (`cargo install --path crates/tunnel-cli`) and configured as in the quick start.
+[skills/tunnel](skills/tunnel/SKILL.md) teaches a coding agent to serve a port, manage who gets in and diagnose failures. It needs `tunnel` on your `PATH` (`cargo install --path crates/tunnel-cli`) and configured as in the quick start.
 
-Claude Code loads it by itself when run inside this repository. To use it from your other projects, or with another coding agent, install it with the [skills CLI](https://github.com/vercel-labs/skills):
+Install it with the [skills CLI](https://github.com/vercel-labs/skills):
 
 ```
 npx skills add baldwinmatt/Tunnel --global
 ```
 
-It asks which agents to install for. `npx skills update --global` fetches later changes.
+It asks which agents to install for; leave out `--global` to install into the current project only. `npx skills update --global` fetches later changes.
 
 ## License
 
@@ -42,6 +42,7 @@ lambdas/       bridge, auth, lifecycle, codec
 pages/         static Visitor pages
 spec/          golden vectors shared by the Rust and TypeScript codecs
 deploy-check/  hand-run checks and capacity gate for a deployed stack
+skills/        agent skill for using the CLI
 tests/         end-to-end and shared-broker tests
 ```
 
@@ -54,7 +55,7 @@ tests/         end-to-end and shared-broker tests
 | [docs/spec.md](docs/spec.md) | the build spec |
 | [docs/deploy.md](docs/deploy.md) | configuration, guardrails, bridge ingress, edge Function and signing keys |
 | [docs/cli.md](docs/cli.md) | login and every CLI command |
-| [.claude/skills/tunnel/SKILL.md](.claude/skills/tunnel/SKILL.md) | agent skill: serve a port, manage visitors, diagnose |
+| [skills/tunnel/SKILL.md](skills/tunnel/SKILL.md) | agent skill: serve a port, manage visitors, diagnose |
 | [docs/runbooks.md](docs/runbooks.md) | Owner procedures: first deploy, kill switch, rotation, logs, teardown |
 | [deploy-check/README.md](deploy-check/README.md) | the checks and capacity gate run against a deployed stack |
 | [docs/release-checklist.md](docs/release-checklist.md) | release gate and first-deploy items |
@@ -71,7 +72,7 @@ Open these when their trigger fires:
 - Changing behaviour of the CLI, bridge, auth or wire protocol: the matching section of [docs/spec.md](docs/spec.md).
 - Changing a frame, head or token format: [spec/README.md](spec/README.md).
 - Touching `infra/`, deploy configuration or the edge Function: [docs/deploy.md](docs/deploy.md).
-- Adding or changing a CLI command: [docs/cli.md](docs/cli.md), then [.claude/skills/tunnel/SKILL.md](.claude/skills/tunnel/SKILL.md).
+- Adding or changing a CLI command: [docs/cli.md](docs/cli.md), then [skills/tunnel/SKILL.md](skills/tunnel/SKILL.md).
 - Adding or changing a hand-run check: [deploy-check/README.md](deploy-check/README.md) and [docs/release-checklist.md](docs/release-checklist.md).
 - Reporting a limit a user hit: [docs/known-limits.md](docs/known-limits.md).
 - Triage, tickets or domain docs: [AGENTS.md](AGENTS.md).
