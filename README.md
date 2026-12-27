@@ -21,14 +21,13 @@ Downloads are capped at 10 MB: [docs/known-limits.md](docs/known-limits.md).
 
 [.claude/skills/tunnel](.claude/skills/tunnel/SKILL.md) teaches a coding agent to serve a port, manage who gets in and diagnose failures. It needs `tunnel` on your `PATH` (`cargo install --path crates/tunnel-cli`) and configured as in the quick start.
 
-Claude Code loads it by itself when run inside this repository. To use it from your other projects, link it into your personal skills from the repository root:
+Claude Code loads it by itself when run inside this repository. To use it from your other projects, or with another coding agent, install it with the [skills CLI](https://github.com/vercel-labs/skills):
 
 ```
-mkdir -p ~/.claude/skills
-ln -s "$PWD/.claude/skills/tunnel" ~/.claude/skills/tunnel
+npx skills add baldwinmatt/Tunnel --global
 ```
 
-A link follows `git pull`. Other agents that read `SKILL.md` files can use the same folder from their own skills directory.
+It asks which agents to install for. `npx skills update --global` fetches later changes.
 
 ## License
 
